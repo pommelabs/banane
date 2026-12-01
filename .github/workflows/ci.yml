@@ -52,7 +52,7 @@ jobs:
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
       - name: Build conformance apps
         run: |
-          banane doctor
+          target/release/banane doctor
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
           status=0
           for app in conformance/apps/*/; do
