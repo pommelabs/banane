@@ -1,7 +1,7 @@
 //! Asset catalog compilation (`.xcassets` to `Assets.car`), shared by the
 //! `actool` tool and `xcodebuild`.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use assets_car::{CarBuilder, Idiom, Image, ImageVariant};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,9 @@ pub struct Output {
     /// Problems that stop the catalog compiling as Xcode would. Each is a
     /// (subject, message) pair, reported as a gap by the caller.
     pub unsupported: Vec<(String, String)>,
+    /// Names of the colour sets and image sets compiled, for asset symbols.
+    pub colors: Vec<String>,
+    pub images: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -65,7 +68,11 @@ pub fn compile(o: &Options) -> Result<Output> {
         match icons.into_iter().find(|(n, _)| n == name) {
             Some((name, images)) => {
                 let variants = app_icon(&name, images, phone, pad, o, &mut out)?;
-                car.add_app_icon(&name, variants);
+                // An icon set whose slots are all empty (React Native's
+                // template ships one) builds without an icon, as in Xcode.
+                if !variants.is_empty() {
+                    car.add_app_icon(&name, variants);
+                }
             }
             None => out.unsupported.push((
                 "missing app icon".into(),
@@ -75,6 +82,7 @@ pub fn compile(o: &Options) -> Result<Output> {
             )),
         }
     }
+    out.colors = colors_found.clone();
     if let Some(name) = &o.accent_color {
         if colors_found.contains(name) {
             out.info_plist
@@ -87,6 +95,73 @@ pub fn compile(o: &Options) -> Result<Output> {
         out.files.push(path);
     }
     Ok(out)
+}
+
+/// An asset name as a Swift or Objective-C identifier part: words split on
+/// anything that isn't a letter or digit, each word capitalised.
+fn symbol_words(name: &str) -> String {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    base.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            let first = c.next().unwrap().to_ascii_uppercase();
+            std::iter::once(first).chain(c).collect::<String>()
+        })
+        .collect()
+}
+
+/// The Swift file `--generate-swift-asset-symbols` asks for: a
+/// `ColorResource` and `ImageResource` constant for each colour and image.
+pub fn swift_symbols(out: &Output) -> String {
+    let mut s = String::from("import Foundation\n#if canImport(DeveloperToolsSupport)\nimport DeveloperToolsSupport\n\nprivate class BananeResourceBundleClass {}\nprivate let resourceBundle = Foundation.Bundle(for: BananeResourceBundleClass.self)\n");
+    for (ty, names) in [
+        ("ColorResource", &out.colors),
+        ("ImageResource", &out.images),
+    ] {
+        let mut seen = std::collections::HashSet::new();
+        let members: Vec<String> = names
+            .iter()
+            .filter_map(|n| {
+                let w = symbol_words(n);
+                let mut id = w.chars();
+                let first = id.next()?;
+                if first.is_ascii_digit() {
+                    return None;
+                }
+                let id = std::iter::once(first.to_ascii_lowercase())
+                    .chain(id)
+                    .collect::<String>();
+                seen.insert(id.clone()).then(|| {
+                    format!("    static let {id} = {ty}(name: \"{n}\", bundle: resourceBundle)\n")
+                })
+            })
+            .collect();
+        if !members.is_empty() {
+            s += &format!(
+                "\n@available(iOS 17.0, *)\nextension DeveloperToolsSupport.{ty} {{\n{}}}\n",
+                members.concat()
+            );
+        }
+    }
+    s += "#endif\n";
+    s
+}
+
+/// The Objective-C header `--generate-objc-asset-symbols` asks for: a name
+/// constant for each colour and image.
+pub fn objc_symbols(out: &Output) -> String {
+    let mut s = String::from("#import <Foundation/Foundation.h>\n\n");
+    for (prefix, names) in [("ACColorName", &out.colors), ("ACImageName", &out.images)] {
+        let mut seen = std::collections::HashSet::new();
+        for n in names {
+            let id = format!("{prefix}{}", symbol_words(n));
+            if seen.insert(id.clone()) {
+                s += &format!("static NSString * const {id} = @\"{n}\";\n");
+            }
+        }
+    }
+    s
 }
 
 fn contents(dir: &Path) -> Result<Value> {
@@ -213,6 +288,7 @@ fn image_set(dir: &Path, name: &str, car: &mut CarBuilder, out: &mut Output) -> 
     }
     if !variants.is_empty() {
         car.add_image(name, variants);
+        out.images.push(name.to_string());
     }
     Ok(())
 }
@@ -395,6 +471,9 @@ fn app_icon(
         }
     }
 
+    if variants.is_empty() {
+        return Ok(variants);
+    }
     let mut phone_files: Vec<String> = Vec::new();
     let mut pad_files: Vec<String> = Vec::new();
     for (idiom, size, scale, img) in loose {
@@ -435,15 +514,37 @@ fn app_icon(
         out.info_plist
             .insert("CFBundleIcons~ipad".into(), icons(pad_files));
     }
-    if variants.is_empty() {
-        bail!("app icon set \"{name}\" has no images for the targeted devices");
-    }
     Ok(variants)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asset_symbols() {
+        let out = Output {
+            colors: vec!["AccentColor".into(), "brand-blue".into()],
+            images: vec!["Icons/home_icon".into(), "1x".into()],
+            ..Default::default()
+        };
+        let swift = swift_symbols(&out);
+        assert!(swift.contains("static let accentColor = ColorResource(name: \"AccentColor\""));
+        assert!(swift.contains("static let brandBlue = ColorResource(name: \"brand-blue\""));
+        assert!(swift.contains("static let homeIcon = ImageResource(name: \"Icons/home_icon\""));
+        assert!(!swift.contains("\"1x\""));
+        let objc = objc_symbols(&out);
+        assert!(objc.contains("static NSString * const ACColorNameBrandBlue = @\"brand-blue\";"));
+        assert!(
+            objc.contains("static NSString * const ACImageNameHomeIcon = @\"Icons/home_icon\";")
+        );
+        assert_eq!(
+            swift_symbols(&Output::default())
+                .matches("extension")
+                .count(),
+            0
+        );
+    }
 
     #[test]
     fn colour_components() {

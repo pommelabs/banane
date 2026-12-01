@@ -158,6 +158,20 @@ impl<'a, 'i> Resources<'a, 'i> {
 }
 
 /// Rounds the way IB writes doubles into nibs.
+/// The grey level and alpha of the UIColor class colours a storyboard names
+/// with `cocoaTouchSystemColor`, as UIColor documents them.
+fn legacy_white(name: &str) -> Option<(f64, f64)> {
+    Some(match name {
+        "whiteColor" => (1.0, 1.0),
+        "blackColor" => (0.0, 1.0),
+        "clearColor" => (0.0, 0.0),
+        "darkGrayColor" => (1.0 / 3.0, 1.0),
+        "lightGrayColor" => (2.0 / 3.0, 1.0),
+        "grayColor" => (0.5, 1.0),
+        _ => return None,
+    })
+}
+
 fn round10(v: f64) -> f64 {
     (v * 1e10).round() / 1e10
 }
@@ -206,15 +220,26 @@ impl Builder<'_, '_, '_> {
     fn color(&mut self, c: Node) -> Result<ObjId> {
         let id = self.a.add("UIColor");
         let mut value = c;
+        let mut fixed: Option<(f64, f64)> = None;
         if let Some(sys) = c.attribute("systemColor") {
             let s = self.a.string(sys);
             self.a.set(id, "UISystemColorName", Value::Object(s));
-            value = *self.res.system.get(sys).ok_or_else(|| {
-                unsupported(
-                    format!("system color {sys}"),
-                    format!("system colour {sys} has no value in the storyboard's resources"),
-                )
-            })?;
+            match self.res.system.get(sys) {
+                Some(v) => value = *v,
+                // Older storyboards (React Native's launch screen) carry no
+                // resources entry, only the pre-iOS 13 colour beside it.
+                None => match c.attribute("cocoaTouchSystemColor").and_then(legacy_white) {
+                    Some((w, a)) => fixed = Some((w, a)),
+                    None => {
+                        return Err(unsupported(
+                            format!("system color {sys}"),
+                            format!(
+                                "system colour {sys} has no value in the storyboard's resources"
+                            ),
+                        ))
+                    }
+                },
+            }
         } else if let Some(name) = c.attribute("name") {
             let s = self.a.string(name);
             self.a.set(id, "UIDynamicCatalogName", Value::Object(s));
@@ -227,8 +252,8 @@ impl Builder<'_, '_, '_> {
                 )
             })?;
         }
-        let alpha = num(value, "alpha").unwrap_or(1.0);
-        if let Some(w) = num(value, "white") {
+        let alpha = fixed.map(|f| f.1).or(num(value, "alpha")).unwrap_or(1.0);
+        if let Some(w) = fixed.map(|f| f.0).or(num(value, "white")) {
             self.a.set(id, "UIColorComponentCount", Value::Int(2));
             component(&mut self.a, id, "UIWhite", w, false);
             component(&mut self.a, id, "UIAlpha", alpha, true);

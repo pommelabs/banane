@@ -126,6 +126,51 @@ fn flag(b: bool) -> Json {
     Json::String(if b { "true" } else { "false" }.into())
 }
 
+/// The file type Xcode assumes for a reference that records none, from its
+/// extension. CocoaPods leaves the type out for some files (`.mm`,
+/// `.xcframework`, `.json`, `.xcprivacy`).
+fn file_type_for(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "m" => "sourcecode.c.objc",
+        "mm" => "sourcecode.cpp.objcpp",
+        "c" => "sourcecode.c.c",
+        "cc" | "cpp" | "cxx" | "c++" => "sourcecode.cpp.cpp",
+        "h" => "sourcecode.c.h",
+        "hh" | "hpp" | "hxx" | "ipp" => "sourcecode.cpp.h",
+        "swift" => "sourcecode.swift",
+        "s" => "sourcecode.asm",
+        "modulemap" => "sourcecode.module-map",
+        "metal" => "sourcecode.metal",
+        "js" => "sourcecode.javascript",
+        "json" => "text.json",
+        "plist" => "text.plist.xml",
+        "strings" => "text.plist.strings",
+        "xcprivacy" => "text.xml",
+        "entitlements" => "text.plist.entitlements",
+        "xcconfig" => "text.xcconfig",
+        "txt" | "md" => "text",
+        "xcassets" => "folder.assetcatalog",
+        "storyboard" => "file.storyboard",
+        "xib" => "file.xib",
+        "a" => "archive.ar",
+        "dylib" => "compiled.mach-o.dylib",
+        "tbd" => "sourcecode.text-based-dylib-definition",
+        "framework" => "wrapper.framework",
+        "xcframework" => "wrapper.xcframework",
+        "bundle" => "wrapper.plug-in",
+        "app" => "wrapper.application",
+        "png" => "image.png",
+        "jpg" | "jpeg" => "image.jpeg",
+        "ttf" => "file",
+        _ => "file",
+    }
+}
+
 /// Where a copy-files phase copies to, from `dstSubfolderSpec`.
 fn copy_destination(spec: &str) -> Result<&'static str> {
     Ok(match spec {
@@ -273,10 +318,11 @@ impl<'a> Pif<'a> {
                 if let Some(n) = o.get_str("name") {
                     d.insert("name".into(), n.into());
                 }
+                let path = o.get_str("path").unwrap_or("");
                 let ft = o
                     .get_str("lastKnownFileType")
                     .or(o.get_str("explicitFileType"))
-                    .unwrap_or("file");
+                    .unwrap_or_else(|| file_type_for(path));
                 d.insert("fileType".into(), ft.into());
             }
             other => bail!("unsupported project item {other} ({id})"),
