@@ -25,12 +25,12 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     let mut partial: Option<PathBuf> = None;
     let mut module = String::new();
     let mut inputs: Vec<PathBuf> = Vec::new();
+    if args.iter().any(|a| a == "--version") {
+        super::print_version("ibtool", super::wants_xml(&args))?;
+        return Ok(0);
+    }
     let mut it = args.into_iter().skip(1);
     while let Some(a) = it.next() {
-        if a == "--version" {
-            println!("/* com.apple.ibtool.version */\n{{\n    \"bundle-version\" = \"{0}\";\n    \"short-bundle-version\" = \"{0}\";\n}}", env!("CARGO_PKG_VERSION"));
-            return Ok(0);
-        }
         if a.starts_with("--") {
             if !VALUE_FLAGS.contains(&a.as_str()) {
                 continue;

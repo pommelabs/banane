@@ -49,12 +49,25 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     };
     let mut partial: Option<PathBuf> = None;
     let mut deps: Option<PathBuf> = None;
+    let xml = super::wants_xml(&args);
+    if args.iter().any(|a| a == "--version") {
+        super::print_version("actool", xml)?;
+        return Ok(0);
+    }
+    if args.iter().any(|a| a == "--print-asset-tag-combinations") {
+        // On-demand resource tags aren't supported, so there are no tag
+        // combinations. Swift Build asks for these before planning.
+        let mut top = plist::Dictionary::new();
+        top.insert(
+            "com.apple.actool.asset-tag-combinations".into(),
+            plist::Value::Array(Vec::new()),
+        );
+        plist::Value::Dictionary(top).to_writer_xml(std::io::stdout())?;
+        println!();
+        return Ok(0);
+    }
     let mut it = args.into_iter().skip(1);
     while let Some(a) = it.next() {
-        if a == "--version" {
-            println!("{}", version_plist());
-            return Ok(0);
-        }
         if a.starts_with("--") {
             if !VALUE_FLAGS.contains(&a.as_str()) {
                 continue;
@@ -83,9 +96,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         plist::Value::Dictionary(out.info_plist.clone()).to_file_xml(&p)?;
     }
     if let Some(p) = deps {
-        // Xcode reads this for incremental builds; an empty file means
-        // "no extra dependencies".
-        std::fs::write(&p, [])?;
+        std::fs::write(&p, dependency_info(&o.catalogs, &out.files))?;
     }
     for (subject, message) in &out.unsupported {
         let g = Gap::new(
@@ -106,9 +117,23 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     Ok(if out.unsupported.is_empty() { 0 } else { 1 })
 }
 
-fn version_plist() -> String {
-    format!(
-        "/* com.apple.actool.version */\n{{\n    \"bundle-version\" = \"{0}\";\n    \"short-bundle-version\" = \"{0}\";\n}}",
-        env!("CARGO_PKG_VERSION")
-    )
+/// The `--export-dependency-info` file, in ld64's binary dependency-info
+/// format: records of one opcode byte and a NUL-terminated string. 0x00 is
+/// the tool version, 0x10 an input and 0x40 an output. Xcode and Swift Build
+/// read it for incremental builds, and reject an empty file.
+fn dependency_info(inputs: &[PathBuf], outputs: &[PathBuf]) -> Vec<u8> {
+    let mut d = Vec::new();
+    let mut record = |op: u8, s: &str| {
+        d.push(op);
+        d.extend_from_slice(s.as_bytes());
+        d.push(0);
+    };
+    record(0x00, concat!("banane-actool-", env!("CARGO_PKG_VERSION")));
+    for i in inputs {
+        record(0x10, &i.to_string_lossy());
+    }
+    for o in outputs {
+        record(0x40, &o.to_string_lossy());
+    }
+    d
 }
