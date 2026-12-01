@@ -1,0 +1,76 @@
+# banane
+
+Xcode-compatible iOS build tools for Linux and Windows. banane provides
+drop-in `xcodebuild`, `xcrun`, `xcode-select`, `plutil` and `codesign`
+commands that build iOS apps against [cerise](https://github.com/pommelabs/cerise),
+Pomme Labs' clean-room iOS SDK, using LLVM's clang and lld.
+
+See [docs/design.md](docs/design.md) for the design.
+
+## Status
+
+Milestone 1: a plain Objective-C UIKit app builds, archives and exports to a
+signed `.ipa`. Not yet supported (reported as gaps): Swift, asset catalogs,
+storyboards and xibs, localized resources, multi-target and CocoaPods
+workspaces, and simulator builds.
+
+## Install
+
+```sh
+cargo install --path crates/banane
+banane install-tools            # creates xcodebuild, xcrun, ... in ~/.banane/bin
+export PATH="$HOME/.banane/bin:$PATH"
+banane sdk add /path/to/cerise/sdk/iPhoneOS.sdk
+banane doctor
+```
+
+banane needs `clang` and `ld64.lld` (from LLVM's lld) on `PATH`, or a
+toolchain directory set with `banane toolchain use DIR`. A pinned toolchain
+download is planned.
+
+## Use
+
+The same commands you would use on a Mac:
+
+```sh
+xcodebuild -list
+xcodebuild -scheme MyApp -configuration Release -archivePath build/MyApp.xcarchive archive
+xcodebuild -exportArchive -archivePath build/MyApp.xcarchive -exportPath build/export -exportOptionsPlist ExportOptions.plist
+xcrun --sdk iphoneos --show-sdk-path
+plutil -p build/export/Payload/MyApp.app/Info.plist
+```
+
+### Signing
+
+With no identity configured, apps are signed ad hoc (`CODE_SIGN_IDENTITY=-`).
+To sign with a real certificate, export it with its private key as a `.p12`
+and set:
+
+```sh
+export BANANE_SIGNING_P12=/path/to/cert.p12
+export BANANE_SIGNING_P12_PASSWORD=...
+export BANANE_PROVISIONING_PROFILE=/path/to/profile.mobileprovision   # embedded in the app
+```
+
+### Failures
+
+Set `BANANE_GAPS_FILE` to collect structured, fingerprinted failure records.
+See [docs/gaps.md](docs/gaps.md).
+
+## Layout
+
+| Crate | What it does |
+| --- | --- |
+| `crates/banane` | The `banane` executable: one program, many tool names |
+| `crates/xcodeproj` | Reads `.xcodeproj`, schemes and `.xcconfig`, resolves build settings |
+| `crates/openstep-plist` | Parser for the ASCII plist format of `project.pbxproj` |
+| `crates/build-gaps` | The gap record format and fingerprinting |
+
+`xcodeproj`, `openstep-plist` and `build-gaps` are meant to be shared with
+pomme and will move to their own repo when pomme work starts.
+
+## Testing
+
+`cargo test` runs the unit tests. CI also builds every app in
+[pommelabs/conformance](https://github.com/pommelabs/conformance) with banane
+against cerise.

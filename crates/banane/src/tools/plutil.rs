@@ -1,0 +1,179 @@
+//! `plutil`: check, convert and print property lists.
+
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+
+const USAGE: &str = "usage: plutil <command> <options> <file>...\n\nCommands:\n  -lint                      check the property list files for syntax errors (default)\n  -convert fmt               rewrite files in format fmt: xml1, binary1 or json\n  -p                         print the property list in a human-readable form\n  -extract keypath fmt       print the value at keypath in format fmt (raw, xml1, json)\n\nOptions:\n  -o path                    write the output to path (with -convert)\n  -s                         silent (with -lint)\n";
+
+pub fn main(args: Vec<String>) -> Result<u8> {
+    let mut cmd = "lint".to_string();
+    let mut fmt = String::new();
+    let mut keypath = String::new();
+    let mut out: Option<PathBuf> = None;
+    let mut silent = false;
+    let mut files = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-lint" => cmd = "lint".into(),
+            "-p" => cmd = "print".into(),
+            "-convert" => {
+                cmd = "convert".into();
+                i += 1;
+                fmt = args.get(i).cloned().unwrap_or_default();
+            }
+            "-extract" => {
+                cmd = "extract".into();
+                keypath = args.get(i + 1).cloned().unwrap_or_default();
+                fmt = args.get(i + 2).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "-o" => {
+                i += 1;
+                out = args.get(i).map(PathBuf::from);
+            }
+            "-s" => silent = true,
+            "-r" => {}
+            "-help" | "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(0);
+            }
+            "--" => {
+                files.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            a if a.starts_with('-') && a.len() > 1 => bail!("unrecognized option: {a}"),
+            a => files.push(a.to_string()),
+        }
+        i += 1;
+    }
+    if files.is_empty() {
+        eprint!("{USAGE}");
+        return Ok(1);
+    }
+    let mut status = 0;
+    for f in &files {
+        let path = Path::new(f);
+        let parsed = plist::Value::from_file(path);
+        match cmd.as_str() {
+            "lint" => match parsed {
+                Ok(_) => {
+                    if !silent {
+                        println!("{f}: OK");
+                    }
+                }
+                Err(e) => {
+                    println!("{f}: {e}");
+                    status = 1;
+                }
+            },
+            "print" => println!(
+                "{}",
+                pretty(&parsed.with_context(|| format!("reading {f}"))?, 0)
+            ),
+            "convert" => {
+                let v = parsed.with_context(|| format!("reading {f}"))?;
+                let dest = out.clone().unwrap_or_else(|| path.to_path_buf());
+                write_format(&v, &fmt, &dest)?;
+            }
+            "extract" => {
+                let v = parsed.with_context(|| format!("reading {f}"))?;
+                let Some(found) = extract(&v, &keypath) else {
+                    eprintln!("{f}: Could not extract value, error: No value at that key path or invalid key path: {keypath}");
+                    return Ok(1);
+                };
+                match fmt.as_str() {
+                    "raw" => println!("{}", raw(found)),
+                    "json" => println!("{}", serde_json::to_string(&to_json(found))?),
+                    _ => {
+                        let mut buf = Vec::new();
+                        found.to_writer_xml(&mut buf)?;
+                        println!("{}", String::from_utf8_lossy(&buf));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(status)
+}
+
+fn write_format(v: &plist::Value, fmt: &str, dest: &Path) -> Result<()> {
+    match fmt {
+        "xml1" => v.to_file_xml(dest)?,
+        "binary1" => v.to_file_binary(dest)?,
+        "json" => std::fs::write(dest, serde_json::to_string(&to_json(v))?)?,
+        other => bail!("unknown format specifier: {other} (use xml1, binary1 or json)"),
+    }
+    Ok(())
+}
+
+fn extract<'a>(v: &'a plist::Value, keypath: &str) -> Option<&'a plist::Value> {
+    let mut cur = v;
+    for part in keypath.split('.').filter(|p| !p.is_empty()) {
+        cur = match cur {
+            plist::Value::Dictionary(d) => d.get(part)?,
+            plist::Value::Array(a) => a.get(part.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn raw(v: &plist::Value) -> String {
+    match v {
+        plist::Value::String(s) => s.clone(),
+        plist::Value::Boolean(b) => b.to_string(),
+        plist::Value::Integer(i) => i.to_string(),
+        plist::Value::Real(r) => r.to_string(),
+        plist::Value::Array(a) => a.len().to_string(),
+        plist::Value::Dictionary(d) => d.keys().cloned().collect::<Vec<_>>().join("\n"),
+        other => format!("{other:?}"),
+    }
+}
+
+fn to_json(v: &plist::Value) -> serde_json::Value {
+    use serde_json::Value as J;
+    match v {
+        plist::Value::String(s) => J::String(s.clone()),
+        plist::Value::Boolean(b) => J::Bool(*b),
+        plist::Value::Integer(i) => i
+            .as_signed()
+            .map(J::from)
+            .or_else(|| i.as_unsigned().map(J::from))
+            .unwrap_or(J::Null),
+        plist::Value::Real(r) => serde_json::Number::from_f64(*r)
+            .map(J::Number)
+            .unwrap_or(J::Null),
+        plist::Value::Array(a) => J::Array(a.iter().map(to_json).collect()),
+        plist::Value::Dictionary(d) => {
+            J::Object(d.iter().map(|(k, v)| (k.clone(), to_json(v))).collect())
+        }
+        plist::Value::Date(d) => J::String(d.to_xml_format()),
+        plist::Value::Data(b) => J::String(b.iter().map(|x| format!("{x:02x}")).collect()),
+        _ => J::Null,
+    }
+}
+
+fn pretty(v: &plist::Value, indent: usize) -> String {
+    let pad = "  ".repeat(indent + 1);
+    let end = "  ".repeat(indent);
+    match v {
+        plist::Value::Dictionary(d) => {
+            let mut s = String::from("{\n");
+            for (k, v) in d {
+                s += &format!("{pad}\"{k}\" => {}\n", pretty(v, indent + 1));
+            }
+            s + &end + "}"
+        }
+        plist::Value::Array(a) => {
+            let mut s = String::from("[\n");
+            for (i, v) in a.iter().enumerate() {
+                s += &format!("{pad}{i} => {}\n", pretty(v, indent + 1));
+            }
+            s + &end + "]"
+        }
+        plist::Value::String(s) => format!("\"{s}\""),
+        other => raw(other),
+    }
+}

@@ -1,0 +1,1568 @@
+//! `xcodebuild`: build, archive and export Xcode projects.
+//!
+//! Supported so far: `-project`/`-workspace`, `-scheme`/`-target`,
+//! `-configuration`, `-sdk`, `-derivedDataPath`, `SETTING=value` overrides,
+//! the `build`, `clean` and `archive` actions, `-exportArchive`, `-list`,
+//! `-showBuildSettings`, `-showsdks` and `-version`, for Objective-C and C
+//! application targets. Anything else is reported as a gap.
+
+use crate::diag::{gaps_from_clang, gaps_from_linker};
+use crate::env::{self, Sdk, Toolchain};
+use crate::sign::{sign, SignRequest};
+use anyhow::{anyhow, bail, Context, Result};
+use build_gaps::{Gap, Kind};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use xcodeproj::{expand, settings::split_list, BuildPhase, Project, Settings, Target};
+
+const TOOL: &str = "xcodebuild";
+const APP_PRODUCT: &str = "com.apple.product-type.application";
+
+#[derive(Debug, Default)]
+struct Opts {
+    project: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    scheme: Option<String>,
+    targets: Vec<String>,
+    all_targets: bool,
+    configuration: Option<String>,
+    sdk: Option<String>,
+    derived_data: Option<PathBuf>,
+    archive_path: Option<PathBuf>,
+    export_archive: bool,
+    export_path: Option<PathBuf>,
+    export_options: Option<PathBuf>,
+    list: bool,
+    show_build_settings: bool,
+    show_sdks: bool,
+    version: bool,
+    quiet: bool,
+    json: bool,
+    overrides: Vec<(String, String)>,
+    actions: Vec<String>,
+}
+
+fn parse_args(args: &[String]) -> Result<Opts> {
+    let mut o = Opts::default();
+    let mut i = 1;
+    let next = |i: &mut usize| -> Result<String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| anyhow!("option {} requires an argument", args[*i - 1]))
+    };
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-project" => o.project = Some(next(&mut i)?.into()),
+            "-workspace" => o.workspace = Some(next(&mut i)?.into()),
+            "-scheme" => o.scheme = Some(next(&mut i)?),
+            "-target" => o.targets.push(next(&mut i)?),
+            "-alltargets" => o.all_targets = true,
+            "-configuration" => o.configuration = Some(next(&mut i)?),
+            "-sdk" => o.sdk = Some(next(&mut i)?),
+            "-arch" => {
+                let arch = next(&mut i)?;
+                if arch != "arm64" {
+                    bail!("architecture {arch} is not supported; banane builds arm64 only");
+                }
+            }
+            "-destination" => {
+                let d = next(&mut i)?;
+                if d.contains("Simulator") {
+                    bail!("simulator destinations are not supported yet ({d}); use generic/platform=iOS");
+                }
+            }
+            "-derivedDataPath" => o.derived_data = Some(next(&mut i)?.into()),
+            "-archivePath" => o.archive_path = Some(next(&mut i)?.into()),
+            "-exportArchive" => o.export_archive = true,
+            "-exportPath" => o.export_path = Some(next(&mut i)?.into()),
+            "-exportOptionsPlist" => o.export_options = Some(next(&mut i)?.into()),
+            "-list" => o.list = true,
+            "-showBuildSettings" => o.show_build_settings = true,
+            "-showsdks" => o.show_sdks = true,
+            "-version" => o.version = true,
+            "-quiet" => o.quiet = true,
+            "-json" => o.json = true,
+            "-resultBundlePath"
+            | "-xcconfig"
+            | "-toolchain"
+            | "-destination-timeout"
+            | "-jobs"
+            | "-parallelizeTargets"
+            | "-testPlan"
+            | "-clonedSourcePackagesDirPath"
+            | "-packageCachePath" => {
+                if a == "-xcconfig" {
+                    let p = next(&mut i)?;
+                    for (k, v) in xcodeproj::settings::read_xcconfig(Path::new(&p))? {
+                        o.overrides.push((k, v));
+                    }
+                } else if a != "-parallelizeTargets" {
+                    i += 1;
+                }
+            }
+            "-allowProvisioningUpdates"
+            | "-allowProvisioningDeviceRegistration"
+            | "-skipPackagePluginValidation"
+            | "-skipMacroValidation"
+            | "-hideShellScriptEnvironment"
+            | "-verbose"
+            | "-skipPackageUpdates"
+            | "-disableAutomaticPackageResolution"
+            | "-onlyUsePackageVersionsFromResolvedFile" => {}
+            "build" | "clean" | "archive" | "analyze" | "test" | "build-for-testing"
+            | "install" | "installsrc" => o.actions.push(a.to_string()),
+            _ if a.starts_with('-') => bail!("invalid option '{a}'"),
+            _ => match a.split_once('=') {
+                Some((k, v))
+                    if !k.is_empty()
+                        && k.chars().all(|c| {
+                            c.is_ascii_alphanumeric()
+                                || c == '_'
+                                || c == '['
+                                || c == ']'
+                                || c == '='
+                                || c == '*'
+                        }) =>
+                {
+                    o.overrides.push((k.to_string(), v.to_string()))
+                }
+                _ => bail!("unknown action or argument '{a}'"),
+            },
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+pub fn main(args: Vec<String>) -> Result<u8> {
+    let o = parse_args(&args)?;
+    if o.version {
+        let sdk_version = env::find_sdk(o.sdk.as_deref())
+            .map(|s| s.version)
+            .unwrap_or_else(|_| "26.0".into());
+        println!(
+            "Xcode {sdk_version}\nBuild version banane-{}",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(0);
+    }
+    if o.show_sdks {
+        println!("iOS SDKs:");
+        for s in env::installed_sdks() {
+            println!("\t{:<24}\t-sdk {}", s.display_name, s.canonical_name);
+        }
+        return Ok(0);
+    }
+    if o.export_archive {
+        return export_archive(&o);
+    }
+
+    let project = open_project(&o)?;
+    if o.list {
+        return list(&project, o.json);
+    }
+
+    let scheme = match &o.scheme {
+        Some(name) => Some(xcodeproj::find_scheme(&project, name)?),
+        None => None,
+    };
+    let target_names: Vec<String> = if let Some(s) = &scheme {
+        s.targets.clone()
+    } else if o.all_targets {
+        project.targets()?.into_iter().map(|t| t.name).collect()
+    } else if !o.targets.is_empty() {
+        o.targets.clone()
+    } else {
+        project
+            .targets()?
+            .into_iter()
+            .next()
+            .map(|t| vec![t.name])
+            .unwrap_or_default()
+    };
+    if target_names.is_empty() {
+        bail!("no targets to build");
+    }
+    let actions = if o.actions.is_empty() {
+        vec!["build".to_string()]
+    } else {
+        o.actions.clone()
+    };
+    let archiving = actions.iter().any(|a| a == "archive");
+    let configuration = o
+        .configuration
+        .clone()
+        .or_else(|| {
+            scheme.as_ref().and_then(|s| {
+                if archiving {
+                    s.archive_configuration.clone()
+                } else {
+                    s.launch_configuration.clone()
+                }
+            })
+        })
+        .map(Ok)
+        .unwrap_or_else(|| {
+            if archiving {
+                Ok("Release".to_string())
+            } else {
+                project.default_configuration()
+            }
+        })?;
+
+    let sdk = env::find_sdk(o.sdk.as_deref())?;
+
+    if o.show_build_settings {
+        for name in &target_names {
+            let target = project.target(name)?;
+            let s = settings_for(
+                &project,
+                &target,
+                &configuration,
+                &sdk,
+                &o,
+                actions.first().map(String::as_str).unwrap_or("build"),
+            )?;
+            if o.json {
+                let map: serde_json::Map<String, serde_json::Value> = s
+                    .keys()
+                    .into_iter()
+                    .map(|k| (k.clone(), serde_json::Value::String(s.get(&k))))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!([{"action": "build", "target": name, "buildSettings": map}])
+                    )?
+                );
+            } else {
+                println!(
+                    "Build settings for action {} and target {name}:",
+                    actions.first().map(String::as_str).unwrap_or("build")
+                );
+                for k in s.keys() {
+                    println!("    {k} = {}", s.get(&k));
+                }
+                println!();
+            }
+        }
+        return Ok(0);
+    }
+
+    let tc = env::toolchain()?;
+    let mut gaps: Vec<Gap> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut code = 0u8;
+    for action in &actions {
+        match action.as_str() {
+            "clean" => {
+                for name in &target_names {
+                    let target = project.target(name)?;
+                    let s = settings_for(&project, &target, &configuration, &sdk, &o, "clean")?;
+                    for d in [
+                        s.get("TARGET_TEMP_DIR"),
+                        format!(
+                            "{}/{}",
+                            s.get("CONFIGURATION_BUILD_DIR"),
+                            s.get("WRAPPER_NAME")
+                        ),
+                    ] {
+                        let _ = std::fs::remove_dir_all(d);
+                    }
+                }
+                println!("** CLEAN SUCCEEDED **\n");
+            }
+            "build" | "archive" => {
+                let mut built = Vec::new();
+                for name in &target_names {
+                    let target = project.target(name)?;
+                    println!("=== BUILD TARGET {name} OF PROJECT {} WITH CONFIGURATION {configuration} ===\n", project.name);
+                    let mut b = Builder {
+                        project: &project,
+                        target: &target,
+                        tc: &tc,
+                        quiet: o.quiet,
+                        gaps: Vec::new(),
+                        failed: Vec::new(),
+                    };
+                    let settings =
+                        settings_for(&project, &target, &configuration, &sdk, &o, action)?;
+                    match b.build(&settings) {
+                        Ok(app) => built.push((app, settings)),
+                        Err(e) => {
+                            if b.failed.is_empty() {
+                                b.failed.push(format!("{e:#}"));
+                            }
+                            eprintln!("error: {e:#}");
+                        }
+                    }
+                    gaps.extend(b.gaps);
+                    failed.extend(b.failed);
+                }
+                if !failed.is_empty() {
+                    code = 65;
+                    break;
+                }
+                if action == "archive" {
+                    let path = o.archive_path.clone().unwrap_or_else(|| {
+                        PathBuf::from(format!(
+                            "{}.xcarchive",
+                            o.scheme.clone().unwrap_or_else(|| target_names[0].clone())
+                        ))
+                    });
+                    let (app, settings) = built
+                        .first()
+                        .ok_or_else(|| anyhow!("archive produced no application"))?;
+                    write_archive(
+                        &path,
+                        app,
+                        settings,
+                        o.scheme.as_deref().unwrap_or(&target_names[0]),
+                    )?;
+                    println!("** ARCHIVE SUCCEEDED **\n");
+                } else {
+                    println!("** BUILD SUCCEEDED **\n");
+                }
+            }
+            other => {
+                let g = Gap::new(
+                    Kind::UnsupportedFeature,
+                    TOOL,
+                    "action",
+                    "banane:xcodebuild",
+                    &format!("action {other}"),
+                    &format!("xcodebuild action '{other}' is not supported yet"),
+                );
+                eprintln!("error: {}", g.message);
+                gaps.push(g);
+                failed.push(format!("action {other}"));
+                code = 65;
+                break;
+            }
+        }
+    }
+    if !failed.is_empty() {
+        eprintln!(
+            "\n** {} FAILED **\n\nThe following build commands failed:",
+            if archiving { "ARCHIVE" } else { "BUILD" }
+        );
+        for f in &failed {
+            eprintln!("\t{f}");
+        }
+        eprintln!(
+            "({} failure{})",
+            failed.len(),
+            if failed.len() == 1 { "" } else { "s" }
+        );
+    }
+    // One record per distinct gap per run.
+    let mut seen = std::collections::HashSet::new();
+    gaps.retain(|g| seen.insert(g.fingerprint.clone()));
+    if !gaps.is_empty() {
+        build_gaps::record(&gaps);
+        for g in &gaps {
+            eprintln!(
+                "banane: gap {} {} {} {}",
+                g.fingerprint,
+                g.kind.as_str(),
+                g.component,
+                g.subject
+            );
+        }
+    }
+    Ok(code)
+}
+
+fn open_project(o: &Opts) -> Result<Project> {
+    if let Some(ws) = &o.workspace {
+        let projects = workspace_projects(ws)?;
+        // Pick the project that has the scheme (shared scheme file or a target of that name).
+        if let Some(scheme) = &o.scheme {
+            for p in &projects {
+                let project = Project::open(p)?;
+                if xcodeproj::find_scheme(&project, scheme).is_ok() {
+                    return Ok(project);
+                }
+            }
+            bail!(
+                "the workspace {} does not contain a scheme named {scheme}",
+                ws.display()
+            );
+        }
+        bail!("when building a workspace, -scheme is required");
+    }
+    let path = match &o.project {
+        Some(p) => p.clone(),
+        None => xcodeproj::find_project_in(Path::new("."))?,
+    };
+    Project::open(&path)
+}
+
+/// Project paths listed in a workspace's `contents.xcworkspacedata`.
+fn workspace_projects(ws: &Path) -> Result<Vec<PathBuf>> {
+    let data = ws.join("contents.xcworkspacedata");
+    let xml =
+        std::fs::read_to_string(&data).with_context(|| format!("reading {}", data.display()))?;
+    let base = ws.parent().unwrap_or(Path::new("."));
+    let mut out = Vec::new();
+    for chunk in xml.split("<FileRef").skip(1) {
+        let Some(loc) = chunk
+            .split("location")
+            .nth(1)
+            .and_then(|r| r.split('"').nth(1))
+        else {
+            continue;
+        };
+        let (kind, path) = loc.split_once(':').unwrap_or(("group", loc));
+        let p = match kind {
+            "absolute" => PathBuf::from(path),
+            _ => base.join(path),
+        };
+        if p.extension().is_some_and(|e| e == "xcodeproj") {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+fn list(project: &Project, json: bool) -> Result<u8> {
+    let targets: Vec<String> = project.targets()?.into_iter().map(|t| t.name).collect();
+    let configs: Vec<String> = project
+        .project_configurations()?
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    let mut schemes = xcodeproj::scheme_names(project);
+    if schemes.is_empty() {
+        schemes = targets.clone();
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &serde_json::json!({"project": {"name": project.name, "targets": targets, "configurations": configs, "schemes": schemes}})
+            )?
+        );
+        return Ok(0);
+    }
+    println!(
+        "Information about project \"{}\":\n    Targets:",
+        project.name
+    );
+    for t in &targets {
+        println!("        {t}");
+    }
+    println!("\n    Build Configurations:");
+    for c in &configs {
+        println!("        {c}");
+    }
+    println!("\n    If no build configuration is specified and -scheme is not passed then \"{}\" is used.\n\n    Schemes:", project.default_configuration()?);
+    for s in &schemes {
+        println!("        {s}");
+    }
+    println!();
+    Ok(0)
+}
+
+/// Built-in defaults, roughly what Xcode sets for an iOS app target.
+fn defaults(
+    project: &Project,
+    target: &Target,
+    configuration: &str,
+    sdk: &Sdk,
+    o: &Opts,
+    action: &str,
+) -> Settings {
+    let project_dir = abs(&project.dir);
+    let source_root = abs(&project.source_root());
+    let mut d = indexmap::IndexMap::new();
+    let mut put = |k: &str, v: String| {
+        d.insert(k.to_string(), v);
+    };
+    put("ACTION", action.to_string());
+    put("PROJECT_NAME", project.name.clone());
+    put(
+        "PROJECT_FILE_PATH",
+        abs(&project.path).display().to_string(),
+    );
+    put("PROJECT_DIR", project_dir.display().to_string());
+    put("SRCROOT", source_root.display().to_string());
+    put("SOURCE_ROOT", source_root.display().to_string());
+    put("TARGET_NAME", target.name.clone());
+    put("TARGETNAME", target.name.clone());
+    put(
+        "PRODUCT_NAME",
+        target
+            .product_name
+            .clone()
+            .unwrap_or_else(|| target.name.clone()),
+    );
+    put(
+        "PRODUCT_TYPE",
+        target.product_type.clone().unwrap_or_default(),
+    );
+    put("CONFIGURATION", configuration.to_string());
+    put("SDKROOT", sdk.path.display().to_string());
+    put("SDK_DIR", sdk.path.display().to_string());
+    put("SDK_NAME", sdk.canonical_name.clone());
+    put("SDK_VERSION", sdk.version.clone());
+    put("PLATFORM_NAME", "iphoneos".into());
+    put("PLATFORM_DISPLAY_NAME", "iOS".into());
+    put("EFFECTIVE_PLATFORM_NAME", "-iphoneos".into());
+    put(
+        "CORRESPONDING_SIMULATOR_PLATFORM_NAME",
+        "iphonesimulator".into(),
+    );
+    put("DEVELOPER_DIR", env::developer_dir().display().to_string());
+    put("ARCHS", "arm64".into());
+    put("NATIVE_ARCH", "arm64".into());
+    put("CURRENT_ARCH", "arm64".into());
+    put("VALID_ARCHS", "arm64".into());
+    put(
+        "IPHONEOS_DEPLOYMENT_TARGET",
+        sdk.default_deployment_target(),
+    );
+    put("TARGETED_DEVICE_FAMILY", "1".into());
+    put("DEVELOPMENT_LANGUAGE", "en".into());
+    put("SYMROOT", format!("{}/build", project_dir.display()));
+    put("OBJROOT", "$(SYMROOT)".into());
+    put("BUILD_DIR", "$(SYMROOT)".into());
+    put("BUILD_ROOT", "$(SYMROOT)".into());
+    put(
+        "CONFIGURATION_BUILD_DIR",
+        "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)".into(),
+    );
+    put("BUILT_PRODUCTS_DIR", "$(CONFIGURATION_BUILD_DIR)".into());
+    put(
+        "PROJECT_TEMP_DIR",
+        "$(OBJROOT)/$(PROJECT_NAME).build".into(),
+    );
+    put(
+        "CONFIGURATION_TEMP_DIR",
+        "$(PROJECT_TEMP_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)".into(),
+    );
+    put(
+        "TARGET_TEMP_DIR",
+        "$(CONFIGURATION_TEMP_DIR)/$(TARGET_NAME).build".into(),
+    );
+    put("TEMP_DIR", "$(TARGET_TEMP_DIR)".into());
+    put(
+        "DERIVED_FILE_DIR",
+        "$(TARGET_TEMP_DIR)/DerivedSources".into(),
+    );
+    put("OBJECT_FILE_DIR", "$(TARGET_TEMP_DIR)/Objects".into());
+    put("MODULE_CACHE_DIR", "$(OBJROOT)/ModuleCache.noindex".into());
+    put("WRAPPER_EXTENSION", "app".into());
+    put("WRAPPER_SUFFIX", ".app".into());
+    put("WRAPPER_NAME", "$(PRODUCT_NAME).app".into());
+    put("FULL_PRODUCT_NAME", "$(WRAPPER_NAME)".into());
+    put("EXECUTABLE_NAME", "$(PRODUCT_NAME)".into());
+    put("EXECUTABLE_FOLDER_PATH", "$(WRAPPER_NAME)".into());
+    put(
+        "EXECUTABLE_PATH",
+        "$(WRAPPER_NAME)/$(EXECUTABLE_NAME)".into(),
+    );
+    put("CONTENTS_FOLDER_PATH", "$(WRAPPER_NAME)".into());
+    put(
+        "UNLOCALIZED_RESOURCES_FOLDER_PATH",
+        "$(WRAPPER_NAME)".into(),
+    );
+    put("INFOPLIST_PATH", "$(WRAPPER_NAME)/Info.plist".into());
+    put("TARGET_BUILD_DIR", "$(CONFIGURATION_BUILD_DIR)".into());
+    put(
+        "CODESIGNING_FOLDER_PATH",
+        "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)".into(),
+    );
+    put("CLANG_ENABLE_MODULES", "YES".into());
+    put("CLANG_ENABLE_OBJC_ARC", "NO".into());
+    put(
+        "GCC_OPTIMIZATION_LEVEL",
+        if configuration == "Debug" {
+            "0".into()
+        } else {
+            "s".into()
+        },
+    );
+    put("GCC_C_LANGUAGE_STANDARD", "gnu17".into());
+    put("CLANG_CXX_LANGUAGE_STANDARD", "gnu++20".into());
+    put("CODE_SIGN_IDENTITY", "-".into());
+    put("CODE_SIGNING_ALLOWED", "YES".into());
+    put(
+        "LD_RUNPATH_SEARCH_PATHS",
+        "@executable_path/Frameworks".into(),
+    );
+    put("DEAD_CODE_STRIPPING", "YES".into());
+    put("PRODUCT_BUNDLE_PACKAGE_TYPE", "APPL".into());
+    put("PLIST_FILE_OUTPUT_FORMAT", "binary".into());
+    put("INFOPLIST_OUTPUT_FORMAT", "binary".into());
+    let mut s = Settings::new();
+    s.push_layer(d);
+    if let Some(dd) = &o.derived_data {
+        let dd = abs(dd);
+        let mut l = indexmap::IndexMap::new();
+        l.insert(
+            "SYMROOT".to_string(),
+            format!("{}/Build/Products", dd.display()),
+        );
+        l.insert(
+            "OBJROOT".to_string(),
+            format!("{}/Build/Intermediates.noindex", dd.display()),
+        );
+        l.insert(
+            "MODULE_CACHE_DIR".to_string(),
+            format!("{}/ModuleCache.noindex", dd.display()),
+        );
+        s.push_layer(l);
+    }
+    if action == "archive" {
+        let mut l = indexmap::IndexMap::new();
+        let base = o
+            .archive_path
+            .clone()
+            .map(|p| abs(&p))
+            .unwrap_or_else(|| project_dir.join("build/Archive"));
+        l.insert(
+            "OBJROOT".to_string(),
+            format!("{}.intermediates", base.display()),
+        );
+        l.insert(
+            "SYMROOT".to_string(),
+            format!("{}.intermediates/Products", base.display()),
+        );
+        s.push_layer(l);
+    }
+    s
+}
+
+fn settings_for(
+    project: &Project,
+    target: &Target,
+    configuration: &str,
+    sdk: &Sdk,
+    o: &Opts,
+    action: &str,
+) -> Result<Settings> {
+    let mut s = project.resolve_settings(
+        target,
+        configuration,
+        defaults(project, target, configuration, sdk, o, action),
+        &o.overrides,
+    )?;
+    // Whatever the project says, banane builds against the resolved SDK path.
+    let sdkroot = s.get("SDKROOT");
+    if !Path::new(&sdkroot).join("SDKSettings.json").exists() {
+        s.set("SDKROOT", sdk.path.display().to_string());
+    }
+    Ok(s)
+}
+
+fn abs(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|c| c.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    }
+}
+
+struct Builder<'a> {
+    project: &'a Project,
+    target: &'a Target,
+    tc: &'a Toolchain,
+    quiet: bool,
+    gaps: Vec<Gap>,
+    failed: Vec<String>,
+}
+
+impl<'a> Builder<'a> {
+    fn unsupported(&mut self, phase: &str, subject: &str, message: &str) {
+        let g = Gap::new(
+            Kind::UnsupportedFeature,
+            TOOL,
+            phase,
+            "banane:xcodebuild",
+            subject,
+            message,
+        );
+        eprintln!("error: {message} (not supported by banane yet)");
+        self.gaps.push(g);
+        self.failed.push(format!("{phase}: {subject}"));
+    }
+
+    fn log(&self, line: String) {
+        if !self.quiet {
+            println!("{line}");
+        }
+    }
+
+    /// Builds the target and returns the path of the built `.app`.
+    fn build(&mut self, s: &Settings) -> Result<PathBuf> {
+        let product_type = s.get("PRODUCT_TYPE");
+        if product_type != APP_PRODUCT {
+            self.unsupported("target", &format!("product type {product_type}"), &format!("target {} has product type {product_type}; banane builds application targets only", self.target.name));
+            bail!("unsupported target");
+        }
+        let app = PathBuf::from(s.get("CONFIGURATION_BUILD_DIR")).join(s.get("WRAPPER_NAME"));
+        let objdir = PathBuf::from(s.get("OBJECT_FILE_DIR")).join("arm64");
+        std::fs::create_dir_all(&app)?;
+        std::fs::create_dir_all(&objdir)?;
+
+        let phases = self.project.build_phases(self.target)?;
+        let mut objects = Vec::new();
+        let mut link_extra: Vec<String> = Vec::new();
+        let mut uses_cxx = false;
+        let header_dirs = self.header_dirs();
+
+        for phase in &phases {
+            match phase.isa.as_str() {
+                "PBXSourcesBuildPhase" => {
+                    for f in &phase.files {
+                        let ext = f
+                            .path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let lang = match ext.as_str() {
+                            "m" => "objective-c",
+                            "mm" => {
+                                uses_cxx = true;
+                                "objective-c++"
+                            }
+                            "c" => "c",
+                            "cc" | "cpp" | "cxx" => {
+                                uses_cxx = true;
+                                "c++"
+                            }
+                            "swift" => {
+                                self.unsupported(
+                                    "compile",
+                                    "swift sources",
+                                    &format!("compiling Swift ({})", f.path.display()),
+                                );
+                                continue;
+                            }
+                            "metal" | "intentdefinition" | "xcdatamodeld" | "storyboard" => {
+                                self.unsupported(
+                                    "compile",
+                                    &format!("source type .{ext}"),
+                                    &format!("compiling {}", f.path.display()),
+                                );
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        let stem = f
+                            .path
+                            .file_stem()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or("source");
+                        let obj = objdir.join(format!(
+                            "{stem}-{}.o",
+                            &f.id[f.id.len().saturating_sub(8)..]
+                        ));
+                        if self.compile(
+                            s,
+                            &f.path,
+                            lang,
+                            &obj,
+                            f.compiler_flags.as_deref(),
+                            &header_dirs,
+                        ) {
+                            objects.push(obj);
+                        }
+                    }
+                }
+                "PBXFrameworksBuildPhase" => {
+                    for f in &phase.files {
+                        let name = f.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if let Some(fw) = name.strip_suffix(".framework") {
+                            if f.source_tree == "SDKROOT" {
+                                link_extra.extend(["-framework".into(), fw.to_string()]);
+                            } else {
+                                self.unsupported(
+                                    "link",
+                                    "embedded framework",
+                                    &format!("linking non-SDK framework {}", f.path.display()),
+                                );
+                            }
+                        } else if let Some(lib) = name.strip_prefix("lib").and_then(|n| {
+                            n.strip_suffix(".tbd").or_else(|| n.strip_suffix(".dylib"))
+                        }) {
+                            link_extra.push(format!("-l{lib}"));
+                        } else if name.ends_with(".a") {
+                            let p = if f.source_tree == "BUILT_PRODUCTS_DIR" {
+                                PathBuf::from(s.get("BUILT_PRODUCTS_DIR")).join(&f.path)
+                            } else {
+                                f.path.clone()
+                            };
+                            link_extra.push(p.display().to_string());
+                        }
+                    }
+                }
+                "PBXResourcesBuildPhase" => self.copy_resources(phase, &app)?,
+                "PBXShellScriptBuildPhase" => self.run_script(phase, s)?,
+                "PBXHeadersBuildPhase" => {}
+                "PBXCopyFilesBuildPhase" => {
+                    if !phase.files.is_empty() {
+                        self.unsupported(
+                            "copy-files",
+                            "copy files build phase",
+                            "copy files build phases (such as Embed Frameworks)",
+                        );
+                    }
+                }
+                other => self.unsupported("build-phase", other, &format!("build phase {other}")),
+            }
+        }
+        if !self.failed.is_empty() {
+            bail!("build failed");
+        }
+
+        let exe = app.join(s.get("EXECUTABLE_NAME"));
+        self.link(s, &objects, &link_extra, uses_cxx, &exe)?;
+        self.process_info_plist(s, &app)?;
+        std::fs::write(app.join("PkgInfo"), "APPL????")?;
+        if let Ok(profile) = std::env::var("BANANE_PROVISIONING_PROFILE") {
+            if !profile.is_empty() {
+                std::fs::copy(&profile, app.join("embedded.mobileprovision"))
+                    .with_context(|| format!("copying provisioning profile {profile}"))?;
+            }
+        }
+        if s.bool("CODE_SIGNING_ALLOWED") {
+            self.codesign(s, &app)?;
+        }
+        Ok(app)
+    }
+
+    /// Directories containing project headers, for `#import "Foo.h"` across groups.
+    fn header_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = BTreeSet::new();
+        for p in self.project.all_file_paths() {
+            if p.extension().is_some_and(|e| e == "h" || e == "hpp") {
+                if let Some(d) = p.parent() {
+                    dirs.insert(abs(d));
+                }
+            }
+        }
+        dirs.into_iter().collect()
+    }
+
+    fn base_clang_args(&self, s: &Settings) -> Vec<String> {
+        vec![
+            "-target".into(),
+            format!("arm64-apple-ios{}", s.get("IPHONEOS_DEPLOYMENT_TARGET")),
+            "-isysroot".into(),
+            s.get("SDKROOT"),
+        ]
+    }
+
+    fn compile(
+        &mut self,
+        s: &Settings,
+        src: &Path,
+        lang: &str,
+        obj: &Path,
+        file_flags: Option<&str>,
+        header_dirs: &[PathBuf],
+    ) -> bool {
+        let mut args = vec!["-x".to_string(), lang.to_string()];
+        args.extend(self.base_clang_args(s));
+        let opt = s.get("GCC_OPTIMIZATION_LEVEL");
+        args.push(format!("-O{}", if opt.is_empty() { "0" } else { &opt }));
+        if s.get("DEBUG_INFORMATION_FORMAT").is_empty()
+            || s.get("GCC_GENERATE_DEBUGGING_SYMBOLS") != "NO"
+        {
+            args.push("-g".into());
+        }
+        if lang.starts_with("objective-c") && s.bool("CLANG_ENABLE_OBJC_ARC") {
+            args.push("-fobjc-arc".into());
+        }
+        if s.bool("CLANG_ENABLE_MODULES") {
+            args.push("-fmodules".into());
+            args.push(format!(
+                "-fmodules-cache-path={}",
+                s.get("MODULE_CACHE_DIR")
+            ));
+        }
+        if lang.contains("++") {
+            args.push(format!("-std={}", s.get("CLANG_CXX_LANGUAGE_STANDARD")));
+        } else {
+            args.push(format!("-std={}", s.get("GCC_C_LANGUAGE_STANDARD")));
+        }
+        for d in split_list(&s.get("GCC_PREPROCESSOR_DEFINITIONS")) {
+            if d != "$(inherited)" {
+                args.push(format!("-D{d}"));
+            }
+        }
+        for d in header_dirs {
+            args.push(format!("-iquote{}", d.display()));
+        }
+        for d in s.list("USER_HEADER_SEARCH_PATHS") {
+            args.push(format!("-iquote{}", d.trim_end_matches("/**")));
+        }
+        for d in s.list("HEADER_SEARCH_PATHS") {
+            args.push(format!("-I{}", d.trim_end_matches("/**")));
+        }
+        for d in s.list("FRAMEWORK_SEARCH_PATHS") {
+            args.push(format!("-F{}", d.trim_end_matches("/**")));
+        }
+        let prefix = s.get("GCC_PREFIX_HEADER");
+        if !prefix.is_empty() {
+            let p = Path::new(&prefix);
+            let p = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                PathBuf::from(s.get("SRCROOT")).join(p)
+            };
+            args.push("-include".into());
+            args.push(p.display().to_string());
+        }
+        args.extend(s.list("WARNING_CFLAGS"));
+        args.extend(s.list("OTHER_CFLAGS"));
+        if lang.contains("++") {
+            args.extend(s.list("OTHER_CPLUSPLUSFLAGS"));
+        }
+        if let Some(f) = file_flags {
+            args.extend(split_list(&expand(s, f)));
+        }
+        args.extend([
+            "-c".into(),
+            src.display().to_string(),
+            "-o".into(),
+            obj.display().to_string(),
+        ]);
+        self.log(format!(
+            "CompileC {} {} normal arm64 {lang} com.apple.compilers.llvm.clang.1_0.compiler",
+            obj.display(),
+            src.display()
+        ));
+        let out = Command::new(&self.tc.clang).args(&args).output();
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                self.failed.push(format!("CompileC {}", src.display()));
+                eprintln!("error: running {}: {e}", self.tc.clang.display());
+                return false;
+            }
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        if !out.status.success() {
+            let file = src.file_name().and_then(|f| f.to_str()).unwrap_or("");
+            let mut g = gaps_from_clang(&stderr, TOOL, &src.display().to_string());
+            if g.is_empty() {
+                g.push(
+                    Gap::new(
+                        Kind::ToolFailure,
+                        TOOL,
+                        "compile",
+                        "unknown",
+                        &format!("compile {file}"),
+                        stderr
+                            .lines()
+                            .find(|l| l.contains("error:"))
+                            .unwrap_or("compile failed"),
+                    )
+                    .with_location(src.display().to_string()),
+                );
+            }
+            self.gaps.extend(g);
+            self.failed.push(format!(
+                "CompileC {} {} normal arm64 {lang}",
+                obj.display(),
+                src.display()
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn link(
+        &mut self,
+        s: &Settings,
+        objects: &[PathBuf],
+        extra: &[String],
+        cxx: bool,
+        exe: &Path,
+    ) -> Result<()> {
+        let mut args = self.base_clang_args(s);
+        args.push("-fuse-ld=lld".into());
+        let (ld, ld_pre) = &self.tc.ld;
+        if ld_pre.is_empty() {
+            args.push(format!("--ld-path={}", ld.display()));
+        }
+        args.extend(objects.iter().map(|o| o.display().to_string()));
+        args.extend(extra.iter().cloned());
+        for d in s.list("LIBRARY_SEARCH_PATHS") {
+            args.push(format!("-L{}", d.trim_end_matches("/**")));
+        }
+        for d in s.list("FRAMEWORK_SEARCH_PATHS") {
+            args.push(format!("-F{}", d.trim_end_matches("/**")));
+        }
+        for r in s.list("LD_RUNPATH_SEARCH_PATHS") {
+            args.push(format!("-Wl,-rpath,{r}"));
+        }
+        if s.bool("DEAD_CODE_STRIPPING") {
+            args.push("-Wl,-dead_strip".into());
+        }
+        if cxx {
+            args.push("-lc++".into());
+        }
+        if s.bool("CLANG_ENABLE_OBJC_ARC") {
+            args.push("-fobjc-arc".into());
+        }
+        args.extend(s.list("OTHER_LDFLAGS"));
+        args.extend(["-o".into(), exe.display().to_string()]);
+        self.log(format!(
+            "Ld {} normal (in target '{}' from project '{}')",
+            exe.display(),
+            self.target.name,
+            self.project.name
+        ));
+        let out = Command::new(&self.tc.clang)
+            .args(&args)
+            .output()
+            .with_context(|| format!("running {}", self.tc.clang.display()))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        if !out.status.success() {
+            let mut g = gaps_from_linker(&stderr, TOOL);
+            if g.is_empty() {
+                g.push(Gap::new(
+                    Kind::ToolFailure,
+                    TOOL,
+                    "link",
+                    "unknown",
+                    "link",
+                    stderr
+                        .lines()
+                        .find(|l| l.contains("error"))
+                        .unwrap_or("link failed"),
+                ));
+            }
+            self.gaps.extend(g);
+            self.failed.push(format!("Ld {} normal", exe.display()));
+            bail!("linking failed");
+        }
+        Ok(())
+    }
+
+    fn copy_resources(&mut self, phase: &BuildPhase, app: &Path) -> Result<()> {
+        for f in &phase.files {
+            let ext = f.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            match ext {
+                "xcassets" => {
+                    self.unsupported(
+                        "compile-assets",
+                        "asset catalog",
+                        &format!("compiling asset catalog {}", f.path.display()),
+                    );
+                    continue;
+                }
+                "storyboard" | "xib" => {
+                    self.unsupported(
+                        "compile-interface",
+                        &format!("interface builder .{ext}"),
+                        &format!("compiling {}", f.path.display()),
+                    );
+                    continue;
+                }
+                "xcstrings" | "xcprivacy" => {
+                    // String catalogs and privacy manifests: not compiled yet.
+                    if ext == "xcstrings" {
+                        self.unsupported(
+                            "compile-strings",
+                            "string catalog",
+                            &format!("compiling {}", f.path.display()),
+                        );
+                    } else {
+                        let dest = app.join("PrivacyInfo.xcprivacy");
+                        std::fs::copy(&f.path, dest)
+                            .with_context(|| format!("copying {}", f.path.display()))?;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if f.isa == "PBXVariantGroup" {
+                self.unsupported(
+                    "copy-resources",
+                    "localized resources",
+                    &format!("copying localized resource {}", f.path.display()),
+                );
+                continue;
+            }
+            let name = f
+                .path
+                .file_name()
+                .ok_or_else(|| anyhow!("resource without a name"))?;
+            let dest = app.join(name);
+            self.log(format!(
+                "CpResource {} {}",
+                f.path.display(),
+                dest.display()
+            ));
+            copy_recursive(&f.path, &dest)
+                .with_context(|| format!("copying resource {}", f.path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Runs a shell script build phase with every build setting in its environment,
+    /// as Xcode does.
+    fn run_script(&mut self, phase: &BuildPhase, s: &Settings) -> Result<()> {
+        if phase.run_only_for_deployment_postprocessing
+            && s.get("ACTION") != "install"
+            && s.get("ACTION") != "archive"
+        {
+            return Ok(());
+        }
+        let script = phase.shell_script.clone().unwrap_or_default();
+        let shell = phase.shell_path.clone().unwrap_or_else(|| "/bin/sh".into());
+        let name = phase.name.clone().unwrap_or_else(|| "Run Script".into());
+        let temp = PathBuf::from(s.get("TARGET_TEMP_DIR"));
+        std::fs::create_dir_all(&temp)?;
+        let file = temp.join(format!(
+            "Script-{}.sh",
+            name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        ));
+        std::fs::write(&file, format!("#!{shell}\n{script}"))?;
+        // Use the named shell if it exists here, else fall back to sh from PATH.
+        let program = if Path::new(&shell).exists() {
+            shell.clone()
+        } else {
+            Path::new(&shell)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or("sh")
+                .to_string()
+        };
+        self.log(format!("PhaseScriptExecution {name} {}", file.display()));
+        let mut cmd = Command::new(&program);
+        cmd.arg(&file).current_dir(s.get("SRCROOT"));
+        for k in s.keys() {
+            cmd.env(&k, s.get(&k));
+        }
+        cmd.env("SCRIPT_INPUT_FILE_COUNT", "0")
+            .env("SCRIPT_OUTPUT_FILE_COUNT", "0");
+        let status = match cmd.status() {
+            Ok(st) => st,
+            Err(e) => {
+                self.unsupported(
+                    "run-script",
+                    &format!("script shell {shell}"),
+                    &format!("running script phase '{name}' with {program}: {e}"),
+                );
+                return Ok(());
+            }
+        };
+        if !status.success() {
+            let g = Gap::new(
+                Kind::ToolFailure,
+                TOOL,
+                "run-script",
+                "project",
+                &format!("script phase {name}"),
+                &format!("script phase '{name}' exited with {status}"),
+            );
+            eprintln!("error: {}", g.message);
+            self.gaps.push(g);
+            self.failed.push(format!("PhaseScriptExecution {name}"));
+        }
+        Ok(())
+    }
+
+    fn process_info_plist(&mut self, s: &Settings, app: &Path) -> Result<()> {
+        let mut dict = plist::Dictionary::new();
+        let file = s.get("INFOPLIST_FILE");
+        if !file.is_empty() {
+            let p = Path::new(&file);
+            let p = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                PathBuf::from(s.get("SRCROOT")).join(p)
+            };
+            let v = plist::Value::from_file(&p)
+                .with_context(|| format!("reading Info.plist {}", p.display()))?;
+            dict = v
+                .into_dictionary()
+                .ok_or_else(|| anyhow!("{} is not a dictionary", p.display()))?;
+        }
+        let generate = s.bool("GENERATE_INFOPLIST_FILE");
+        let set_default = |d: &mut plist::Dictionary, k: &str, v: plist::Value| {
+            if !d.contains_key(k) {
+                d.insert(k.to_string(), v);
+            }
+        };
+        if generate || file.is_empty() {
+            for key in s.keys() {
+                if let Some(k) = key.strip_prefix("INFOPLIST_KEY_") {
+                    let raw = s.get(&key);
+                    let v = info_value(k, &raw);
+                    set_default(&mut dict, k, v);
+                }
+            }
+            set_default(
+                &mut dict,
+                "CFBundleDevelopmentRegion",
+                "$(DEVELOPMENT_LANGUAGE)".into(),
+            );
+            set_default(&mut dict, "CFBundleExecutable", "$(EXECUTABLE_NAME)".into());
+            set_default(
+                &mut dict,
+                "CFBundleIdentifier",
+                "$(PRODUCT_BUNDLE_IDENTIFIER)".into(),
+            );
+            set_default(&mut dict, "CFBundleInfoDictionaryVersion", "6.0".into());
+            set_default(&mut dict, "CFBundleName", "$(PRODUCT_NAME)".into());
+            set_default(
+                &mut dict,
+                "CFBundlePackageType",
+                "$(PRODUCT_BUNDLE_PACKAGE_TYPE)".into(),
+            );
+            set_default(
+                &mut dict,
+                "CFBundleShortVersionString",
+                "$(MARKETING_VERSION)".into(),
+            );
+            set_default(
+                &mut dict,
+                "CFBundleVersion",
+                "$(CURRENT_PROJECT_VERSION)".into(),
+            );
+            set_default(&mut dict, "LSRequiresIPhoneOS", true.into());
+        }
+        let mut v = plist::Value::Dictionary(dict);
+        expand_plist(&mut v, s);
+        let mut dict = v.into_dictionary().unwrap_or_default();
+        // Keys Xcode adds to every device build.
+        dict.insert(
+            "CFBundleSupportedPlatforms".into(),
+            plist::Value::Array(vec!["iPhoneOS".into()]),
+        );
+        dict.insert("DTPlatformName".into(), "iphoneos".into());
+        dict.insert("DTPlatformVersion".into(), s.get("SDK_VERSION").into());
+        dict.insert("DTSDKName".into(), s.get("SDK_NAME").into());
+        dict.insert(
+            "DTCompiler".into(),
+            "com.apple.compilers.llvm.clang.1_0".into(),
+        );
+        dict.insert(
+            "MinimumOSVersion".into(),
+            s.get("IPHONEOS_DEPLOYMENT_TARGET").into(),
+        );
+        let families: Vec<plist::Value> = s
+            .get("TARGETED_DEVICE_FAMILY")
+            .split(',')
+            .filter_map(|f| f.trim().parse::<i64>().ok())
+            .map(plist::Value::from)
+            .collect();
+        dict.insert("UIDeviceFamily".into(), plist::Value::Array(families));
+        if !dict.contains_key("CFBundleExecutable") {
+            dict.insert("CFBundleExecutable".into(), s.get("EXECUTABLE_NAME").into());
+        }
+        if dict
+            .get("CFBundleIdentifier")
+            .and_then(|v| v.as_string())
+            .is_none_or(str::is_empty)
+        {
+            self.unsupported(
+                "process-info-plist",
+                "missing bundle identifier",
+                "the app has no bundle identifier (set PRODUCT_BUNDLE_IDENTIFIER)",
+            );
+            bail!("missing bundle identifier");
+        }
+        let dest = app.join("Info.plist");
+        self.log(format!(
+            "ProcessInfoPlistFile {} {}",
+            dest.display(),
+            if file.is_empty() {
+                "(generated)".into()
+            } else {
+                file
+            }
+        ));
+        let v = plist::Value::Dictionary(dict);
+        if s.get("INFOPLIST_OUTPUT_FORMAT") == "XML" || s.get("INFOPLIST_OUTPUT_FORMAT") == "xml" {
+            v.to_file_xml(&dest)?;
+        } else {
+            v.to_file_binary(&dest)?;
+        }
+        Ok(())
+    }
+
+    fn codesign(&mut self, s: &Settings, app: &Path) -> Result<()> {
+        let identity = s.get("CODE_SIGN_IDENTITY");
+        let ent_file = s.get("CODE_SIGN_ENTITLEMENTS");
+        let entitlements = if ent_file.is_empty() {
+            None
+        } else {
+            let p = Path::new(&ent_file);
+            let p = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                PathBuf::from(s.get("SRCROOT")).join(p)
+            };
+            let mut v = plist::Value::from_file(&p)
+                .with_context(|| format!("reading entitlements {}", p.display()))?;
+            expand_plist(&mut v, s);
+            let mut buf = Vec::new();
+            v.to_writer_xml(&mut buf)?;
+            Some(String::from_utf8(buf)?)
+        };
+        let identity = if identity.is_empty() {
+            "-".to_string()
+        } else {
+            identity
+        };
+        let used = sign(&SignRequest {
+            path: app,
+            identity: &identity,
+            entitlements_xml: entitlements,
+            identifier: None,
+        })?;
+        self.log(format!(
+            "CodeSign {}\n    Signing Identity:     \"{}\"",
+            app.display(),
+            if used == "-" {
+                "Sign to Run Locally"
+            } else {
+                &used
+            }
+        ));
+        Ok(())
+    }
+}
+
+/// Converts an `INFOPLIST_KEY_*` setting value to a plist value.
+fn info_value(key: &str, raw: &str) -> plist::Value {
+    let list_keys = [
+        "UISupportedInterfaceOrientations",
+        "UISupportedInterfaceOrientations_iPad",
+        "UISupportedInterfaceOrientations_iPhone",
+        "UIRequiredDeviceCapabilities",
+    ];
+    if list_keys.contains(&key) {
+        return plist::Value::Array(
+            split_list(raw)
+                .into_iter()
+                .map(plist::Value::from)
+                .collect(),
+        );
+    }
+    match raw {
+        "YES" => true.into(),
+        "NO" => false.into(),
+        _ => raw.into(),
+    }
+}
+
+fn expand_plist(v: &mut plist::Value, s: &Settings) {
+    match v {
+        plist::Value::String(st) => {
+            if st.contains('$') {
+                *st = expand(s, st);
+            }
+        }
+        plist::Value::Array(a) => a.iter_mut().for_each(|x| expand_plist(x, s)),
+        plist::Value::Dictionary(d) => {
+            for (_, x) in d.iter_mut() {
+                expand_plist(x, s);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn copy_recursive(src: &Path, dest: &Path) -> Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dest)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            copy_recursive(&e.path(), &dest.join(e.file_name()))?;
+        }
+    } else {
+        std::fs::copy(src, dest)?;
+    }
+    Ok(())
+}
+
+fn write_archive(path: &Path, app: &Path, s: &Settings, scheme: &str) -> Result<()> {
+    let apps = path.join("Products/Applications");
+    let _ = std::fs::remove_dir_all(path);
+    std::fs::create_dir_all(&apps)?;
+    std::fs::create_dir_all(path.join("dSYMs"))?;
+    let name = app.file_name().ok_or_else(|| anyhow!("bad app path"))?;
+    copy_recursive(app, &apps.join(name))?;
+    let info = plist::Value::from_file(app.join("Info.plist"))?;
+    let get = |k: &str| {
+        info.as_dictionary()
+            .and_then(|d| d.get(k))
+            .and_then(|v| v.as_string())
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut props = plist::Dictionary::new();
+    props.insert(
+        "ApplicationPath".into(),
+        format!("Applications/{}", name.to_string_lossy()).into(),
+    );
+    props.insert(
+        "CFBundleIdentifier".into(),
+        get("CFBundleIdentifier").into(),
+    );
+    props.insert(
+        "CFBundleShortVersionString".into(),
+        get("CFBundleShortVersionString").into(),
+    );
+    props.insert("CFBundleVersion".into(), get("CFBundleVersion").into());
+    props.insert(
+        "Architectures".into(),
+        plist::Value::Array(vec!["arm64".into()]),
+    );
+    let identity = s.get("CODE_SIGN_IDENTITY");
+    props.insert(
+        "SigningIdentity".into(),
+        if identity.is_empty() {
+            "-".into()
+        } else {
+            identity.into()
+        },
+    );
+    let mut d = plist::Dictionary::new();
+    d.insert(
+        "ApplicationProperties".into(),
+        plist::Value::Dictionary(props),
+    );
+    d.insert("ArchiveVersion".into(), plist::Value::Integer(2.into()));
+    d.insert(
+        "CreationDate".into(),
+        plist::Value::Date(std::time::SystemTime::now().into()),
+    );
+    d.insert("Name".into(), s.get("PRODUCT_NAME").into());
+    d.insert("SchemeName".into(), scheme.into());
+    plist::Value::Dictionary(d).to_file_xml(path.join("Info.plist"))?;
+    Ok(())
+}
+
+fn export_archive(o: &Opts) -> Result<u8> {
+    let archive = o
+        .archive_path
+        .clone()
+        .ok_or_else(|| anyhow!("-exportArchive requires -archivePath"))?;
+    let export = o
+        .export_path
+        .clone()
+        .ok_or_else(|| anyhow!("-exportArchive requires -exportPath"))?;
+    let options = match &o.export_options {
+        Some(p) => {
+            Some(plist::Value::from_file(p).with_context(|| format!("reading {}", p.display()))?)
+        }
+        None => None,
+    };
+    let info = plist::Value::from_file(archive.join("Info.plist"))
+        .with_context(|| format!("{} is not an archive", archive.display()))?;
+    let app_rel = info
+        .as_dictionary()
+        .and_then(|d| d.get("ApplicationProperties"))
+        .and_then(|p| p.as_dictionary())
+        .and_then(|p| p.get("ApplicationPath"))
+        .and_then(|p| p.as_string())
+        .ok_or_else(|| anyhow!("{} has no application", archive.display()))?
+        .to_string();
+    let app = archive.join("Products").join(&app_rel);
+    let name = app
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("App")
+        .to_string();
+    std::fs::create_dir_all(&export)?;
+    let staging = export.join(".banane-export");
+    let _ = std::fs::remove_dir_all(&staging);
+    let payload_app = staging.join("Payload").join(app.file_name().unwrap());
+    copy_recursive(&app, &payload_app)?;
+    // Re-sign when a distribution identity is configured.
+    if std::env::var_os("BANANE_SIGNING_P12").is_some_and(|v| !v.is_empty()) {
+        sign(&SignRequest {
+            path: &payload_app,
+            identity: "distribution",
+            entitlements_xml: None,
+            identifier: None,
+        })?;
+    }
+    let ipa = export.join(format!("{name}.ipa"));
+    zip_dir(&staging, &ipa)?;
+    let _ = std::fs::remove_dir_all(&staging);
+    if let Some(opts) = options {
+        opts.to_file_xml(export.join("ExportOptions.plist"))?;
+    }
+    println!(
+        "Exported {name} to: {}\n** EXPORT SUCCEEDED **\n",
+        export.display()
+    );
+    Ok(0)
+}
+
+fn zip_dir(root: &Path, dest: &Path) -> Result<()> {
+    use std::io::Write;
+    let file =
+        std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let mut stack = vec![root.to_path_buf()];
+    let mut entries = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let p = e?.path();
+            if p.is_dir() {
+                entries.push((p.clone(), true));
+                stack.push(p);
+            } else {
+                entries.push((p, false));
+            }
+        }
+    }
+    entries.sort();
+    for (p, is_dir) in entries {
+        let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
+        let mode = if is_dir || is_executable(&p) {
+            0o755
+        } else {
+            0o644
+        };
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(mode);
+        if is_dir {
+            zip.add_directory(format!("{rel}/"), opts)?;
+        } else {
+            zip.start_file(rel, opts)?;
+            zip.write_all(&std::fs::read(&p)?)?;
+        }
+    }
+    zip.finish()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    // The app executable is the only file that needs the bit; it has no extension.
+    p.extension().is_none()
+}
