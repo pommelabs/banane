@@ -14,6 +14,9 @@ Usage:
   banane sdk add PATH            Register an SDK (a cerise iPhoneOS.sdk directory)
   banane sdk list                List registered SDKs
   banane toolchain use DIR       Use the clang/ld64.lld in DIR/bin instead of PATH
+  banane toolchain use-swift DIR Use the Swift toolchain in DIR (its root or usr/)
+  banane toolchain use-swift-build DIR
+                                 Build with Swift Build's swbuild in DIR
   banane toolchain show          Show the compiler and linker banane will use
   banane doctor                  Check the setup
   banane TOOL [ARGS...]          Run a tool directly, e.g. `banane xcodebuild -list`
@@ -39,8 +42,29 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 env::save_config(&cfg)?;
                 toolchain_show()
             }
+            ["use-swift", dir] => {
+                let mut cfg = env::load_config();
+                let dir = std::fs::canonicalize(dir)
+                    .with_context(|| format!("{dir} does not exist"))?;
+                cfg["swift_toolchain"] = json!(dir.to_string_lossy());
+                env::save_config(&cfg)?;
+                toolchain_show()
+            }
+            ["use-swift-build", dir] => {
+                let mut cfg = env::load_config();
+                let dir = std::fs::canonicalize(dir)
+                    .with_context(|| format!("{dir} does not exist"))?;
+                if !dir.join("swbuild").is_file() {
+                    bail!("{} has no swbuild", dir.display());
+                }
+                cfg["swift_build"] = json!(dir.to_string_lossy());
+                env::save_config(&cfg)?;
+                toolchain_show()
+            }
             ["show"] | [] => toolchain_show(),
-            _ => bail!("usage: banane toolchain use DIR | banane toolchain show"),
+            _ => bail!(
+                "usage: banane toolchain use DIR | banane toolchain use-swift DIR | banane toolchain use-swift-build DIR | banane toolchain show"
+            ),
         },
         Some("doctor") => doctor(),
         Some("--version") | Some("version") => {
@@ -132,6 +156,14 @@ fn toolchain_show() -> Result<u8> {
     let tc = env::toolchain()?;
     println!("clang: {}", tc.clang.display());
     println!("ld:    {} {}", tc.ld.0.display(), tc.ld.1.join(" "));
+    match &tc.swiftc {
+        Some(p) => println!("swiftc: {}", p.display()),
+        None => println!("swiftc: not found (needed only for Swift sources)"),
+    }
+    match crate::engine::swift_build_dir() {
+        Some(d) => println!("engine: Swift Build ({})", d.join("swbuild").display()),
+        None => println!("engine: banane's own build steps"),
+    }
     Ok(0)
 }
 
@@ -140,11 +172,28 @@ fn doctor() -> Result<u8> {
     println!("banane {}", env!("CARGO_PKG_VERSION"));
     println!("home: {}", env::home().display());
     match env::toolchain() {
-        Ok(tc) => println!(
-            "ok    toolchain: {} and {}",
-            tc.clang.display(),
-            tc.ld.0.display()
-        ),
+        Ok(tc) => {
+            println!(
+                "ok    toolchain: {} and {}",
+                tc.clang.display(),
+                tc.ld.0.display()
+            );
+            // Swift is optional: only apps with Swift sources need it.
+            match tc.swiftc.as_deref().map(env::swift_version) {
+                Some(Ok(v)) if v == env::SWIFT_VERSION => {
+                    println!("ok    swiftc: Swift {v}")
+                }
+                Some(Ok(v)) => println!(
+                    "warn  swiftc: Swift {v}, but cerise needs Swift {}",
+                    env::SWIFT_VERSION
+                ),
+                Some(Err(e)) => println!("warn  swiftc: {e}"),
+                None => println!(
+                    "warn  swiftc: not found; Swift apps need Swift {} (banane toolchain use-swift DIR)",
+                    env::SWIFT_VERSION
+                ),
+            }
+        }
         Err(e) => {
             ok = false;
             println!("FAIL  toolchain: {e}");

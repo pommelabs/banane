@@ -1,6 +1,7 @@
 //! Reads Xcode projects (`.xcodeproj`), shared schemes and `.xcconfig` files,
 //! and resolves build settings the way Xcode layers them.
 
+pub mod pif;
 pub mod settings;
 
 use anyhow::{anyhow, bail, Context, Result};

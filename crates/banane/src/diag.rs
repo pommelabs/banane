@@ -102,6 +102,89 @@ pub fn gaps_from_clang(stderr: &str, tool: &str, source: &str) -> Vec<Gap> {
     gaps
 }
 
+/// Classifies swiftc diagnostics into gaps, like [`gaps_from_clang`]: only
+/// errors about SDK names (a missing module, or a missing member of a UIKit,
+/// Foundation, ... type) are gaps. Errors inside the SDK's clang modules come
+/// through clang's own messages, which [`gaps_from_clang`] already knows.
+pub fn gaps_from_swiftc(stderr: &str, tool: &str) -> Vec<Gap> {
+    let mut gaps = gaps_from_clang(stderr, tool, "");
+    for line in stderr.lines() {
+        let Some((loc, msg)) = line.split_once(": error: ") else {
+            continue;
+        };
+        if loc.trim().is_empty() || loc.contains('|') {
+            continue; // the indented copies in swiftc's source excerpts
+        }
+        // 'Foo' (or 'UIKit.Foo') with any module prefix removed.
+        let bare = |t: String| t.rsplit('.').next().unwrap_or("").to_string();
+        let gap = if let Some(m) = between(msg, "no such module '", "'") {
+            Some(Gap::new(
+                Kind::MissingHeader,
+                tool,
+                "compile",
+                &format!("cerise:{m}"),
+                &format!("module {m}"),
+                msg,
+            ))
+        } else if let Some(t) = between(msg, "type '", "' has no member '")
+            .or_else(|| between(msg, "value of type '", "' has no member '"))
+        {
+            let member = between(msg, "has no member '", "'").unwrap_or_default();
+            let t = bare(t);
+            let comp = component_for_symbol(&t);
+            (comp != "cerise").then(|| {
+                Gap::new(
+                    Kind::MissingDeclaration,
+                    tool,
+                    "compile",
+                    &comp,
+                    &format!("{t}.{member}"),
+                    msg,
+                )
+            })
+        } else if let Some(member) = between(msg, "'", "' is not a member type of ") {
+            let t = bare(
+                msg.rsplit(' ')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('\'')
+                    .to_string(),
+            );
+            let comp = component_for_symbol(&t);
+            (comp != "cerise").then(|| {
+                Gap::new(
+                    Kind::MissingDeclaration,
+                    tool,
+                    "compile",
+                    &comp,
+                    &format!("{t}.{member}"),
+                    msg,
+                )
+            })
+        } else if let Some(name) = between(msg, "cannot find '", "' in scope")
+            .or_else(|| between(msg, "cannot find type '", "' in scope"))
+        {
+            let comp = component_for_symbol(&name);
+            (comp != "cerise").then(|| {
+                Gap::new(
+                    Kind::MissingDeclaration,
+                    tool,
+                    "compile",
+                    &comp,
+                    &format!("identifier {name}"),
+                    msg,
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(g) = gap {
+            gaps.push(g.with_location(loc.to_string()));
+        }
+    }
+    gaps
+}
+
 /// Classifies `ld64.lld` output into gaps.
 pub fn gaps_from_linker(stderr: &str, tool: &str) -> Vec<Gap> {
     let mut gaps = Vec::new();
@@ -165,6 +248,26 @@ mod tests {
         assert_eq!(gaps[0].component, "cerise:UIKit");
         assert_eq!(gaps[1].subject, "identifier UIStackView");
         assert_eq!(gaps[2].subject, "UILabel setAdjustsFontSizeToFitWidth:");
+    }
+
+    #[test]
+    fn classifies_swiftc_errors() {
+        let err = "/p/App.swift:1:8: error: no such module 'SwiftUI'\n\
+                   /p/App.swift:5:40: error: 'ConnectionOptions' is not a member type of class 'UIKit.UIScene'\n\
+                   /p/App.swift:9:14: error: type 'UIColor' has no member 'systemTeal'\n\
+                   /p/App.swift:10:9: error: cannot find 'myTypo' in scope\n\
+                      |        `- error: no such module 'SwiftUI'\n";
+        let gaps = gaps_from_swiftc(err, "xcodebuild");
+        let subjects: Vec<_> = gaps.iter().map(|g| g.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            [
+                "module SwiftUI",
+                "UIScene.ConnectionOptions",
+                "UIColor.systemTeal"
+            ]
+        );
+        assert_eq!(gaps[1].component, "cerise:UIKit");
     }
 
     #[test]
