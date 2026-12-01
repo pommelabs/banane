@@ -23,9 +23,9 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  # Builds every conformance app with banane against cerise. cerise and
-  # conformance are private for now, so this needs a token that can read them
-  # in the CROSS_REPO_TOKEN secret; without it the job is skipped.
+  # Builds every conformance app with banane against cerise. conformance is
+  # private for now, so this needs a token that can read it in the
+  # CROSS_REPO_TOKEN secret; without it the job is skipped.
   conformance:
     runs-on: ubuntu-24.04
     env:
@@ -40,7 +40,6 @@ jobs:
         with:
           repository: pommelabs/cerise
           path: cerise
-          token: ${{ secrets.CROSS_REPO_TOKEN }}
       - uses: actions/checkout@v4
         if: env.HAS_TOKEN == 'true'
         with:
