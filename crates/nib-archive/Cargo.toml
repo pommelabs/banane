@@ -1,0 +1,10 @@
+[package]
+name = "nib-archive"
+description = "Read and write compiled nibs (the NIBArchive format used by iOS storyboards and xibs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true

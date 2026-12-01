@@ -298,6 +298,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                         quiet: o.quiet,
                         gaps: Vec::new(),
                         failed: Vec::new(),
+                        extra_info: plist::Dictionary::new(),
                     };
                     let settings =
                         settings_for(&project, &target, &configuration, &sdk, &o, action)?;
@@ -581,6 +582,10 @@ fn defaults(
     put("WRAPPER_NAME", "$(PRODUCT_NAME).app".into());
     put("FULL_PRODUCT_NAME", "$(WRAPPER_NAME)".into());
     put("EXECUTABLE_NAME", "$(PRODUCT_NAME)".into());
+    put(
+        "PRODUCT_MODULE_NAME",
+        "$(PRODUCT_NAME:c99extidentifier)".into(),
+    );
     put("EXECUTABLE_FOLDER_PATH", "$(WRAPPER_NAME)".into());
     put(
         "EXECUTABLE_PATH",
@@ -697,6 +702,8 @@ struct Builder<'a> {
     quiet: bool,
     gaps: Vec<Gap>,
     failed: Vec<String>,
+    /// Keys from compiled resources (asset catalogs) to merge into Info.plist.
+    extra_info: plist::Dictionary,
 }
 
 impl<'a> Builder<'a> {
@@ -825,7 +832,7 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
-                "PBXResourcesBuildPhase" => self.copy_resources(phase, &app)?,
+                "PBXResourcesBuildPhase" => self.copy_resources(phase, s, &app)?,
                 "PBXShellScriptBuildPhase" => self.run_script(phase, s)?,
                 "PBXHeadersBuildPhase" => {}
                 "PBXCopyFilesBuildPhase" => {
@@ -1093,19 +1100,103 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn copy_resources(&mut self, phase: &BuildPhase, app: &Path) -> Result<()> {
+    /// Compiles every asset catalog of the target together into one
+    /// `Assets.car`, as Xcode does.
+    fn compile_assets(&mut self, catalogs: Vec<PathBuf>, s: &Settings, app: &Path) -> Result<()> {
+        let families = s.get("TARGETED_DEVICE_FAMILY");
+        let mut devices = Vec::new();
+        for f in families.split(',').map(str::trim) {
+            match f {
+                "1" => devices.push("iphone".to_string()),
+                "2" => devices.push("ipad".to_string()),
+                _ => {}
+            }
+        }
+        let opt = |k: &str| Some(s.get(k)).filter(|v| !v.is_empty());
+        let o = crate::actool::Options {
+            catalogs: catalogs.clone(),
+            output_dir: app.to_path_buf(),
+            platform: s.get("PLATFORM_NAME"),
+            deployment_target: s.get("IPHONEOS_DEPLOYMENT_TARGET"),
+            app_icon: opt("ASSETCATALOG_COMPILER_APPICON_NAME"),
+            accent_color: opt("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME"),
+            target_devices: devices,
+        };
+        for c in &catalogs {
+            self.log(format!(
+                "CompileAssetCatalog {} {}",
+                app.display(),
+                c.display()
+            ));
+        }
+        let out = crate::actool::compile(&o)?;
+        for (subject, message) in out.unsupported {
+            let g = Gap::new(
+                Kind::UnsupportedFeature,
+                "actool",
+                "compile-assets",
+                "banane:actool",
+                &subject,
+                &message,
+            );
+            eprintln!("error: {message} (not supported by banane yet)");
+            self.gaps.push(g);
+            self.failed.push(format!("compile-assets: {subject}"));
+        }
+        self.extra_info.extend(out.info_plist);
+        Ok(())
+    }
+
+    fn compile_storyboard(&mut self, input: &Path, s: &Settings, app: &Path) -> Result<()> {
+        let name = input.file_stem().and_then(|n| n.to_str()).unwrap_or("Main");
+        let out = app.join(format!("{name}.storyboardc"));
+        self.log(format!("CompileStoryboard {}", input.display()));
+        let module = s.get("PRODUCT_MODULE_NAME");
+        if let Err(e) = crate::ibtool::compile_storyboard(input, &out, &module) {
+            match crate::ibtool::as_unsupported(&e) {
+                Some(u) => {
+                    let g = Gap::new(
+                        Kind::UnsupportedFeature,
+                        "ibtool",
+                        "compile-interface",
+                        "banane:ibtool",
+                        &u.0,
+                        &u.1,
+                    );
+                    eprintln!(
+                        "{}: error: {} (not supported by banane yet)",
+                        input.display(),
+                        u.1
+                    );
+                    self.gaps.push(g);
+                    self.failed
+                        .push(format!("CompileStoryboard {}", input.display()));
+                }
+                None => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_resources(&mut self, phase: &BuildPhase, s: &Settings, app: &Path) -> Result<()> {
+        let catalogs: Vec<PathBuf> = phase
+            .files
+            .iter()
+            .filter(|f| f.path.extension().and_then(|e| e.to_str()) == Some("xcassets"))
+            .map(|f| f.path.clone())
+            .collect();
+        if !catalogs.is_empty() {
+            self.compile_assets(catalogs, s, app)?;
+        }
         for f in &phase.files {
             let ext = f.path.extension().and_then(|e| e.to_str()).unwrap_or("");
             match ext {
-                "xcassets" => {
-                    self.unsupported(
-                        "compile-assets",
-                        "asset catalog",
-                        &format!("compiling asset catalog {}", f.path.display()),
-                    );
+                "xcassets" => continue,
+                "storyboard" => {
+                    self.compile_storyboard(&f.path, s, app)?;
                     continue;
                 }
-                "storyboard" | "xib" => {
+                "xib" => {
                     self.unsupported(
                         "compile-interface",
                         &format!("interface builder .{ext}"),
@@ -1344,6 +1435,9 @@ impl<'a> Builder<'a> {
                 plist::Value::Array(vec!["arm64".into()]),
             );
         }
+        for (k, v) in std::mem::take(&mut self.extra_info) {
+            dict.insert(k, v);
+        }
         if !dict.contains_key("CFBundleExecutable") {
             dict.insert("CFBundleExecutable".into(), s.get("EXECUTABLE_NAME").into());
         }
@@ -1468,6 +1562,11 @@ fn expand_plist(v: &mut plist::Value, s: &Settings) {
         }
         _ => {}
     }
+}
+
+/// Copies a file or directory tree.
+pub fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+    copy_recursive(src, dest)
 }
 
 fn copy_recursive(src: &Path, dest: &Path) -> Result<()> {

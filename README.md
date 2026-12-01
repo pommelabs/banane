@@ -1,8 +1,8 @@
 # banane
 
 Xcode-compatible iOS build tools for Linux and Windows. banane provides
-drop-in `xcodebuild`, `xcrun`, `xcode-select`, `plutil` and `codesign`
-commands that build iOS apps against [cerise](https://github.com/pommelabs/cerise),
+drop-in `xcodebuild`, `xcrun`, `xcode-select`, `plutil`, `codesign`,
+`actool` and `ibtool` commands that build iOS apps against [cerise](https://github.com/pommelabs/cerise),
 Pomme Labs' clean-room iOS SDK, using LLVM's clang and lld.
 
 See [docs/design.md](docs/design.md) for the design.
@@ -10,9 +10,15 @@ See [docs/design.md](docs/design.md) for the design.
 ## Status
 
 Milestone 1: a plain Objective-C UIKit app builds, archives and exports to a
-signed `.ipa`. Not yet supported (reported as gaps): Swift, asset catalogs,
-storyboards and xibs, localized resources, and multi-target and CocoaPods
-workspaces. Simulator builds (`-sdk iphonesimulator`, arm64 or x86_64) work.
+signed `.ipa`. Simulator builds (`-sdk iphonesimulator`, arm64 or x86_64)
+work. Asset catalogs (images, colours, app icons) compile to `Assets.car`, and
+storyboards built from views, image views and labels with Auto Layout compile
+to nibs, which covers typical launch screens.
+
+Not yet supported (reported as gaps): Swift, xibs, other storyboard elements
+(buttons, stack views, navigation controllers, segues and so on), dark-mode
+and other appearance variants in asset catalogs, vector (PDF/SVG) images,
+localized resources, and multi-target and CocoaPods workspaces.
 
 ## Install
 
@@ -67,8 +73,11 @@ See [docs/gaps.md](docs/gaps.md).
 | `crates/xcodeproj` | Reads `.xcodeproj`, schemes and `.xcconfig`, resolves build settings |
 | `crates/openstep-plist` | Parser for the ASCII plist format of `project.pbxproj` |
 | `crates/build-gaps` | The gap record format and fingerprinting |
+| `crates/assets-car` | Reads and writes compiled asset catalogs (`Assets.car`) |
+| `crates/nib-archive` | Reads and writes compiled nibs (the `NIBArchive` format) |
 
-`xcodeproj`, `openstep-plist` and `build-gaps` are meant to be shared with
+`xcodeproj`, `openstep-plist`, `build-gaps`, `assets-car` and `nib-archive`
+are meant to be shared with
 pomme and will move to their own repo when pomme work starts.
 
 ## Testing
