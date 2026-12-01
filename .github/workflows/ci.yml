@@ -47,8 +47,9 @@ jobs:
           echo "BANANE_HOME=$BANANE_HOME" >> "$GITHUB_ENV"
           target/release/banane install-tools "$BANANE_HOME/bin"
           echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
-          # Ubuntu ships ld64.lld under LLVM's own bin directory.
-          echo "$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | head -n 1)")" >> "$GITHUB_PATH"
+          # Ubuntu ships ld64.lld under LLVM's own bin directory. Runners have
+          # several LLVMs; older lld can't read cerise's JSON (v5) TBDs.
+          echo "$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | sort -V | tail -n 1)")" >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
       - name: Build conformance apps
@@ -57,6 +58,11 @@ jobs:
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
           status=0
           for app in conformance/apps/*/; do
+            # Apps that need Swift Build (workspaces, Swift packages) can't
+            # build with banane's built-in steps, which is all this job sets up.
+            if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open('$app/app.json')).get('requires', []))"; then
+              echo "SKIP: $(basename "$app") requires Swift Build"; continue
+            fi
             conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
@@ -65,6 +71,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/sim"
           for app in conformance/apps/*/; do
+            # Apps that need Swift Build (workspaces, Swift packages) can't
+            # build with banane's built-in steps, which is all this job sets up.
+            if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open('$app/app.json')).get('requires', []))"; then
+              echo "SKIP: $(basename "$app") requires Swift Build"; continue
+            fi
             name=$(python3 -c "import json; print(json.load(open('$app/app.json'))['scheme'])")
             (cd "$app" && xcodebuild -scheme "$name" -destination 'generic/platform=iOS Simulator' \
               -configuration Debug -derivedDataPath "$RUNNER_TEMP/sim-dd/$name" build)
