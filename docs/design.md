@@ -95,9 +95,17 @@ cerise is its own repo and product, versioned to match the iOS release it
 targets. During development banane can point at a local cerise checkout, and
 the conformance suite tests pinned banane and cerise pairs.
 
-*Proposed:* cerise grows in lockstep with banane, driven by the same
-conformance apps, and is worked on alongside banane rather than as an
-independent effort.
+*Proposed:* cerise is driven by whatever consumes it. Until pomme starts, that
+is banane alone: cerise grows its SDK surface (headers, `.tbd` stubs,
+`.swiftinterface` files) as conformance apps hit build gaps. Once pomme starts,
+cerise also grows a runtime half driven by pomme's launch and render gaps, and
+becomes a workstream of its own fed by both.
+
+From day one the SDK surface matches Apple's binary interface (install names,
+symbol names, Objective-C class names, Swift mangling), because apps built by
+banane must run on real devices. That is what lets pomme's runtime later slot
+in underneath without changing the SDK. Once the runtime exists, CI checks that
+it implements every symbol the SDK stubs declare.
 
 ## Failures and gaps
 
