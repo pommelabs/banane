@@ -1,7 +1,7 @@
 # banane design
 
-> **Status: draft.** Nothing is built yet. Items marked *proposed* are
-> recommendations still waiting on a final yes; everything else has been agreed.
+> **Status: agreed design.** Nothing is built yet. Open questions at the end
+> are settled as the work reaches them.
 
 ## What banane is
 
@@ -69,14 +69,14 @@ A small front command for things Xcode has no equivalent for, in the spirit of
 
 ## Inputs
 
-*Proposed:* banane reads `.xcodeproj` (`project.pbxproj`) and `.xcworkspace`
+banane reads `.xcodeproj` (`project.pbxproj`) and `.xcworkspace`
 directly, including schemes, build configurations, `.xcconfig` files and build
 settings resolution, because Flutter, Expo and CocoaPods all generate them. A
 banane-specific manifest format is not planned.
 
 ## Toolchain
 
-*Proposed:* each banane release pins a toolchain bundle (clang/LLVM,
+each banane release pins a toolchain bundle (clang/LLVM,
 open-source Swift, ld64.lld, cctools-port) that `banane toolchain install`
 downloads, rather than using whatever is on the machine.
 
@@ -95,7 +95,7 @@ cerise is its own repo and product, versioned to match the iOS release it
 targets. During development banane can point at a local cerise checkout, and
 the conformance suite tests pinned banane and cerise pairs.
 
-*Proposed:* cerise is driven by whatever consumes it. Until pomme starts, that
+cerise is driven by whatever consumes it. Until pomme starts, that
 is banane alone: cerise grows its SDK surface (headers, `.tbd` stubs,
 `.swiftinterface` files) as conformance apps hit build gaps. Once pomme starts,
 cerise also grows a runtime half driven by pomme's launch and render gaps, and
@@ -128,8 +128,6 @@ builds every app with pinned banane and cerise versions and turns failures into
 gaps.
 
 ## Milestones
-
-*Proposed:*
 
 1. **Plain Objective-C app → signed `.ipa`.** One-screen UIKit app: compile,
    link, Info.plist, asset catalog, codesign, package. No Swift.
