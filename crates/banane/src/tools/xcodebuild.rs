@@ -35,6 +35,7 @@ struct Opts {
     export_path: Option<PathBuf>,
     export_options: Option<PathBuf>,
     list: bool,
+    dump_pif: Option<PathBuf>,
     show_build_settings: bool,
     show_sdks: bool,
     version: bool,
@@ -83,6 +84,7 @@ fn parse_args(args: &[String]) -> Result<Opts> {
             "-exportOptionsPlist" => o.export_options = Some(next(&mut i)?.into()),
             "-list" => o.list = true,
             "-showBuildSettings" => o.show_build_settings = true,
+            "-dumpPIF" => o.dump_pif = Some(next(&mut i)?.into()),
             "-showsdks" => o.show_sdks = true,
             "-version" => o.version = true,
             "-quiet" => o.quiet = true,
@@ -163,6 +165,14 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     }
 
     let project = open_project(&o)?;
+    if let Some(out) = &o.dump_pif {
+        // Swift Build runs `xcodebuild -dumpPIF PATH -project P` to read an
+        // .xcodeproj, so this is how it reaches banane's converter.
+        let pif = project.to_pif()?;
+        std::fs::write(out, serde_json::to_vec_pretty(&pif)?)
+            .with_context(|| format!("writing {}", out.display()))?;
+        return Ok(0);
+    }
     if o.list {
         return list(&project, o.json);
     }

@@ -1,0 +1,542 @@
+//! Converts a project into Swift Build's input format, the PIF ("project
+//! interchange format"): a JSON array whose first object is a workspace,
+//! followed by the projects and targets it refers to by signature.
+//!
+//! Xcode produces the same format (`xcodebuild -dumpPIF`). conformance keeps
+//! Xcode's dumps for its apps under `apps/*/reference/xcode-*/pif.json`, and
+//! the output here follows their shape. The key names are the ones Swift
+//! Build's loader reads (`SWBProtocol/PIFKeyConstants.swift`).
+
+use crate::{Project, SettingValue};
+use anyhow::{anyhow, bail, Result};
+use openstep_plist::Value;
+use serde_json::{json, Map, Value as Json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+
+impl Project {
+    /// The PIF for a workspace holding just this project.
+    pub fn to_pif(&self) -> Result<Json> {
+        Pif::new(self).build()
+    }
+}
+
+struct Pif<'a> {
+    p: &'a Project,
+    /// Prefix for every GUID, so GUIDs are unique across projects.
+    prefix: String,
+    /// Product reference ID -> the target that produces it.
+    products: HashMap<String, String>,
+}
+
+fn hex(data: &[u8]) -> String {
+    Sha256::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn signature(kind: &str, contents: &Json) -> String {
+    format!("{kind}@{}", &hex(contents.to_string().as_bytes())[..32])
+}
+
+fn strs(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn flag(b: bool) -> Json {
+    Json::String(if b { "true" } else { "false" }.into())
+}
+
+/// Where a copy-files phase copies to, from `dstSubfolderSpec`.
+fn copy_destination(spec: &str) -> Result<&'static str> {
+    Ok(match spec {
+        "0" => "<absolute>",
+        "1" => "$(WRAPPER_NAME)",
+        "6" => "$(EXECUTABLE_FOLDER_PATH)",
+        "7" => "$(UNLOCALIZED_RESOURCES_FOLDER_PATH)",
+        "10" => "$(FRAMEWORKS_FOLDER_PATH)",
+        "11" => "$(SHARED_FRAMEWORKS_FOLDER_PATH)",
+        "12" => "$(SHARED_SUPPORT_FOLDER_PATH)",
+        "13" => "$(PLUGINS_FOLDER_PATH)",
+        "15" => "$(JAVA_FOLDER_PATH)",
+        "16" => "<builtProductsDir>",
+        other => bail!("copy files phase has unknown dstSubfolderSpec {other}"),
+    })
+}
+
+impl<'a> Pif<'a> {
+    fn new(p: &'a Project) -> Self {
+        let prefix = hex(p.path.to_string_lossy().as_bytes())[..32].to_string();
+        let mut products = HashMap::new();
+        for (id, o) in &p.objects {
+            if let Some(r) = o.get_str("productReference") {
+                products.insert(r.to_string(), id.clone());
+            }
+        }
+        Pif {
+            p,
+            prefix,
+            products,
+        }
+    }
+
+    /// Swift Build needs absolute paths.
+    fn abs(&self, p: &std::path::Path) -> String {
+        let p = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|d| d.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        // Canonicalize the part that exists (project.xcworkspace may not).
+        let canon = match (p.parent(), p.file_name()) {
+            (Some(dir), Some(name)) => std::fs::canonicalize(dir).map(|d| d.join(name)),
+            _ => std::fs::canonicalize(&p),
+        };
+        canon.unwrap_or(p).to_string_lossy().into_owned()
+    }
+
+    fn guid(&self, id: &str) -> String {
+        format!("{}{id}", self.prefix)
+    }
+
+    fn obj(&self, id: &str) -> Result<&'a Value> {
+        self.p.obj(id)
+    }
+
+    fn build(&self) -> Result<Json> {
+        let root = self.p.root_obj()?;
+        let mut targets = Vec::new();
+        for id in strs(root.get("targets")) {
+            targets.push(self.target(&id)?);
+        }
+        let target_sigs: Vec<Json> = targets.iter().map(|t| t["signature"].clone()).collect();
+
+        let main_group = root
+            .get_str("mainGroup")
+            .ok_or_else(|| anyhow!("project has no mainGroup"))?;
+        let list = root.get_str("buildConfigurationList").unwrap_or("");
+        let project = json!({
+            "guid": self.prefix,
+            "path": self.abs(&self.p.path),
+            "projectDirectory": self.abs(&self.p.source_root()),
+            "classPrefix": root.get("attributes").and_then(|a| a.get_str("CLASSPREFIX")).unwrap_or(""),
+            "appPreferencesBuildSettings": {},
+            "defaultConfigurationName": self.p.default_configuration()?,
+            "developmentRegion": root.get_str("developmentRegion").unwrap_or("en"),
+            "knownRegions": strs(root.get("knownRegions")),
+            "groupTree": self.reference(main_group, true)?,
+            "buildConfigurations": self.configurations(list)?,
+            "targets": target_sigs,
+        });
+        let project = json!({
+            "type": "project",
+            "signature": signature("PROJECT", &project),
+            "contents": project,
+        });
+        let ws_path = self.abs(&self.p.path.join("project.xcworkspace"));
+        let workspace = json!({
+            "guid": hex(ws_path.as_bytes())[..32],
+            "name": self.p.name,
+            "path": ws_path,
+            "projects": [project["signature"].clone()],
+        });
+        let mut out = vec![json!({
+            "type": "workspace",
+            "signature": signature("WORKSPACE", &workspace),
+            "contents": workspace,
+        })];
+        out.push(project);
+        out.extend(targets);
+        Ok(Json::Array(out))
+    }
+
+    /// A group or file reference, recursively.
+    fn reference(&self, id: &str, is_main: bool) -> Result<Json> {
+        let o = self.obj(id)?;
+        let isa = o.get_str("isa").unwrap_or("");
+        let mut d = Map::new();
+        d.insert("guid".into(), self.guid(id).into());
+        d.insert(
+            "sourceTree".into(),
+            o.get_str("sourceTree").unwrap_or("<group>").into(),
+        );
+        d.insert("path".into(), o.get_str("path").unwrap_or("").into());
+        match isa {
+            "PBXGroup" | "PBXVariantGroup" | "XCVersionGroup" => {
+                let kind = match isa {
+                    "PBXGroup" => "group",
+                    "PBXVariantGroup" => "variantGroup",
+                    _ => "versionGroup",
+                };
+                d.insert("type".into(), kind.into());
+                let name = o
+                    .get_str("name")
+                    .or(o.get_str("path"))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if is_main {
+                            self.p.name.clone()
+                        } else {
+                            String::new()
+                        }
+                    });
+                d.insert("name".into(), name.into());
+                let mut children = Vec::new();
+                for c in strs(o.get("children")) {
+                    // Xcode leaves product references out of the tree; targets
+                    // describe their products themselves.
+                    if self.products.contains_key(&c) {
+                        continue;
+                    }
+                    let co = self.obj(&c)?;
+                    if co.get_str("isa") == Some("PBXReferenceProxy") {
+                        bail!("references to other projects' products are not supported yet");
+                    }
+                    children.push(self.reference(&c, false)?);
+                }
+                if !children.is_empty() {
+                    d.insert("children".into(), children.into());
+                }
+            }
+            "PBXFileReference" => {
+                d.insert("type".into(), "file".into());
+                if let Some(n) = o.get_str("name") {
+                    d.insert("name".into(), n.into());
+                }
+                let ft = o
+                    .get_str("lastKnownFileType")
+                    .or(o.get_str("explicitFileType"))
+                    .unwrap_or("file");
+                d.insert("fileType".into(), ft.into());
+            }
+            other => bail!("unsupported project item {other} ({id})"),
+        }
+        Ok(Json::Object(d))
+    }
+
+    fn configurations(&self, list_id: &str) -> Result<Vec<Json>> {
+        let list = self.obj(list_id)?;
+        let mut out = Vec::new();
+        for (id, conf) in strs(list.get("buildConfigurations"))
+            .iter()
+            .zip(self.p.configurations(list_id)?)
+        {
+            let settings: Map<String, Json> = conf
+                .settings
+                .iter()
+                .map(|(k, v)| {
+                    let s = match v {
+                        SettingValue::String(s) => s.clone(),
+                        list @ SettingValue::List(_) => list.joined(),
+                    };
+                    (k.clone(), Json::String(s))
+                })
+                .collect();
+            let mut c = json!({
+                "guid": self.guid(id),
+                "name": conf.name,
+                "buildSettings": settings,
+            });
+            if let Some(r) = self.obj(id)?.get_str("baseConfigurationReference") {
+                c["baseConfigurationFileReference"] = self.guid(r).into();
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
+    fn build_file(&self, id: &str) -> Result<Option<Json>> {
+        let b = self.obj(id)?;
+        let Some(fref) = b.get_str("fileRef") else {
+            if b.get_str("productRef").is_some() {
+                bail!("Swift package products are not supported yet");
+            }
+            return Ok(None);
+        };
+        let mut d = Map::new();
+        d.insert("guid".into(), self.guid(id).into());
+        match self.products.get(fref) {
+            Some(target) => d.insert("targetReference".into(), self.guid(target).into()),
+            None => d.insert("fileReference".into(), self.guid(fref).into()),
+        };
+        let settings = b.get("settings");
+        if let Some(flags) = settings.and_then(|s| s.get_str("COMPILER_FLAGS")) {
+            d.insert("additionalCompilerOptions".into(), flags.into());
+        }
+        let attrs = strs(settings.and_then(|s| s.get("ATTRIBUTES")));
+        for a in &attrs {
+            match a.as_str() {
+                "Public" => d.insert("headerVisibility".into(), "public".into()),
+                "Private" => d.insert("headerVisibility".into(), "private".into()),
+                "Weak" => d.insert("shouldLinkWeakly".into(), flag(true)),
+                "CodeSignOnCopy" => d.insert("codeSignOnCopy".into(), flag(true)),
+                "RemoveHeadersOnCopy" => d.insert("removeHeadersOnCopy".into(), flag(true)),
+                _ => None,
+            };
+        }
+        Ok(Some(Json::Object(d)))
+    }
+
+    fn phase(&self, id: &str) -> Result<Json> {
+        let p = self.obj(id)?;
+        let isa = p.get_str("isa").unwrap_or("");
+        let kind = match isa {
+            "PBXSourcesBuildPhase" => "sources",
+            "PBXFrameworksBuildPhase" => "frameworks",
+            "PBXResourcesBuildPhase" => "resources",
+            "PBXHeadersBuildPhase" => "headers",
+            "PBXShellScriptBuildPhase" => "shell-script",
+            "PBXCopyFilesBuildPhase" => "copy-files",
+            "PBXRezBuildPhase" => "rez",
+            other => bail!("unsupported build phase {other}"),
+        };
+        let mut files = Vec::new();
+        for f in strs(p.get("files")) {
+            if let Some(bf) = self.build_file(&f)? {
+                files.push(bf);
+            }
+        }
+        let run_only = p.get_str("runOnlyForDeploymentPostprocessing") == Some("1");
+        let mut d = json!({
+            "guid": self.guid(id),
+            "type": format!("com.apple.buildphase.{kind}"),
+            "buildFiles": files,
+        });
+        match isa {
+            "PBXShellScriptBuildPhase" => {
+                d["name"] = p.get_str("name").unwrap_or("Run Script").into();
+                d["shellPath"] = p.get_str("shellPath").unwrap_or("/bin/sh").into();
+                d["scriptContents"] = p.get_str("shellScript").unwrap_or("").into();
+                d["inputFilePaths"] = strs(p.get("inputPaths")).into();
+                d["outputFilePaths"] = strs(p.get("outputPaths")).into();
+                d["inputFileListPaths"] = strs(p.get("inputFileListPaths")).into();
+                d["outputFileListPaths"] = strs(p.get("outputFileListPaths")).into();
+                d["emitEnvironment"] = flag(p.get_str("showEnvVarsInLog") != Some("0"));
+                d["alwaysOutOfDate"] = flag(p.get_str("alwaysOutOfDate") == Some("1"));
+                d["runOnlyForDeploymentPostprocessing"] = flag(run_only);
+                d["originalObjectID"] = id.into();
+                if let Some(dep) = p.get_str("dependencyFile") {
+                    d["dependencyFileFormat"] = "makefile".into();
+                    d["dependencyFilePaths"] = json!([dep]);
+                }
+            }
+            "PBXCopyFilesBuildPhase" => {
+                d["name"] = p.get_str("name").unwrap_or("Copy Files").into();
+                d["destinationSubfolder"] =
+                    copy_destination(p.get_str("dstSubfolderSpec").unwrap_or("0"))?.into();
+                d["destinationSubpath"] = p.get_str("dstPath").unwrap_or("").into();
+                d["runOnlyForDeploymentPostprocessing"] = flag(run_only);
+            }
+            _ => {}
+        }
+        Ok(d)
+    }
+
+    /// The language of most of a target's compiled sources, as Xcode records it.
+    fn predominant_language(&self, t: &Value) -> Result<Option<&'static str>> {
+        let mut counts: Vec<(&'static str, usize)> = Vec::new();
+        for ph in strs(t.get("buildPhases")) {
+            let p = self.obj(&ph)?;
+            if p.get_str("isa") != Some("PBXSourcesBuildPhase") {
+                continue;
+            }
+            for bf in strs(p.get("files")) {
+                let Some(fref) = self.obj(&bf)?.get_str("fileRef") else {
+                    continue;
+                };
+                let f = self.obj(fref)?;
+                let ft = f
+                    .get_str("lastKnownFileType")
+                    .or(f.get_str("explicitFileType"));
+                let lang = match ft {
+                    Some("sourcecode.swift") => "Swift",
+                    Some("sourcecode.c.objc") => "Objective-C",
+                    Some("sourcecode.c.c") => "C",
+                    Some("sourcecode.cpp.cpp") => "C-Plus-Plus",
+                    Some("sourcecode.cpp.objcpp") => "Objective-C-Plus-Plus",
+                    _ => continue,
+                };
+                match counts.iter_mut().find(|(l, _)| *l == lang) {
+                    Some((_, n)) => *n += 1,
+                    None => counts.push((lang, 1)),
+                }
+            }
+        }
+        // Ties go to the language seen first.
+        let best = counts
+            .iter()
+            .fold(None, |best: Option<(&str, usize)>, &(l, n)| match best {
+                Some((_, m)) if m >= n => best,
+                _ => Some((l, n)),
+            })
+            .map(|(l, _)| l);
+        Ok(best.map(|l| match l {
+            "Swift" => "Xcode.SourceCodeLanguage.Swift",
+            "Objective-C" => "Xcode.SourceCodeLanguage.Objective-C",
+            "C" => "Xcode.SourceCodeLanguage.C",
+            "C-Plus-Plus" => "Xcode.SourceCodeLanguage.C-Plus-Plus",
+            _ => "Xcode.SourceCodeLanguage.Objective-C-Plus-Plus",
+        }))
+    }
+
+    fn target(&self, id: &str) -> Result<Json> {
+        let t = self.obj(id)?;
+        let isa = t.get_str("isa").unwrap_or("");
+        let name = t.get_str("name").unwrap_or(id);
+        let kind = match isa {
+            "PBXNativeTarget" => "standard",
+            "PBXAggregateTarget" => "aggregate",
+            other => bail!("target {name}: {other} targets are not supported yet"),
+        };
+        let mut phases = Vec::new();
+        for ph in strs(t.get("buildPhases")) {
+            phases.push(self.phase(&ph)?);
+        }
+        let mut deps = Vec::new();
+        let mut seen = HashSet::new();
+        for d in strs(t.get("dependencies")) {
+            if let Some(target) = self.obj(&d)?.get_str("target") {
+                if seen.insert(target.to_string()) {
+                    deps.push(json!({"guid": self.guid(target), "platformFilters": []}));
+                }
+            }
+        }
+        let list = t.get_str("buildConfigurationList").unwrap_or("");
+        let configs = self.configurations(list)?;
+        let mut c = json!({
+            "type": kind,
+            "guid": self.guid(id),
+            "name": name,
+            "buildConfigurations": configs,
+            "buildPhases": phases,
+            "buildRules": [],
+            "dependencies": deps,
+        });
+        if kind == "standard" {
+            let product_type = t
+                .get_str("productType")
+                .ok_or_else(|| anyhow!("target {name} has no productType"))?;
+            c["productTypeIdentifier"] = product_type.into();
+            if let Some(r) = t.get_str("productReference") {
+                let po = self.obj(r)?;
+                c["productReference"] = json!({
+                    "type": "product",
+                    "guid": self.guid(r),
+                    "name": po.get_str("path").or(po.get_str("name")).unwrap_or(""),
+                });
+            }
+            let style = self
+                .p
+                .root_obj()?
+                .get("attributes")
+                .and_then(|a| a.get("TargetAttributes"))
+                .and_then(|a| a.get(id))
+                .and_then(|a| a.get_str("ProvisioningStyle"));
+            let provisioning: Vec<Json> = configs
+                .iter()
+                .map(|conf| {
+                    let manual = style == Some("Manual")
+                        || conf["buildSettings"]["CODE_SIGN_STYLE"] == "Manual";
+                    json!({
+                        "configurationName": conf["name"],
+                        "provisioningStyle": if manual { 1 } else { 0 },
+                        "bundleIdentifierFromInfoPlist": "$(PRODUCT_BUNDLE_IDENTIFIER)",
+                    })
+                })
+                .collect();
+            c["provisioningSourceData"] = provisioning.into();
+            if let Some(lang) = self.predominant_language(t)? {
+                c["predominantSourceCodeLanguage"] = lang.into();
+            }
+        }
+        Ok(json!({
+            "type": "target",
+            "signature": signature("TARGET", &c),
+            "contents": c,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PBXPROJ: &str = r#"// !$*UTF8*$!
+{
+  archiveVersion = 1; objectVersion = 56; rootObject = R;
+  objects = {
+    R = { isa = PBXProject; mainGroup = G; buildConfigurationList = PL; targets = (T); developmentRegion = en; knownRegions = (en, Base); };
+    G = { isa = PBXGroup; children = (S, M, P); sourceTree = "<group>"; };
+    S = { isa = PBXGroup; children = (F); path = App; sourceTree = "<group>"; };
+    F = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+    M = { isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Old.m; sourceTree = "<group>"; };
+    P = { isa = PBXGroup; children = (A); name = Products; sourceTree = "<group>"; };
+    A = { isa = PBXFileReference; explicitFileType = wrapper.application; path = App.app; sourceTree = BUILT_PRODUCTS_DIR; };
+    T = { isa = PBXNativeTarget; name = App; buildConfigurationList = TL; buildPhases = (SP, CP); dependencies = (); productType = "com.apple.product-type.application"; productReference = A; };
+    SP = { isa = PBXSourcesBuildPhase; files = (BF, BM); };
+    BF = { isa = PBXBuildFile; fileRef = F; };
+    BM = { isa = PBXBuildFile; fileRef = M; settings = { COMPILER_FLAGS = "-fno-objc-arc"; }; };
+    CP = { isa = PBXCopyFilesBuildPhase; dstSubfolderSpec = 10; dstPath = ""; files = (); runOnlyForDeploymentPostprocessing = 0; };
+    PL = { isa = XCConfigurationList; buildConfigurations = (PD); defaultConfigurationName = Release; };
+    PD = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks"); }; };
+    TL = { isa = XCConfigurationList; buildConfigurations = (TD); };
+    TD = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = "$(TARGET_NAME)"; }; };
+  };
+}"#;
+
+    #[test]
+    fn converts_a_small_app() {
+        let dir = std::env::temp_dir().join(format!("banane-pif-{}", std::process::id()));
+        let proj = dir.join("App.xcodeproj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("project.pbxproj"), PBXPROJ).unwrap();
+        let pif = Project::open(&proj).unwrap().to_pif().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let a = pif.as_array().unwrap();
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[0]["type"], "workspace");
+        assert_eq!(a[0]["contents"]["projects"][0], a[1]["signature"]);
+        assert_eq!(a[1]["contents"]["targets"][0], a[2]["signature"]);
+
+        let project = &a[1]["contents"];
+        let tree = &project["groupTree"];
+        assert_eq!(tree["name"], "App");
+        // The Products group keeps no children: the product is the target's.
+        assert!(tree["children"][2].get("children").is_none());
+        assert_eq!(
+            project["buildConfigurations"][0]["buildSettings"]["LD_RUNPATH_SEARCH_PATHS"],
+            "$(inherited) @executable_path/Frameworks"
+        );
+
+        let t = &a[2]["contents"];
+        assert_eq!(t["type"], "standard");
+        assert_eq!(t["productReference"]["name"], "App.app");
+        assert_eq!(
+            t["predominantSourceCodeLanguage"],
+            "Xcode.SourceCodeLanguage.Swift"
+        );
+        let sources = &t["buildPhases"][0];
+        assert_eq!(sources["type"], "com.apple.buildphase.sources");
+        assert_eq!(
+            sources["buildFiles"][0]["fileReference"],
+            tree["children"][0]["children"][0]["guid"]
+        );
+        assert_eq!(
+            sources["buildFiles"][1]["additionalCompilerOptions"],
+            "-fno-objc-arc"
+        );
+        let copy = &t["buildPhases"][1];
+        assert_eq!(copy["destinationSubfolder"], "$(FRAMEWORKS_FOLDER_PATH)");
+        assert_eq!(copy["runOnlyForDeploymentPostprocessing"], "false");
+    }
+}

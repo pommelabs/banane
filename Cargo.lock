@@ -3817,6 +3817,8 @@ dependencies = [
  "anyhow",
  "indexmap",
  "openstep-plist",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

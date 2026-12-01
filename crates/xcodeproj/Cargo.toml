@@ -10,3 +10,5 @@ publish = false
 anyhow.workspace = true
 indexmap.workspace = true
 openstep-plist = { path = "../openstep-plist" }
+serde_json.workspace = true
+sha2.workspace = true
