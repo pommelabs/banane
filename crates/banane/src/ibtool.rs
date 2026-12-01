@@ -282,13 +282,15 @@ impl Builder<'_, '_, '_> {
         let bold = match f.attribute("type") {
             Some("system") => false,
             Some("boldSystem") => true,
-            other => return Err(unsupported(
-                format!("font type {}", other.unwrap_or("custom")),
-                format!(
+            other => {
+                return Err(unsupported(
+                    format!("font type {}", other.unwrap_or("custom")),
+                    format!(
                     "fonts other than the system font (type {}) are not supported by banane yet",
                     other.unwrap_or("custom")
                 ),
-            )),
+                ))
+            }
         };
         if f.attribute("weight").is_some() {
             return Err(unsupported(
