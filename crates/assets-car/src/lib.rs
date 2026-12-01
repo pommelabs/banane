@@ -94,7 +94,7 @@ pub struct Image {
 
 impl Image {
     fn has_alpha(&self) -> bool {
-        self.rgba.chunks_exact(4).any(|p| p[3] != 255)
+        self.rgba.iter().skip(3).step_by(4).any(|a| *a != 255)
     }
 
     /// Premultiplied BGRA rows padded to a multiple of 32 bytes, as CoreUI
