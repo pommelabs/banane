@@ -1,0 +1,86 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  # Builds every conformance app with banane against cerise. cerise and
+  # conformance are private for now, so this needs a token that can read them
+  # in the CROSS_REPO_TOKEN secret; without it the job is skipped.
+  conformance:
+    runs-on: ubuntu-24.04
+    env:
+      HAS_TOKEN: ${{ secrets.CROSS_REPO_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip without a cross-repo token
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::notice::CROSS_REPO_TOKEN is not set; skipping the conformance build."
+      - uses: actions/checkout@v4
+        if: env.HAS_TOKEN == 'true'
+        with:
+          repository: pommelabs/cerise
+          path: cerise
+          token: ${{ secrets.CROSS_REPO_TOKEN }}
+      - uses: actions/checkout@v4
+        if: env.HAS_TOKEN == 'true'
+        with:
+          repository: pommelabs/conformance
+          path: conformance
+          token: ${{ secrets.CROSS_REPO_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.HAS_TOKEN == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: env.HAS_TOKEN == 'true'
+      - name: Install clang and lld
+        if: env.HAS_TOKEN == 'true'
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Build and install banane
+        if: env.HAS_TOKEN == 'true'
+        run: |
+          cargo build --release
+          export BANANE_HOME="$RUNNER_TEMP/banane"
+          echo "BANANE_HOME=$BANANE_HOME" >> "$GITHUB_ENV"
+          target/release/banane install-tools "$BANANE_HOME/bin"
+          echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
+          # Ubuntu ships ld64.lld under LLVM's own bin directory.
+          echo "$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | head -n 1)")" >> "$GITHUB_PATH"
+          target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
+      - name: Build conformance apps
+        if: env.HAS_TOKEN == 'true'
+        run: |
+          banane doctor
+          export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
+          status=0
+          for app in conformance/apps/*/; do
+            conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+          done
+          if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always() && env.HAS_TOKEN == 'true'
+        with:
+          name: conformance-output
+          path: |
+            ${{ runner.temp }}/out/**/export/*.ipa
+            ${{ runner.temp }}/gaps.jsonl
+          if-no-files-found: ignore

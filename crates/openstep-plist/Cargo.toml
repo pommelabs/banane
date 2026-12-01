@@ -1,0 +1,10 @@
+[package]
+name = "openstep-plist"
+description = "Reader and writer for OpenStep-style (ASCII) property lists, as used by project.pbxproj"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+indexmap.workspace = true
