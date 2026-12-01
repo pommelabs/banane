@@ -11,8 +11,8 @@ See [docs/design.md](docs/design.md) for the design.
 
 Milestone 1: a plain Objective-C UIKit app builds, archives and exports to a
 signed `.ipa`. Not yet supported (reported as gaps): Swift, asset catalogs,
-storyboards and xibs, localized resources, multi-target and CocoaPods
-workspaces, and simulator builds.
+storyboards and xibs, localized resources, and multi-target and CocoaPods
+workspaces. Simulator builds (`-sdk iphonesimulator`, arm64 or x86_64) work.
 
 ## Install
 
@@ -21,6 +21,7 @@ cargo install --path crates/banane
 banane install-tools            # creates xcodebuild, xcrun, ... in ~/.banane/bin
 export PATH="$HOME/.banane/bin:$PATH"
 banane sdk add /path/to/cerise/sdk/iPhoneOS.sdk
+banane sdk add /path/to/cerise/sdk/iPhoneSimulator.sdk   # for simulator builds
 banane doctor
 ```
 
@@ -36,6 +37,7 @@ The same commands you would use on a Mac:
 xcodebuild -list
 xcodebuild -scheme MyApp -configuration Release -archivePath build/MyApp.xcarchive archive
 xcodebuild -exportArchive -archivePath build/MyApp.xcarchive -exportPath build/export -exportOptionsPlist ExportOptions.plist
+xcodebuild -scheme MyApp -destination 'generic/platform=iOS Simulator' build   # for Apple's Simulator
 xcrun --sdk iphoneos --show-sdk-path
 plutil -p build/export/Payload/MyApp.app/Info.plist
 ```

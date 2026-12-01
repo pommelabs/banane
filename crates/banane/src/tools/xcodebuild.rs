@@ -28,6 +28,7 @@ struct Opts {
     all_targets: bool,
     configuration: Option<String>,
     sdk: Option<String>,
+    destination_simulator: Option<bool>,
     derived_data: Option<PathBuf>,
     archive_path: Option<PathBuf>,
     export_archive: bool,
@@ -64,15 +65,16 @@ fn parse_args(args: &[String]) -> Result<Opts> {
             "-sdk" => o.sdk = Some(next(&mut i)?),
             "-arch" => {
                 let arch = next(&mut i)?;
-                if arch != "arm64" {
-                    bail!("architecture {arch} is not supported; banane builds arm64 only");
+                if arch != "arm64" && arch != "x86_64" {
+                    bail!("architecture {arch} is not supported; use arm64 (or x86_64 for the simulator)");
                 }
+                o.overrides.push(("ARCHS".into(), arch));
             }
             "-destination" => {
+                // generic/platform=iOS or generic/platform=iOS Simulator (or a
+                // specific simulator) picks the SDK when -sdk is not given.
                 let d = next(&mut i)?;
-                if d.contains("Simulator") {
-                    bail!("simulator destinations are not supported yet ({d}); use generic/platform=iOS");
-                }
+                o.destination_simulator = Some(d.contains("Simulator"));
             }
             "-derivedDataPath" => o.derived_data = Some(next(&mut i)?.into()),
             "-archivePath" => o.archive_path = Some(next(&mut i)?.into()),
@@ -213,7 +215,16 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             }
         })?;
 
-    let sdk = env::find_sdk(o.sdk.as_deref())?;
+    let sdk_name = o.sdk.clone().or_else(|| {
+        o.destination_simulator.map(|sim| {
+            if sim {
+                "iphonesimulator".into()
+            } else {
+                "iphoneos".into()
+            }
+        })
+    });
+    let sdk = env::find_sdk(sdk_name.as_deref())?;
 
     if o.show_build_settings {
         for name in &target_names {
@@ -509,9 +520,18 @@ fn defaults(
     put("SDK_DIR", sdk.path.display().to_string());
     put("SDK_NAME", sdk.canonical_name.clone());
     put("SDK_VERSION", sdk.version.clone());
-    put("PLATFORM_NAME", "iphoneos".into());
+    let simulator = sdk.platform == "iphonesimulator";
+    put("PLATFORM_NAME", sdk.platform.clone());
     put("PLATFORM_DISPLAY_NAME", "iOS".into());
-    put("EFFECTIVE_PLATFORM_NAME", "-iphoneos".into());
+    put("EFFECTIVE_PLATFORM_NAME", format!("-{}", sdk.platform));
+    put(
+        "LLVM_TARGET_TRIPLE_SUFFIX",
+        if simulator {
+            "-simulator".into()
+        } else {
+            String::new()
+        },
+    );
     put(
         "CORRESPONDING_SIMULATOR_PLATFORM_NAME",
         "iphonesimulator".into(),
@@ -519,6 +539,7 @@ fn defaults(
     put("DEVELOPER_DIR", env::developer_dir().display().to_string());
     put("ARCHS", "arm64".into());
     put("NATIVE_ARCH", "arm64".into());
+    put("ARCHS_STANDARD", "arm64".into());
     put("CURRENT_ARCH", "arm64".into());
     put("VALID_ARCHS", "arm64".into());
     put(
@@ -707,7 +728,7 @@ impl<'a> Builder<'a> {
             bail!("unsupported target");
         }
         let app = PathBuf::from(s.get("CONFIGURATION_BUILD_DIR")).join(s.get("WRAPPER_NAME"));
-        let objdir = PathBuf::from(s.get("OBJECT_FILE_DIR")).join("arm64");
+        let objdir = PathBuf::from(s.get("OBJECT_FILE_DIR")).join(arch(s));
         std::fs::create_dir_all(&app)?;
         std::fs::create_dir_all(&objdir)?;
 
@@ -855,7 +876,12 @@ impl<'a> Builder<'a> {
     fn base_clang_args(&self, s: &Settings) -> Vec<String> {
         vec![
             "-target".into(),
-            format!("arm64-apple-ios{}", s.get("IPHONEOS_DEPLOYMENT_TARGET")),
+            format!(
+                "{}-apple-ios{}{}",
+                arch(s),
+                s.get("IPHONEOS_DEPLOYMENT_TARGET"),
+                s.get("LLVM_TARGET_TRIPLE_SUFFIX")
+            ),
             "-isysroot".into(),
             s.get("SDKROOT"),
         ]
@@ -1006,8 +1032,19 @@ impl<'a> Builder<'a> {
         for d in s.list("FRAMEWORK_SEARCH_PATHS") {
             args.push(format!("-F{}", d.trim_end_matches("/**")));
         }
+        // Each runpath once: newer dyld refuses to launch binaries with duplicates.
+        let mut rpaths: Vec<String> = Vec::new();
         for r in s.list("LD_RUNPATH_SEARCH_PATHS") {
+            if !rpaths.contains(&r) {
+                rpaths.push(r);
+            }
+        }
+        for r in rpaths {
             args.push(format!("-Wl,-rpath,{r}"));
+        }
+        // Xcode links with chained fixups for iOS 13.4 and later.
+        if env::version_key(&s.get("IPHONEOS_DEPLOYMENT_TARGET")) >= vec![13, 4] {
+            args.push("-Wl,-fixup_chains".into());
         }
         if s.bool("DEAD_CODE_STRIPPING") {
             args.push("-Wl,-dead_strip".into());
@@ -1207,8 +1244,36 @@ impl<'a> Builder<'a> {
             for key in s.keys() {
                 if let Some(k) = key.strip_prefix("INFOPLIST_KEY_") {
                     let raw = s.get(&key);
-                    let v = info_value(k, &raw);
-                    set_default(&mut dict, k, v);
+                    match k {
+                        // `*_Generation = YES` asks for a default value of that key.
+                        "UILaunchScreen_Generation" => {
+                            if raw == "YES" {
+                                set_default(
+                                    &mut dict,
+                                    "UILaunchScreen",
+                                    plist::Value::Dictionary(plist::Dictionary::new()),
+                                );
+                            }
+                        }
+                        "UIApplicationSceneManifest_Generation" => {
+                            if raw == "YES" {
+                                let mut m = plist::Dictionary::new();
+                                m.insert(
+                                    "UIApplicationSupportsMultipleScenes".into(),
+                                    false.into(),
+                                );
+                                set_default(
+                                    &mut dict,
+                                    "UIApplicationSceneManifest",
+                                    plist::Value::Dictionary(m),
+                                );
+                            }
+                        }
+                        _ => {
+                            let v = info_value(k, &raw);
+                            set_default(&mut dict, k, v);
+                        }
+                    }
                 }
             }
             set_default(
@@ -1247,9 +1312,13 @@ impl<'a> Builder<'a> {
         // Keys Xcode adds to every device build.
         dict.insert(
             "CFBundleSupportedPlatforms".into(),
-            plist::Value::Array(vec!["iPhoneOS".into()]),
+            plist::Value::Array(vec![if s.get("PLATFORM_NAME") == "iphonesimulator" {
+                "iPhoneSimulator".into()
+            } else {
+                "iPhoneOS".into()
+            }]),
         );
-        dict.insert("DTPlatformName".into(), "iphoneos".into());
+        dict.insert("DTPlatformName".into(), s.get("PLATFORM_NAME").into());
         dict.insert("DTPlatformVersion".into(), s.get("SDK_VERSION").into());
         dict.insert("DTSDKName".into(), s.get("SDK_NAME").into());
         dict.insert(
@@ -1267,6 +1336,14 @@ impl<'a> Builder<'a> {
             .map(plist::Value::from)
             .collect();
         dict.insert("UIDeviceFamily".into(), plist::Value::Array(families));
+        if s.get("PLATFORM_NAME") == "iphoneos"
+            && !dict.contains_key("UIRequiredDeviceCapabilities")
+        {
+            dict.insert(
+                "UIRequiredDeviceCapabilities".into(),
+                plist::Value::Array(vec!["arm64".into()]),
+            );
+        }
         if !dict.contains_key("CFBundleExecutable") {
             dict.insert("CFBundleExecutable".into(), s.get("EXECUTABLE_NAME").into());
         }
@@ -1342,6 +1419,15 @@ impl<'a> Builder<'a> {
         ));
         Ok(())
     }
+}
+
+/// The architecture to build: the first of `ARCHS` (banane builds one at a time).
+fn arch(s: &Settings) -> String {
+    s.list("ARCHS")
+        .into_iter()
+        .next()
+        .filter(|a| a == "x86_64")
+        .unwrap_or_else(|| "arm64".into())
 }
 
 /// Converts an `INFOPLIST_KEY_*` setting value to a plist value.

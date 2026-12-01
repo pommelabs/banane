@@ -50,6 +50,7 @@ jobs:
           # Ubuntu ships ld64.lld under LLVM's own bin directory.
           echo "$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | head -n 1)")" >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
+          target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
       - name: Build conformance apps
         run: |
           target/release/banane doctor
@@ -60,6 +61,15 @@ jobs:
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
+      - name: Build conformance apps for the simulator
+        run: |
+          mkdir -p "$RUNNER_TEMP/sim"
+          for app in conformance/apps/*/; do
+            name=$(python3 -c "import json; print(json.load(open('$app/app.json'))['scheme'])")
+            (cd "$app" && xcodebuild -scheme "$name" -destination 'generic/platform=iOS Simulator' \
+              -configuration Debug -derivedDataPath "$RUNNER_TEMP/sim-dd/$name" build)
+            (cd "$RUNNER_TEMP/sim-dd/$name/Build/Products/Debug-iphonesimulator" && zip -qry "$RUNNER_TEMP/sim/$name-simulator.zip" "$name.app")
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -67,4 +77,5 @@ jobs:
           path: |
             ${{ runner.temp }}/out/**/export/*.ipa
             ${{ runner.temp }}/gaps.jsonl
+            ${{ runner.temp }}/sim/*.zip
           if-no-files-found: ignore
