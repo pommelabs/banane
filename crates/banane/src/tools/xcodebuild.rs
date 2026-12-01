@@ -6,7 +6,7 @@
 //! `-showBuildSettings`, `-showsdks` and `-version`, for Objective-C and C
 //! application targets. Anything else is reported as a gap.
 
-use crate::diag::{gaps_from_clang, gaps_from_linker};
+use crate::diag::{gaps_from_clang, gaps_from_linker, gaps_from_swiftc};
 use crate::env::{self, Sdk, Toolchain};
 use crate::sign::{sign, SignRequest};
 use anyhow::{anyhow, bail, Context, Result};
@@ -745,6 +745,22 @@ impl<'a> Builder<'a> {
         let mut uses_cxx = false;
         let header_dirs = self.header_dirs();
 
+        // Swift first: Objective-C sources may import the generated
+        // <Module>-Swift.h.
+        let swift_files: Vec<PathBuf> = phases
+            .iter()
+            .filter(|p| p.isa == "PBXSourcesBuildPhase")
+            .flat_map(|p| p.files.iter())
+            .filter(|f| f.path.extension().is_some_and(|e| e == "swift"))
+            .map(|f| f.path.clone())
+            .collect();
+        let uses_swift = !swift_files.is_empty();
+        if uses_swift {
+            if let Some(obj) = self.compile_swift(s, &swift_files, &objdir, &header_dirs) {
+                objects.push(obj);
+            }
+        }
+
         for phase in &phases {
             match phase.isa.as_str() {
                 "PBXSourcesBuildPhase" => {
@@ -766,14 +782,7 @@ impl<'a> Builder<'a> {
                                 uses_cxx = true;
                                 "c++"
                             }
-                            "swift" => {
-                                self.unsupported(
-                                    "compile",
-                                    "swift sources",
-                                    &format!("compiling Swift ({})", f.path.display()),
-                                );
-                                continue;
-                            }
+                            "swift" => continue, // compiled above
                             "metal" | "intentdefinition" | "xcdatamodeld" | "storyboard" => {
                                 self.unsupported(
                                     "compile",
@@ -852,7 +861,7 @@ impl<'a> Builder<'a> {
         }
 
         let exe = app.join(s.get("EXECUTABLE_NAME"));
-        self.link(s, &objects, &link_extra, uses_cxx, &exe)?;
+        self.link(s, &objects, &link_extra, uses_cxx, uses_swift, &exe)?;
         self.process_info_plist(s, &app)?;
         std::fs::write(app.join("PkgInfo"), "APPL????")?;
         if let Ok(profile) = std::env::var("BANANE_PROVISIONING_PROFILE") {
@@ -1017,12 +1026,223 @@ impl<'a> Builder<'a> {
         true
     }
 
+    /// Compiles all of the target's Swift sources in one whole-module
+    /// `swiftc` run, into one object file. Also writes the module and the
+    /// Objective-C header (`<Module>-Swift.h`) to DERIVED_FILE_DIR.
+    fn compile_swift(
+        &mut self,
+        s: &Settings,
+        files: &[PathBuf],
+        objdir: &Path,
+        header_dirs: &[PathBuf],
+    ) -> Option<PathBuf> {
+        let Some(swiftc) = self.tc.swiftc.clone() else {
+            self.unsupported(
+                "compile",
+                "swift toolchain",
+                &format!(
+                    "compiling Swift needs swiftc {} (set one with `banane toolchain use-swift DIR`)",
+                    env::SWIFT_VERSION
+                ),
+            );
+            return None;
+        };
+        match env::swift_version(&swiftc) {
+            Ok(v) if v == env::SWIFT_VERSION => {}
+            Ok(v) => {
+                self.unsupported(
+                    "compile",
+                    "swift toolchain version",
+                    &format!(
+                        "{} is Swift {v}; cerise's Swift interfaces need Swift {}",
+                        swiftc.display(),
+                        env::SWIFT_VERSION
+                    ),
+                );
+                return None;
+            }
+            Err(e) => {
+                self.unsupported("compile", "swift toolchain", &e.to_string());
+                return None;
+            }
+        }
+        let resource_dir = match env::swift_resource_dir(&swiftc) {
+            Ok(d) => d,
+            Err(e) => {
+                self.unsupported("compile", "swift toolchain", &e.to_string());
+                return None;
+            }
+        };
+        let module = s.get("PRODUCT_MODULE_NAME");
+        let derived = PathBuf::from(s.get("DERIVED_FILE_DIR"));
+        let _ = std::fs::create_dir_all(&derived);
+        let obj = objdir.join(format!("{module}-swift.o"));
+        let debug = s.get("CONFIGURATION") == "Debug";
+        let mut args: Vec<String> = vec![
+            "-target".into(),
+            format!(
+                "{}-apple-ios{}{}",
+                arch(s),
+                s.get("IPHONEOS_DEPLOYMENT_TARGET"),
+                s.get("LLVM_TARGET_TRIPLE_SUFFIX")
+            ),
+            "-sdk".into(),
+            s.get("SDKROOT"),
+            "-resource-dir".into(),
+            resource_dir.display().to_string(),
+            "-module-name".into(),
+            module.clone(),
+            "-module-cache-path".into(),
+            s.get("MODULE_CACHE_DIR"),
+        ];
+        let version = s.get("SWIFT_VERSION");
+        let major = version.split('.').next().unwrap_or("").trim();
+        args.extend([
+            "-swift-version".into(),
+            if major.is_empty() {
+                "5".into()
+            } else {
+                major.into()
+            },
+        ]);
+        let opt = s.get("SWIFT_OPTIMIZATION_LEVEL");
+        args.push(if opt.is_empty() {
+            if debug {
+                "-Onone".into()
+            } else {
+                "-O".into()
+            }
+        } else {
+            opt
+        });
+        // Whole-module in every configuration: one object file, the same
+        // code Xcode produces, and no incremental-build bookkeeping.
+        args.push("-whole-module-optimization".into());
+        if s.get("DEBUG_INFORMATION_FORMAT").is_empty()
+            || s.get("GCC_GENERATE_DEBUGGING_SYMBOLS") != "NO"
+        {
+            args.push("-g".into());
+        }
+        // The compatibility libraries back-deploy fixes to OS versions before
+        // Swift 5.6 (iOS 15.4). cerise doesn't build them yet; see the gap
+        // recorded below for deployment targets that would need them.
+        args.extend(["-runtime-compatibility-version".into(), "none".into()]);
+        if env::version_key(&s.get("IPHONEOS_DEPLOYMENT_TARGET")) < vec![15, 4] {
+            self.gaps.push(Gap::new(
+                Kind::UnsupportedFeature,
+                TOOL,
+                "compile",
+                "banane:xcodebuild",
+                "swift compatibility libraries",
+                "linked without libswiftCompatibility56 and friends, which Xcode adds for deployment targets before iOS 15.4; the app runs on newer iOS only",
+            ));
+        }
+        for d in split_list(&s.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS")) {
+            if d != "$(inherited)" {
+                args.push(format!("-D{d}"));
+            }
+        }
+        // Top-level code belongs in main.swift; without one, every file is a
+        // library file (as with @main).
+        if !files
+            .iter()
+            .any(|f| f.file_name().is_some_and(|n| n == "main.swift"))
+        {
+            args.push("-parse-as-library".into());
+        }
+        let bridging = s.get("SWIFT_OBJC_BRIDGING_HEADER");
+        if !bridging.is_empty() {
+            let p = Path::new(&bridging);
+            let p = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                PathBuf::from(s.get("SRCROOT")).join(p)
+            };
+            args.extend(["-import-objc-header".into(), p.display().to_string()]);
+        }
+        for d in header_dirs {
+            args.extend(["-Xcc".into(), format!("-iquote{}", d.display())]);
+        }
+        for d in s.list("HEADER_SEARCH_PATHS") {
+            args.extend(["-Xcc".into(), format!("-I{}", d.trim_end_matches("/**"))]);
+        }
+        for d in s.list("SWIFT_INCLUDE_PATHS") {
+            args.push(format!("-I{}", d.trim_end_matches("/**")));
+        }
+        for d in s.list("FRAMEWORK_SEARCH_PATHS") {
+            args.push(format!("-F{}", d.trim_end_matches("/**")));
+        }
+        args.extend(s.list("OTHER_SWIFT_FLAGS"));
+        let header_name = match s.get("SWIFT_OBJC_INTERFACE_HEADER_NAME") {
+            n if n.is_empty() => format!("{module}-Swift.h"),
+            n => n,
+        };
+        args.extend([
+            "-emit-module".into(),
+            "-emit-module-path".into(),
+            derived
+                .join(format!("{module}.swiftmodule"))
+                .display()
+                .to_string(),
+            "-emit-objc-header-path".into(),
+            derived.join(header_name).display().to_string(),
+            "-c".into(),
+            "-o".into(),
+            obj.display().to_string(),
+        ]);
+        args.extend(files.iter().map(|f| f.display().to_string()));
+        self.log(format!(
+            "SwiftCompile normal {} Compiling\\ {} (in target '{}' from project '{}')",
+            arch(s),
+            files
+                .iter()
+                .filter_map(|f| f.file_name()?.to_str())
+                .collect::<Vec<_>>()
+                .join(",\\ "),
+            self.target.name,
+            self.project.name
+        ));
+        let out = match Command::new(&swiftc).args(&args).output() {
+            Ok(o) => o,
+            Err(e) => {
+                self.failed.push("SwiftCompile".into());
+                eprintln!("error: running {}: {e}", swiftc.display());
+                return None;
+            }
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        if !out.status.success() {
+            let mut g = gaps_from_swiftc(&stderr, TOOL);
+            if g.is_empty() {
+                g.push(Gap::new(
+                    Kind::ToolFailure,
+                    TOOL,
+                    "compile",
+                    "unknown",
+                    "swift compile",
+                    stderr
+                        .lines()
+                        .find(|l| l.contains("error:"))
+                        .unwrap_or("swift compile failed"),
+                ));
+            }
+            self.gaps.extend(g);
+            self.failed.push(format!("SwiftCompile normal {}", arch(s)));
+            return None;
+        }
+        Some(obj)
+    }
+
     fn link(
         &mut self,
         s: &Settings,
         objects: &[PathBuf],
         extra: &[String],
         cxx: bool,
+        swift: bool,
         exe: &Path,
     ) -> Result<()> {
         let mut args = self.base_clang_args(s);
@@ -1041,6 +1261,13 @@ impl<'a> Builder<'a> {
         }
         // Each runpath once: newer dyld refuses to launch binaries with duplicates.
         let mut rpaths: Vec<String> = Vec::new();
+        if swift {
+            // The OS's Swift libraries. Autolinking in the Swift objects asks
+            // for them (-lswiftCore, -lswiftFoundation, ...); the SDK has
+            // their stubs.
+            args.push(format!("-L{}/usr/lib/swift", s.get("SDKROOT")));
+            rpaths.push("/usr/lib/swift".into());
+        }
         for r in s.list("LD_RUNPATH_SEARCH_PATHS") {
             if !rpaths.contains(&r) {
                 rpaths.push(r);

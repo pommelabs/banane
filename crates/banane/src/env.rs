@@ -144,6 +144,97 @@ pub struct Toolchain {
     pub clang: PathBuf,
     /// Linker command: program plus leading arguments (e.g. `lld -flavor darwin`).
     pub ld: (PathBuf, Vec<String>),
+    /// The Swift compiler, if one was found. Only needed for Swift sources.
+    pub swiftc: Option<PathBuf>,
+}
+
+/// The Swift version cerise's `.swiftinterface` files are built with; the
+/// compiler must match it exactly.
+pub const SWIFT_VERSION: &str = "6.4.3";
+
+/// The version a `swiftc` reports, such as "6.4.3".
+pub fn swift_version(swiftc: &Path) -> Result<String> {
+    let out = std::process::Command::new(swiftc)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("running {}", swiftc.display()))?;
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    text.split("Swift version ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("could not read the version of {}", swiftc.display()))
+}
+
+/// A Swift resource directory for building against an Apple SDK.
+///
+/// A Swift toolchain built for Linux ships modules for Linux (CoreFoundation,
+/// Dispatch, ...) in its `lib/swift`, which would shadow the SDK's, and lacks
+/// the parent module map Apple's toolchains install so that clang finds
+/// SwiftShims. This makes, once per toolchain, a directory with only the
+/// platform-neutral parts (clang's headers, the shims, compiler plugins) and
+/// that module map.
+pub fn swift_resource_dir(swiftc: &Path) -> Result<PathBuf> {
+    let swiftc = std::fs::canonicalize(swiftc).unwrap_or_else(|_| swiftc.to_path_buf());
+    let lib = swiftc
+        .parent()
+        .and_then(Path::parent)
+        .map(|usr| usr.join("lib/swift"))
+        .filter(|d| d.join("shims").is_dir())
+        .ok_or_else(|| anyhow!("{} has no lib/swift/shims next to it", swiftc.display()))?;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in lib.to_string_lossy().bytes() {
+        hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    let dir = home().join("swift-resources").join(format!("{hash:016x}"));
+    let map = dir.join("module.modulemap");
+    if map.exists() {
+        return Ok(dir);
+    }
+    let tmp = dir.with_extension("tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    for name in ["clang", "shims", "host", "apinotes"] {
+        let src = lib.join(name);
+        if src.exists() {
+            link_or_copy(&src, &tmp.join(name))?;
+        }
+    }
+    std::fs::write(
+        tmp.join("module.modulemap"),
+        "extern module SwiftShims \"shims/module.modulemap\"\n\
+         extern module _SwiftConcurrencyShims \"shims/module.modulemap\"\n\
+         extern module SwiftOverlayShims \"shims/module.modulemap\"\n",
+    )?;
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&tmp, &dir)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn link_or_copy(src: &Path, dest: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(src, dest).with_context(|| format!("linking {}", dest.display()))
+}
+
+#[cfg(not(unix))]
+fn link_or_copy(src: &Path, dest: &Path) -> Result<()> {
+    crate::tools::xcodebuild::copy_tree(src, dest)
+}
+
+/// Where to look for `swiftc`: `BANANE_SWIFT_TOOLCHAIN`, then the
+/// `swift_toolchain` config key (`banane toolchain use-swift`), each a Swift
+/// toolchain's root or `usr` directory. `None` means: search like clang.
+pub fn swift_toolchain_dir() -> Option<PathBuf> {
+    std::env::var_os("BANANE_SWIFT_TOOLCHAIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            load_config()
+                .get("swift_toolchain")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
 }
 
 pub fn toolchain() -> Result<Toolchain> {
@@ -200,7 +291,14 @@ pub fn toolchain() -> Result<Toolchain> {
             ),
         }
     };
-    Ok(Toolchain { clang, ld })
+    let swiftc = match swift_toolchain_dir() {
+        Some(d) => [d.join("usr/bin"), d.join("bin")]
+            .into_iter()
+            .flat_map(|b| [b.join("swiftc"), b.join("swiftc.exe")])
+            .find(|p| p.is_file()),
+        None => find(&["swiftc"]),
+    };
+    Ok(Toolchain { clang, ld, swiftc })
 }
 
 fn where_(dir: &Option<PathBuf>) -> String {
