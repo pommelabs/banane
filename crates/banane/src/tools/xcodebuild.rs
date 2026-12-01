@@ -1032,8 +1032,19 @@ impl<'a> Builder<'a> {
         for d in s.list("FRAMEWORK_SEARCH_PATHS") {
             args.push(format!("-F{}", d.trim_end_matches("/**")));
         }
+        // Each runpath once: newer dyld refuses to launch binaries with duplicates.
+        let mut rpaths: Vec<String> = Vec::new();
         for r in s.list("LD_RUNPATH_SEARCH_PATHS") {
+            if !rpaths.contains(&r) {
+                rpaths.push(r);
+            }
+        }
+        for r in rpaths {
             args.push(format!("-Wl,-rpath,{r}"));
+        }
+        // Xcode links with chained fixups for iOS 13.4 and later.
+        if env::version_key(&s.get("IPHONEOS_DEPLOYMENT_TARGET")) >= vec![13, 4] {
+            args.push("-Wl,-fixup_chains".into());
         }
         if s.bool("DEAD_CODE_STRIPPING") {
             args.push("-Wl,-dead_strip".into());
@@ -1233,8 +1244,36 @@ impl<'a> Builder<'a> {
             for key in s.keys() {
                 if let Some(k) = key.strip_prefix("INFOPLIST_KEY_") {
                     let raw = s.get(&key);
-                    let v = info_value(k, &raw);
-                    set_default(&mut dict, k, v);
+                    match k {
+                        // `*_Generation = YES` asks for a default value of that key.
+                        "UILaunchScreen_Generation" => {
+                            if raw == "YES" {
+                                set_default(
+                                    &mut dict,
+                                    "UILaunchScreen",
+                                    plist::Value::Dictionary(plist::Dictionary::new()),
+                                );
+                            }
+                        }
+                        "UIApplicationSceneManifest_Generation" => {
+                            if raw == "YES" {
+                                let mut m = plist::Dictionary::new();
+                                m.insert(
+                                    "UIApplicationSupportsMultipleScenes".into(),
+                                    false.into(),
+                                );
+                                set_default(
+                                    &mut dict,
+                                    "UIApplicationSceneManifest",
+                                    plist::Value::Dictionary(m),
+                                );
+                            }
+                        }
+                        _ => {
+                            let v = info_value(k, &raw);
+                            set_default(&mut dict, k, v);
+                        }
+                    }
                 }
             }
             set_default(
@@ -1297,6 +1336,14 @@ impl<'a> Builder<'a> {
             .map(plist::Value::from)
             .collect();
         dict.insert("UIDeviceFamily".into(), plist::Value::Array(families));
+        if s.get("PLATFORM_NAME") == "iphoneos"
+            && !dict.contains_key("UIRequiredDeviceCapabilities")
+        {
+            dict.insert(
+                "UIRequiredDeviceCapabilities".into(),
+                plist::Value::Array(vec!["arm64".into()]),
+            );
+        }
         if !dict.contains_key("CFBundleExecutable") {
             dict.insert("CFBundleExecutable".into(), s.get("EXECUTABLE_NAME").into());
         }
