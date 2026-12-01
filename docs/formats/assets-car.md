@@ -65,6 +65,13 @@ App icons also produce loose `AppIcon60x60@2x.png` and
 `AppIcon76x76@2x~ipad.png` files and `CFBundleIcons`/`CFBundleIcons~ipad`
 Info.plist entries.
 
+## Reading
+
+`Car::parse` lists facets and renditions; `Rendition::color` and
+`Rendition::image` decode colour and image payloads for pomme. Images in
+banane's forms (`MLEC` with compression 0 or 4) decode; Xcode's `deepmap2` and
+`KCBC` forms do not yet.
+
 Known differences from Xcode: banane's app icon renditions read back as not
 opaque in `assetutil`, and compression differs. Neither changes what the app
 shows.

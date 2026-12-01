@@ -601,7 +601,9 @@ impl Rendition {
         let n = le32(d, 12)? as usize;
         let mut c = [0.0, 0.0, 0.0, 1.0];
         let read = |i: usize| -> Result<f64> {
-            let b = d.get(16 + 8 * i..24 + 8 * i).context("Assets.car truncated")?;
+            let b = d
+                .get(16 + 8 * i..24 + 8 * i)
+                .context("Assets.car truncated")?;
             Ok(f64::from_le_bytes(b.try_into().unwrap()))
         };
         match n {
@@ -628,16 +630,17 @@ impl Rendition {
             bail!("{}: {} images are not supported", self.name, self.data_tag);
         }
         if self.pixel_format != "ARGB" {
-            bail!("{}: pixel format {} is not supported", self.name, self.pixel_format);
+            bail!(
+                "{}: pixel format {} is not supported",
+                self.name,
+                self.pixel_format
+            );
         }
         let compression = le32(d, 8)?;
         let len = le32(d, 12)? as usize;
         let body = d.get(16..16 + len).context("Assets.car truncated")?;
         let (w, h) = (self.width as usize, self.height as usize);
-        let row = self
-            .bytes_per_row
-            .map(|r| r as usize)
-            .unwrap_or(w * 4);
+        let row = self.bytes_per_row.map(|r| r as usize).unwrap_or(w * 4);
         let pixels = match compression {
             0 => body.to_vec(),
             4 => {
