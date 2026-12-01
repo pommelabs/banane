@@ -307,3 +307,39 @@ fn where_(dir: &Option<PathBuf>) -> String {
         None => " on PATH".into(),
     }
 }
+
+/// An LLVM tool such as `llvm-lipo`, next to clang or on PATH, versioned or
+/// not (distributions install `llvm-lipo-18`; the highest version wins).
+pub fn llvm_tool(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(tc) = toolchain() {
+        if let Some(d) = tc.clang.parent() {
+            dirs.push(d.to_path_buf());
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    if let Some(p) = dirs.iter().map(|d| d.join(name)).find(|p| p.is_file()) {
+        return Some(p);
+    }
+    let prefix = format!("{name}-");
+    let mut best: Option<(u32, PathBuf)> = None;
+    for d in &dirs {
+        let Ok(entries) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let file = e.file_name().to_string_lossy().into_owned();
+            if let Some(v) = file
+                .strip_prefix(&prefix)
+                .and_then(|v| v.parse::<u32>().ok())
+            {
+                if best.as_ref().is_none_or(|(b, _)| v > *b) {
+                    best = Some((v, e.path()));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}

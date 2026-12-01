@@ -58,6 +58,15 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
             dev.join("usr/bin/ld64.lld").display().to_string(),
         ),
         ("CODE_SIGNING_ALLOWED".into(), "NO".into()),
+        (
+            "LIPO".into(),
+            dev.join("usr/bin/lipo").display().to_string(),
+        ),
+        // Static libraries: banane's libtool, which runs llvm-libtool-darwin.
+        (
+            "LIBTOOL".into(),
+            dev.join("usr/bin/libtool").display().to_string(),
+        ),
         ("LM_SKIP_METADATA_EXTRACTION".into(), "YES".into()),
         ("DONT_RUN_SWIFT_STDLIB_TOOL".into(), "YES".into()),
         (
@@ -122,7 +131,7 @@ fn symlink(src: &Path, dest: &Path) -> Result<()> {
 /// `Platforms/<Platform>.platform/{Info.plist, Developer/SDKs/<SDK>.sdk}` for
 /// each registered cerise SDK, and `usr/bin` with banane's tools and the
 /// linker. Returns the developer directory.
-fn prepare_developer_dir(tc: &Toolchain) -> Result<PathBuf> {
+fn prepare_developer_dir() -> Result<PathBuf> {
     let dev = developer_dir();
     let bin = dev.join("usr/bin");
     std::fs::create_dir_all(&bin)?;
@@ -137,8 +146,14 @@ fn prepare_developer_dir(tc: &Toolchain) -> Result<PathBuf> {
     ] {
         symlink(&exe, &bin.join(name))?;
     }
-    // lld picks its flavour from the name it is run as.
-    symlink(&tc.ld.0, &bin.join("ld64.lld"))?;
+    // banane's linker step, which runs the real ld64.lld (BANANE_REAL_LD)
+    // and stands in for `ld -r`.
+    symlink(&exe, &bin.join("ld64.lld"))?;
+    symlink(&exe, &bin.join("libtool"))?;
+    // Universal (fat) binaries for the simulator.
+    if let Some(lipo) = env::llvm_tool("llvm-lipo") {
+        symlink(&lipo, &bin.join("lipo"))?;
+    }
 
     let platforms = dev.join("Platforms");
     let _ = std::fs::remove_dir_all(&platforms);
@@ -188,6 +203,7 @@ fn add_platform(platforms: &Path, sdk: &Sdk) -> Result<()> {
 /// What to build.
 pub struct Request<'a> {
     pub pif: &'a Value,
+    /// GUIDs of the targets to build (their dependencies come along).
     pub targets: &'a [String],
     pub configuration: &'a str,
     /// Becomes `SDKROOT` when the command line chose an SDK.
@@ -213,7 +229,7 @@ pub struct Outcome {
 }
 
 pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
-    let dev = prepare_developer_dir(tc)?;
+    let dev = prepare_developer_dir()?;
     std::fs::create_dir_all(r.derived_data)?;
     let pif_path = r.derived_data.join("banane.pif.json");
     std::fs::write(&pif_path, serde_json::to_vec(r.pif)?)?;
@@ -230,21 +246,34 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
     for (k, v) in r.overrides {
         table.insert(k.clone(), v.clone().into());
     }
-    let params = json!({
-        "action": r.action,
-        "configurationName": r.configuration,
-        "overrides": {"commandLine": {"table": table}},
+    // The same request Xcode sends for a scheme build: dependencies found
+    // implicitly too (CocoaPods relies on that), across the workspace.
+    let request = json!({
+        "buildCommand": {"command": "build", "skipDependencies": false, "style": "buildOnly"},
+        "configuredTargets": r.targets.iter().map(|g| json!({"guid": g})).collect::<Vec<_>>(),
+        "continueBuildingAfterErrors": false,
+        "dependencyScope": "workspace",
+        "enableIndexBuildArena": false,
+        "hideShellScriptEnvironment": true,
+        "parameters": {
+            "action": r.action,
+            "configurationName": r.configuration,
+            "overrides": {"commandLine": {"table": table}},
+        },
+        "schemeCommand": "launch",
+        "showNonLoggedProgress": true,
+        "useDryRun": false,
+        "useImplicitDependencies": true,
+        "useLegacyBuildLocations": false,
+        "useParallelTargets": true,
     });
-    let params_path = r.derived_data.join("banane.parameters.json");
-    std::fs::write(&params_path, serde_json::to_vec(&params)?)?;
+    let request_path = r.derived_data.join("banane.request.json");
+    std::fs::write(&request_path, serde_json::to_vec(&request)?)?;
 
     let mut cmd = Command::new(dir.join("swbuild"));
-    cmd.arg("build");
-    for t in r.targets {
-        cmd.args(["--target", t]);
-    }
-    cmd.arg("--buildParametersFile")
-        .arg(&params_path)
+    cmd.arg("build")
+        .arg("--buildRequestFile")
+        .arg(&request_path)
         .arg("--derivedDataPath")
         .arg(r.derived_data)
         .arg(&pif_path);
@@ -252,6 +281,8 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
     cmd.env("PATH", path)
         .env("XCODE_EXTRA_PLATFORM_FOLDERS", dev.join("Platforms"))
         .env("XCODE_ONLY_EXTRA_PLATFORM_FOLDERS", "YES")
+        .env("BANANE_REAL_LD", &tc.ld.0)
+        .env("BANANE_REAL_LD_ARGS", tc.ld.1.join("\u{1f}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let mut child = cmd

@@ -13,16 +13,88 @@ use openstep_plist::Value;
 use serde_json::{json, Map, Value as Json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+fn guid_prefix(p: &Project) -> String {
+    hex(p.path.to_string_lossy().as_bytes())[..32].to_string()
+}
 
 impl Project {
+    /// The GUID a target gets in the PIF.
+    pub fn target_guid(&self, name: &str) -> Result<String> {
+        Ok(format!("{}{}", guid_prefix(self), self.target(name)?.id))
+    }
+
     /// The PIF for a workspace holding just this project.
     pub fn to_pif(&self) -> Result<Json> {
-        Pif::new(self).build()
+        let ws = abs_path(&self.path.join("project.xcworkspace"));
+        workspace(&self.name, Path::new(&ws), &[self], &Packages::default())
     }
+}
+
+/// Swift packages resolved for a workspace, already in PIF form (SwiftPM
+/// writes them; see banane's `spm` module).
+#[derive(Debug, Default)]
+pub struct Packages {
+    /// Package projects and their targets, appended to the PIF as they are.
+    pub objects: Vec<Json>,
+    /// `(package identity, product name)` -> GUID of the product's target.
+    pub products: HashMap<(String, String), String>,
+}
+
+/// The PIF for a workspace: its projects, then any Swift packages.
+pub fn workspace(
+    name: &str,
+    path: &Path,
+    projects: &[&Project],
+    packages: &Packages,
+) -> Result<Json> {
+    let mut objects = Vec::new();
+    for p in projects {
+        objects.extend(Pif::new(p, packages).build()?);
+    }
+    objects.extend(packages.objects.iter().cloned());
+    let project_sigs: Vec<Json> = objects
+        .iter()
+        .filter(|o| o["type"] == "project")
+        .map(|o| o["signature"].clone())
+        .collect();
+    let ws_path = path.to_string_lossy().into_owned();
+    let workspace = json!({
+        "guid": hex(ws_path.as_bytes())[..32],
+        "name": name,
+        "path": ws_path,
+        "projects": project_sigs,
+    });
+    let mut out = vec![json!({
+        "type": "workspace",
+        "signature": signature("WORKSPACE", &workspace),
+        "contents": workspace,
+    })];
+    out.extend(objects);
+    Ok(Json::Array(out))
+}
+
+/// Swift Build needs absolute paths.
+pub fn abs_path(p: &Path) -> String {
+    let p = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    // Canonicalize the part that exists (project.xcworkspace may not).
+    let canon = match (p.parent(), p.file_name()) {
+        (Some(dir), Some(name)) => std::fs::canonicalize(dir).map(|d| d.join(name)),
+        _ => std::fs::canonicalize(&p),
+    };
+    canon.unwrap_or(p).to_string_lossy().into_owned()
 }
 
 struct Pif<'a> {
     p: &'a Project,
+    packages: &'a Packages,
     /// Prefix for every GUID, so GUIDs are unique across projects.
     prefix: String,
     /// Product reference ID -> the target that produces it.
@@ -40,7 +112,7 @@ fn signature(kind: &str, contents: &Json) -> String {
     format!("{kind}@{}", &hex(contents.to_string().as_bytes())[..32])
 }
 
-fn strs(v: Option<&Value>) -> Vec<String> {
+pub(crate) fn strs(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .map(|a| {
             a.iter()
@@ -72,8 +144,8 @@ fn copy_destination(spec: &str) -> Result<&'static str> {
 }
 
 impl<'a> Pif<'a> {
-    fn new(p: &'a Project) -> Self {
-        let prefix = hex(p.path.to_string_lossy().as_bytes())[..32].to_string();
+    fn new(p: &'a Project, packages: &'a Packages) -> Self {
+        let prefix = guid_prefix(p);
         let mut products = HashMap::new();
         for (id, o) in &p.objects {
             if let Some(r) = o.get_str("productReference") {
@@ -82,37 +154,38 @@ impl<'a> Pif<'a> {
         }
         Pif {
             p,
+            packages,
             prefix,
             products,
         }
     }
 
-    /// Swift Build needs absolute paths.
-    fn abs(&self, p: &std::path::Path) -> String {
-        let p = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|d| d.join(p))
-                .unwrap_or_else(|_| p.to_path_buf())
-        };
-        // Canonicalize the part that exists (project.xcworkspace may not).
-        let canon = match (p.parent(), p.file_name()) {
-            (Some(dir), Some(name)) => std::fs::canonicalize(dir).map(|d| d.join(name)),
-            _ => std::fs::canonicalize(&p),
-        };
-        canon.unwrap_or(p).to_string_lossy().into_owned()
+    fn abs(&self, p: &Path) -> String {
+        abs_path(p)
     }
 
     fn guid(&self, id: &str) -> String {
         format!("{}{id}", self.prefix)
     }
 
+    /// The GUID of a package product's target, from the resolved packages.
+    fn package_product(&self, id: &str) -> Result<String> {
+        let key = self.p.package_product(id)?;
+        self.packages.products.get(&key).cloned().ok_or_else(|| {
+            anyhow!(
+                "the Swift package product {} from package {} has not been resolved",
+                key.1,
+                key.0
+            )
+        })
+    }
+
     fn obj(&self, id: &str) -> Result<&'a Value> {
         self.p.obj(id)
     }
 
-    fn build(&self) -> Result<Json> {
+    /// The project object followed by its targets.
+    fn build(&self) -> Result<Vec<Json>> {
         let root = self.p.root_obj()?;
         let mut targets = Vec::new();
         for id in strs(root.get("targets")) {
@@ -142,21 +215,9 @@ impl<'a> Pif<'a> {
             "signature": signature("PROJECT", &project),
             "contents": project,
         });
-        let ws_path = self.abs(&self.p.path.join("project.xcworkspace"));
-        let workspace = json!({
-            "guid": hex(ws_path.as_bytes())[..32],
-            "name": self.p.name,
-            "path": ws_path,
-            "projects": [project["signature"].clone()],
-        });
-        let mut out = vec![json!({
-            "type": "workspace",
-            "signature": signature("WORKSPACE", &workspace),
-            "contents": workspace,
-        })];
-        out.push(project);
+        let mut out = vec![project];
         out.extend(targets);
-        Ok(Json::Array(out))
+        Ok(out)
     }
 
     /// A group or file reference, recursively.
@@ -256,18 +317,18 @@ impl<'a> Pif<'a> {
 
     fn build_file(&self, id: &str) -> Result<Option<Json>> {
         let b = self.obj(id)?;
-        let Some(fref) = b.get_str("fileRef") else {
-            if b.get_str("productRef").is_some() {
-                bail!("Swift package products are not supported yet");
-            }
-            return Ok(None);
-        };
         let mut d = Map::new();
         d.insert("guid".into(), self.guid(id).into());
-        match self.products.get(fref) {
-            Some(target) => d.insert("targetReference".into(), self.guid(target).into()),
-            None => d.insert("fileReference".into(), self.guid(fref).into()),
-        };
+        if let Some(fref) = b.get_str("fileRef") {
+            match self.products.get(fref) {
+                Some(target) => d.insert("targetReference".into(), self.guid(target).into()),
+                None => d.insert("fileReference".into(), self.guid(fref).into()),
+            };
+        } else if let Some(pref) = b.get_str("productRef") {
+            d.insert("targetReference".into(), self.package_product(pref)?.into());
+        } else {
+            return Ok(None);
+        }
         let settings = b.get("settings");
         if let Some(flags) = settings.and_then(|s| s.get_str("COMPILER_FLAGS")) {
             d.insert("additionalCompilerOptions".into(), flags.into());
@@ -408,6 +469,12 @@ impl<'a> Pif<'a> {
                 if seen.insert(target.to_string()) {
                     deps.push(json!({"guid": self.guid(target), "platformFilters": []}));
                 }
+            }
+        }
+        for p in strs(t.get("packageProductDependencies")) {
+            let guid = self.package_product(&p)?;
+            if seen.insert(guid.clone()) {
+                deps.push(json!({"guid": guid, "platformFilters": []}));
             }
         }
         let list = t.get_str("buildConfigurationList").unwrap_or("");

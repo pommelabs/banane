@@ -96,7 +96,14 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         plist::Value::Dictionary(out.info_plist.clone()).to_file_xml(&p)?;
     }
     if let Some(p) = deps {
-        std::fs::write(&p, dependency_info(&o.catalogs, &out.files))?;
+        std::fs::write(
+            &p,
+            crate::tools::dependency_info(
+                concat!("banane-actool-", env!("CARGO_PKG_VERSION")),
+                &o.catalogs,
+                &out.files,
+            ),
+        )?;
     }
     for (subject, message) in &out.unsupported {
         let g = Gap::new(
@@ -115,25 +122,4 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         println!("{}", f.display());
     }
     Ok(if out.unsupported.is_empty() { 0 } else { 1 })
-}
-
-/// The `--export-dependency-info` file, in ld64's binary dependency-info
-/// format: records of one opcode byte and a NUL-terminated string. 0x00 is
-/// the tool version, 0x10 an input and 0x40 an output. Xcode and Swift Build
-/// read it for incremental builds, and reject an empty file.
-fn dependency_info(inputs: &[PathBuf], outputs: &[PathBuf]) -> Vec<u8> {
-    let mut d = Vec::new();
-    let mut record = |op: u8, s: &str| {
-        d.push(op);
-        d.extend_from_slice(s.as_bytes());
-        d.push(0);
-    };
-    record(0x00, concat!("banane-actool-", env!("CARGO_PKG_VERSION")));
-    for i in inputs {
-        record(0x10, &i.to_string_lossy());
-    }
-    for o in outputs {
-        record(0x40, &o.to_string_lossy());
-    }
-    d
 }
