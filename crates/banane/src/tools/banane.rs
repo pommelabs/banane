@@ -15,6 +15,8 @@ Usage:
   banane sdk list                List registered SDKs
   banane toolchain use DIR       Use the clang/ld64.lld in DIR/bin instead of PATH
   banane toolchain use-swift DIR Use the Swift toolchain in DIR (its root or usr/)
+  banane toolchain use-swift-build DIR
+                                 Build with Swift Build's swbuild in DIR
   banane toolchain show          Show the compiler and linker banane will use
   banane doctor                  Check the setup
   banane TOOL [ARGS...]          Run a tool directly, e.g. `banane xcodebuild -list`
@@ -48,9 +50,20 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 env::save_config(&cfg)?;
                 toolchain_show()
             }
+            ["use-swift-build", dir] => {
+                let mut cfg = env::load_config();
+                let dir = std::fs::canonicalize(dir)
+                    .with_context(|| format!("{dir} does not exist"))?;
+                if !dir.join("swbuild").is_file() {
+                    bail!("{} has no swbuild", dir.display());
+                }
+                cfg["swift_build"] = json!(dir.to_string_lossy());
+                env::save_config(&cfg)?;
+                toolchain_show()
+            }
             ["show"] | [] => toolchain_show(),
             _ => bail!(
-                "usage: banane toolchain use DIR | banane toolchain use-swift DIR | banane toolchain show"
+                "usage: banane toolchain use DIR | banane toolchain use-swift DIR | banane toolchain use-swift-build DIR | banane toolchain show"
             ),
         },
         Some("doctor") => doctor(),
@@ -146,6 +159,10 @@ fn toolchain_show() -> Result<u8> {
     match &tc.swiftc {
         Some(p) => println!("swiftc: {}", p.display()),
         None => println!("swiftc: not found (needed only for Swift sources)"),
+    }
+    match crate::engine::swift_build_dir() {
+        Some(d) => println!("engine: Swift Build ({})", d.join("swbuild").display()),
+        None => println!("engine: banane's own build steps"),
     }
     Ok(0)
 }

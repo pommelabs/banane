@@ -296,6 +296,110 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 }
                 println!("** CLEAN SUCCEEDED **\n");
             }
+            "build" | "archive" if crate::engine::swift_build_dir().is_some() => {
+                let dir = crate::engine::swift_build_dir().expect("checked");
+                let first = project.target(&target_names[0])?;
+                let s0 = settings_for(&project, &first, &configuration, &sdk, &o, action)?;
+                let objroot = s0.get("OBJROOT");
+                let derived = o
+                    .derived_data
+                    .clone()
+                    .map(|d| abs(&d))
+                    .unwrap_or_else(|| PathBuf::from(&objroot).join("SwiftBuild"));
+                let pif = project.to_pif()?;
+                for name in &target_names {
+                    println!("=== BUILD TARGET {name} OF PROJECT {} WITH CONFIGURATION {configuration} ===\n", project.name);
+                }
+                let outcome = crate::engine::build(
+                    &dir,
+                    &tc,
+                    &crate::engine::Request {
+                        pif: &pif,
+                        targets: &target_names,
+                        configuration: &configuration,
+                        sdk: sdk_name.as_ref().map(|_| &sdk),
+                        action: "build",
+                        symroot: &s0.get("SYMROOT"),
+                        objroot: &objroot,
+                        derived_data: &derived,
+                        overrides: &o.overrides,
+                        quiet: o.quiet,
+                    },
+                )?;
+                for (rule, out) in &outcome.failed_output {
+                    let step = rule.split_whitespace().next().unwrap_or("");
+                    gaps.extend(match step {
+                        "CompileC" => {
+                            gaps_from_clang(out, TOOL, rule.split_whitespace().nth(2).unwrap_or(""))
+                        }
+                        "SwiftCompile"
+                        | "SwiftDriver"
+                        | "SwiftEmitModule"
+                        | "CompileSwift"
+                        | "CompileSwiftSources" => gaps_from_swiftc(out, TOOL),
+                        "Ld" => gaps_from_linker(out, TOOL),
+                        _ => Vec::new(),
+                    });
+                }
+                if !outcome.succeeded {
+                    failed.extend(outcome.failed);
+                    if failed.is_empty() {
+                        failed.push("Swift Build reported a failure".into());
+                    }
+                    code = 65;
+                    break;
+                }
+                let mut built = Vec::new();
+                for name in &target_names {
+                    let target = project.target(name)?;
+                    let settings =
+                        settings_for(&project, &target, &configuration, &sdk, &o, action)?;
+                    if settings.get("PRODUCT_TYPE") != APP_PRODUCT {
+                        continue;
+                    }
+                    let app = PathBuf::from(settings.get("CONFIGURATION_BUILD_DIR"))
+                        .join(settings.get("WRAPPER_NAME"));
+                    if !app.is_dir() {
+                        bail!(
+                            "Swift Build reported success but {} is missing",
+                            app.display()
+                        );
+                    }
+                    if settings.bool("CODE_SIGNING_ALLOWED") {
+                        let mut b = Builder {
+                            project: &project,
+                            target: &target,
+                            tc: &tc,
+                            quiet: o.quiet,
+                            gaps: Vec::new(),
+                            failed: Vec::new(),
+                            extra_info: plist::Dictionary::new(),
+                        };
+                        b.codesign(&settings, &app)?;
+                    }
+                    built.push((app, settings));
+                }
+                if action == "archive" {
+                    let path = o.archive_path.clone().unwrap_or_else(|| {
+                        PathBuf::from(format!(
+                            "{}.xcarchive",
+                            o.scheme.clone().unwrap_or_else(|| target_names[0].clone())
+                        ))
+                    });
+                    let (app, settings) = built
+                        .first()
+                        .ok_or_else(|| anyhow!("archive produced no application"))?;
+                    write_archive(
+                        &path,
+                        app,
+                        settings,
+                        o.scheme.as_deref().unwrap_or(&target_names[0]),
+                    )?;
+                    println!("** ARCHIVE SUCCEEDED **\n");
+                } else {
+                    println!("** BUILD SUCCEEDED **\n");
+                }
+            }
             "build" | "archive" => {
                 let mut built = Vec::new();
                 for name in &target_names {

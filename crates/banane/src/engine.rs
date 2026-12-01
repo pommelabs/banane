@@ -1,0 +1,370 @@
+//! Building with Swift Build (github.com/swiftlang/swift-build), the build
+//! engine inside Xcode, which Apple publishes as open source.
+//!
+//! banane converts the project to Swift Build's input (the PIF), lays out a
+//! developer directory the way Xcode's looks (cerise's platforms and SDKs,
+//! banane's tools, the linker), and runs Swift Build's `swbuild` tool. Swift
+//! Build then plans and runs the same steps Xcode does, calling clang, swiftc,
+//! ld64.lld, and banane's actool and ibtool.
+//!
+//! - `BANANE_SWIFT_BUILD` or the `swift_build` config key
+//!   (`banane toolchain use-swift-build DIR`) names the directory with
+//!   `swbuild`. Without it, banane uses its own build steps.
+//! - `BANANE_ENGINE=native` uses banane's own build steps even when Swift
+//!   Build is set up.
+
+use crate::env::{self, Sdk, Toolchain};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// The directory holding `swbuild`, when Swift Build is set up and wanted.
+pub fn swift_build_dir() -> Option<PathBuf> {
+    if std::env::var("BANANE_ENGINE").is_ok_and(|e| e == "native") {
+        return None;
+    }
+    std::env::var_os("BANANE_SWIFT_BUILD")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::load_config()
+                .get("swift_build")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+        .filter(|d| d.join("swbuild").is_file())
+}
+
+/// Build settings banane always passes to Swift Build.
+///
+/// Each answers a difference between a Mac with Xcode and banane's setup:
+/// - The linker is LLVM's ld64.lld, by path. (The lld in Swift toolchains
+///   for Linux is built without support for Apple platforms.)
+/// - Swift uses banane's resource directory: the Linux toolchain's own has
+///   Linux modules that would shadow the SDK's.
+/// - No back-deployment libraries until cerise has them, so Swift apps need
+///   iOS 15.4 or later at run time.
+/// - Steps that run Apple-only tools are skipped: App Intents metadata
+///   extraction, and copying Swift libraries into the app (apps for iOS
+///   12.2 and later use the OS's).
+/// - banane signs the product afterwards, as its own steps do.
+fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> {
+    let mut o = vec![
+        ("ALTERNATE_LINKER".into(), "lld".into()),
+        (
+            "ALTERNATE_LINKER_PATH".into(),
+            dev.join("usr/bin/ld64.lld").display().to_string(),
+        ),
+        ("CODE_SIGNING_ALLOWED".into(), "NO".into()),
+        ("LM_SKIP_METADATA_EXTRACTION".into(), "YES".into()),
+        ("DONT_RUN_SWIFT_STDLIB_TOOL".into(), "YES".into()),
+        (
+            "OTHER_SWIFT_FLAGS".into(),
+            "$(inherited) -runtime-compatibility-version none".into(),
+        ),
+    ];
+    if let Some(swiftc) = &tc.swiftc {
+        let rdir = env::swift_resource_dir(swiftc)?;
+        o.push(("SWIFT_RESOURCE_DIR".into(), rdir.display().to_string()));
+    }
+    // dSYMs need dsymutil; use it when the toolchain has one.
+    if which_in(&tool_path(tc), "dsymutil").is_none() {
+        o.push(("DEBUG_INFORMATION_FORMAT".into(), "dwarf".into()));
+    }
+    Ok(o)
+}
+
+fn which_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// Directories Swift Build finds tools in, first to last.
+fn tool_path(tc: &Toolchain) -> Vec<PathBuf> {
+    let mut dirs = vec![developer_dir().join("usr/bin")];
+    if let Some(d) = tc.swiftc.as_ref().and_then(|s| s.parent()) {
+        dirs.push(d.to_path_buf());
+    }
+    if let Some(d) = tc.clang.parent() {
+        dirs.push(d.to_path_buf());
+    }
+    dirs.extend(
+        std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    );
+    dirs
+}
+
+fn developer_dir() -> PathBuf {
+    env::home().join("developer")
+}
+
+#[cfg(unix)]
+fn symlink(src: &Path, dest: &Path) -> Result<()> {
+    let _ = std::fs::remove_file(dest);
+    std::os::unix::fs::symlink(src, dest)
+        .with_context(|| format!("linking {} to {}", dest.display(), src.display()))
+}
+
+#[cfg(not(unix))]
+fn symlink(src: &Path, dest: &Path) -> Result<()> {
+    let _ = std::fs::remove_file(dest);
+    if src.is_dir() {
+        crate::tools::xcodebuild::copy_tree(src, dest)
+    } else {
+        std::fs::copy(src, dest).map(|_| ()).map_err(Into::into)
+    }
+}
+
+/// Lays out `BANANE_HOME/developer` like Xcode's developer directory:
+/// `Platforms/<Platform>.platform/{Info.plist, Developer/SDKs/<SDK>.sdk}` for
+/// each registered cerise SDK, and `usr/bin` with banane's tools and the
+/// linker. Returns the developer directory.
+fn prepare_developer_dir(tc: &Toolchain) -> Result<PathBuf> {
+    let dev = developer_dir();
+    let bin = dev.join("usr/bin");
+    std::fs::create_dir_all(&bin)?;
+    let exe = std::env::current_exe().context("finding the banane executable")?;
+    for name in [
+        "actool",
+        "ibtool",
+        "plutil",
+        "xcrun",
+        "codesign",
+        "xcode-select",
+    ] {
+        symlink(&exe, &bin.join(name))?;
+    }
+    // lld picks its flavour from the name it is run as.
+    symlink(&tc.ld.0, &bin.join("ld64.lld"))?;
+
+    let platforms = dev.join("Platforms");
+    let _ = std::fs::remove_dir_all(&platforms);
+    for sdk in env::installed_sdks() {
+        add_platform(&platforms, &sdk)?;
+    }
+    Ok(dev)
+}
+
+fn add_platform(platforms: &Path, sdk: &Sdk) -> Result<()> {
+    let sdk_dir = std::fs::canonicalize(&sdk.path).unwrap_or_else(|_| sdk.path.clone());
+    let stem = sdk_dir
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("{} has no name", sdk_dir.display()))?
+        .to_string();
+    // cerise keeps platforms/ next to sdk/.
+    let info = sdk_dir
+        .parent()
+        .and_then(Path::parent)
+        .map(|root| {
+            root.join("platforms")
+                .join(format!("{stem}.platform/Info.plist"))
+        })
+        .filter(|p| p.is_file())
+        .ok_or_else(|| {
+            anyhow!(
+                "{} has no platforms/{stem}.platform/Info.plist next to it; update cerise",
+                sdk_dir.display()
+            )
+        })?;
+    if !sdk_dir.join("SDKSettings.plist").is_file() {
+        bail!(
+            "{} has no SDKSettings.plist; update cerise",
+            sdk_dir.display()
+        );
+    }
+    let p = platforms.join(format!("{stem}.platform"));
+    let sdks = p.join("Developer/SDKs");
+    std::fs::create_dir_all(&sdks)?;
+    symlink(&info, &p.join("Info.plist"))?;
+    symlink(&sdk_dir, &sdks.join(format!("{stem}{}.sdk", sdk.version)))?;
+    symlink(&sdk_dir, &sdks.join(format!("{stem}.sdk")))?;
+    Ok(())
+}
+
+/// What to build.
+pub struct Request<'a> {
+    pub pif: &'a Value,
+    pub targets: &'a [String],
+    pub configuration: &'a str,
+    /// Becomes `SDKROOT` when the command line chose an SDK.
+    pub sdk: Option<&'a Sdk>,
+    pub action: &'a str,
+    /// `SYMROOT` and `OBJROOT`, so products land where banane's own steps
+    /// would put them.
+    pub symroot: &'a str,
+    pub objroot: &'a str,
+    pub derived_data: &'a Path,
+    /// Settings from the command line.
+    pub overrides: &'a [(String, String)],
+    pub quiet: bool,
+}
+
+/// The result of a build.
+pub struct Outcome {
+    pub succeeded: bool,
+    /// Descriptions of the steps that failed, for xcodebuild's summary.
+    pub failed: Vec<String>,
+    /// Output of failed steps, for gap classification.
+    pub failed_output: Vec<(String, String)>,
+}
+
+pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
+    let dev = prepare_developer_dir(tc)?;
+    std::fs::create_dir_all(r.derived_data)?;
+    let pif_path = r.derived_data.join("banane.pif.json");
+    std::fs::write(&pif_path, serde_json::to_vec(r.pif)?)?;
+
+    let mut table = serde_json::Map::new();
+    for (k, v) in fixed_overrides(&dev, tc)? {
+        table.insert(k, v.into());
+    }
+    table.insert("SYMROOT".into(), r.symroot.into());
+    table.insert("OBJROOT".into(), r.objroot.into());
+    if let Some(sdk) = r.sdk {
+        table.insert("SDKROOT".into(), sdk.platform.clone().into());
+    }
+    for (k, v) in r.overrides {
+        table.insert(k.clone(), v.clone().into());
+    }
+    let params = json!({
+        "action": r.action,
+        "configurationName": r.configuration,
+        "overrides": {"commandLine": {"table": table}},
+    });
+    let params_path = r.derived_data.join("banane.parameters.json");
+    std::fs::write(&params_path, serde_json::to_vec(&params)?)?;
+
+    let mut cmd = Command::new(dir.join("swbuild"));
+    cmd.arg("build");
+    for t in r.targets {
+        cmd.args(["--target", t]);
+    }
+    cmd.arg("--buildParametersFile")
+        .arg(&params_path)
+        .arg("--derivedDataPath")
+        .arg(r.derived_data)
+        .arg(&pif_path);
+    let path = std::env::join_paths(tool_path(tc))?;
+    cmd.env("PATH", path)
+        .env("XCODE_EXTRA_PLATFORM_FOLDERS", dev.join("Platforms"))
+        .env("XCODE_ONLY_EXTRA_PLATFORM_FOLDERS", "YES")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("running {}", dir.join("swbuild").display()))?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut log = EventLog::new(r.quiet);
+    for line in BufReader::new(stdout).lines() {
+        log.line(&line?);
+    }
+    let status = child.wait()?;
+    Ok(Outcome {
+        succeeded: status.success() && log.result.as_deref() == Some("ok"),
+        failed: log.failed,
+        failed_output: log.failed_output,
+    })
+}
+
+/// Turns Swift Build's JSON events into xcodebuild-style output.
+struct EventLog {
+    quiet: bool,
+    /// Task id -> (rule, output so far).
+    tasks: std::collections::HashMap<i64, (String, String)>,
+    result: Option<String>,
+    failed: Vec<String>,
+    failed_output: Vec<(String, String)>,
+}
+
+impl EventLog {
+    fn new(quiet: bool) -> Self {
+        EventLog {
+            quiet,
+            tasks: Default::default(),
+            result: None,
+            failed: Vec::new(),
+            failed_output: Vec::new(),
+        }
+    }
+
+    fn line(&mut self, line: &str) {
+        let Ok(e) = serde_json::from_str::<Value>(line) else {
+            // Not an event: swbuild also prints each event's length, and a
+            // closing "error: build failed".
+            let t = line.trim();
+            if !self.quiet
+                && !t.is_empty()
+                && !t.chars().all(|c| c.is_ascii_digit())
+                && !t.starts_with("error: build failed")
+            {
+                println!("{line}");
+            }
+            return;
+        };
+        let s = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("");
+        match s("kind") {
+            "taskStarted" => {
+                let id = e.get("id").and_then(Value::as_i64).unwrap_or(-1);
+                let rule = s("ruleInfo").to_string();
+                if !self.quiet {
+                    let cmd = s("commandLineDisplayString");
+                    println!("{rule}\n{cmd}");
+                }
+                self.tasks.insert(id, (rule, String::new()));
+            }
+            "taskOutput" => {
+                let id = e.get("taskID").and_then(Value::as_i64).unwrap_or(-1);
+                let data = s("data");
+                if let Some((_, out)) = self.tasks.get_mut(&id) {
+                    out.push_str(data);
+                }
+                // With -quiet, only diagnostics (and failed steps' output, below).
+                if !self.quiet || data.contains("error:") || data.contains("warning:") {
+                    print!("{data}");
+                }
+            }
+            "taskComplete" => {
+                let id = e.get("id").and_then(Value::as_i64).unwrap_or(-1);
+                if let Some((rule, out)) = self.tasks.remove(&id) {
+                    if s("result") == "failed" {
+                        if self.quiet && !(out.contains("error:") || out.contains("warning:")) {
+                            print!("{out}");
+                        }
+                        self.failed.push(rule.clone());
+                        self.failed_output.push((rule, out));
+                    }
+                }
+            }
+            "error" | "warning" if !line.contains("\"taskID\"") => {
+                // Diagnostics not tied to a task's output (planning errors).
+                let loc = e
+                    .pointer("/location/path")
+                    .and_then(Value::as_str)
+                    .map(|p| format!("{p}: "))
+                    .unwrap_or_default();
+                let kind = s("kind");
+                let msg = s("message");
+                if !(kind == "error"
+                    && e.get("locationContext2")
+                        .and_then(|l| l.get("taskSignature"))
+                        .is_some())
+                {
+                    eprintln!("{loc}{kind}: {msg}");
+                }
+                if kind == "error"
+                    && e.get("locationContext2")
+                        .and_then(|l| l.get("taskSignature"))
+                        .is_none()
+                {
+                    self.failed.push(msg.to_string());
+                }
+            }
+            "buildCompleted" => self.result = Some(s("result").to_string()),
+            _ => {}
+        }
+    }
+}

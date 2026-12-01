@@ -7,6 +7,7 @@
 
 mod actool;
 mod diag;
+mod engine;
 mod env;
 mod ibtool;
 mod sign;
