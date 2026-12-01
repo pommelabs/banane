@@ -23,38 +23,24 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  # Builds every conformance app with banane against cerise. conformance is
-  # private for now, so this needs a token that can read it in the
-  # CROSS_REPO_TOKEN secret; without it the job is skipped.
+  # Builds every conformance app with banane against cerise.
   conformance:
     runs-on: ubuntu-24.04
-    env:
-      HAS_TOKEN: ${{ secrets.CROSS_REPO_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
-      - name: Skip without a cross-repo token
-        if: env.HAS_TOKEN != 'true'
-        run: echo "::notice::CROSS_REPO_TOKEN is not set; skipping the conformance build."
       - uses: actions/checkout@v4
-        if: env.HAS_TOKEN == 'true'
         with:
           repository: pommelabs/cerise
           path: cerise
       - uses: actions/checkout@v4
-        if: env.HAS_TOKEN == 'true'
         with:
           repository: pommelabs/conformance
           path: conformance
-          token: ${{ secrets.CROSS_REPO_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
-        if: env.HAS_TOKEN == 'true'
       - uses: Swatinem/rust-cache@v2
-        if: env.HAS_TOKEN == 'true'
       - name: Install clang and lld
-        if: env.HAS_TOKEN == 'true'
         run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Build and install banane
-        if: env.HAS_TOKEN == 'true'
         run: |
           cargo build --release
           export BANANE_HOME="$RUNNER_TEMP/banane"
@@ -65,7 +51,6 @@ jobs:
           echo "$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | head -n 1)")" >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
       - name: Build conformance apps
-        if: env.HAS_TOKEN == 'true'
         run: |
           banane doctor
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
@@ -76,7 +61,7 @@ jobs:
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
       - uses: actions/upload-artifact@v4
-        if: always() && env.HAS_TOKEN == 'true'
+        if: always()
         with:
           name: conformance-output
           path: |
