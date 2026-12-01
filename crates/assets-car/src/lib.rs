@@ -574,6 +574,106 @@ pub struct Rendition {
     pub pixel_format: String,
     /// The rendition payload's four-character tag, e.g. `MLEC`, `RLOC`, `SISM`.
     pub data_tag: String,
+    /// The `0x3ef` TLV, when present.
+    pub bytes_per_row: Option<u32>,
+    /// The payload, starting with its tag.
+    pub payload: Vec<u8>,
+}
+
+impl Rendition {
+    /// The rendition's identifier attribute, which matches its facet's.
+    pub fn identifier(&self) -> Option<u16> {
+        self.attribute(attr::IDENTIFIER)
+    }
+
+    pub fn attribute(&self, a: u32) -> Option<u16> {
+        self.key.iter().find(|(k, _)| *k == a).map(|(_, v)| *v)
+    }
+
+    /// The components of a colour rendition (`RLOC`), red, green, blue and
+    /// alpha, with the colour space number.
+    pub fn color(&self) -> Result<(u32, [f64; 4])> {
+        let d = &self.payload;
+        if d.get(..4) != Some(b"RLOC".as_slice()) {
+            bail!("{} is not a colour", self.name);
+        }
+        let space = le32(d, 8)?;
+        let n = le32(d, 12)? as usize;
+        let mut c = [0.0, 0.0, 0.0, 1.0];
+        let read = |i: usize| -> Result<f64> {
+            let b = d
+                .get(16 + 8 * i..24 + 8 * i)
+                .context("Assets.car truncated")?;
+            Ok(f64::from_le_bytes(b.try_into().unwrap()))
+        };
+        match n {
+            // Grey and alpha.
+            2 => {
+                let g = read(0)?;
+                c = [g, g, g, read(1)?];
+            }
+            4 => {
+                for (i, x) in c.iter_mut().enumerate() {
+                    *x = read(i)?;
+                }
+            }
+            _ => bail!("{}: colour with {n} components", self.name),
+        }
+        Ok((space, c))
+    }
+
+    /// The pixels of an image rendition (`MLEC`, uncompressed or LZFSE), as
+    /// straight RGBA.
+    pub fn image(&self) -> Result<Image> {
+        let d = &self.payload;
+        if d.get(..4) != Some(b"MLEC".as_slice()) {
+            bail!("{}: {} images are not supported", self.name, self.data_tag);
+        }
+        if self.pixel_format != "ARGB" {
+            bail!(
+                "{}: pixel format {} is not supported",
+                self.name,
+                self.pixel_format
+            );
+        }
+        let compression = le32(d, 8)?;
+        let len = le32(d, 12)? as usize;
+        let body = d.get(16..16 + len).context("Assets.car truncated")?;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let row = self.bytes_per_row.map(|r| r as usize).unwrap_or(w * 4);
+        let pixels = match compression {
+            0 => body.to_vec(),
+            4 => {
+                let mut out = Vec::with_capacity(row * h);
+                lzfse_rust::decode_bytes(body, &mut out).context("decompressing image")?;
+                out
+            }
+            n => bail!("{}: image compression {n} is not supported", self.name),
+        };
+        if row < w * 4 || pixels.len() < row * h {
+            bail!("{}: image data is shorter than its size", self.name);
+        }
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let p = &pixels[y * row + x * 4..y * row + x * 4 + 4];
+                let a = p[3];
+                let un = |c: u8| -> u8 {
+                    if a == 0 {
+                        0
+                    } else {
+                        ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
+                    }
+                };
+                rgba.extend_from_slice(&[un(p[2]), un(p[1]), un(p[0]), a]);
+            }
+        }
+        Ok(Image {
+            width: self.width,
+            height: self.height,
+            rgba,
+        })
+    }
 }
 
 /// A parsed `Assets.car`: facet names and their renditions.
@@ -594,6 +694,23 @@ fn le32(d: &[u8], at: usize) -> Result<u32> {
 }
 
 impl Car {
+    /// The identifier of the facet (asset) called `name`.
+    pub fn identifier(&self, name: &str) -> Option<u16> {
+        self.facets
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, pairs)| pairs.iter().find(|(a, _)| *a == attr::IDENTIFIER))
+            .map(|(_, v)| *v)
+    }
+
+    /// The renditions of the asset called `name`.
+    pub fn renditions_of<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a Rendition> + 'a {
+        let id = self.identifier(name);
+        self.renditions
+            .iter()
+            .filter(move |r| id.is_some() && r.identifier() == id)
+    }
+
     pub fn parse(data: &[u8]) -> Result<Car> {
         let bom = Bom::parse(data)?;
         let header = bom.named_block("CARHEADER")?.context("no CARHEADER")?;
@@ -634,6 +751,17 @@ impl Car {
             let name =
                 String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap()).into_owned();
             let tlv_len = le32(v, 168)? as usize;
+            let tlvs = v.get(184..184 + tlv_len).context("Assets.car truncated")?;
+            let mut bytes_per_row = None;
+            let mut at = 0;
+            while at + 8 <= tlvs.len() {
+                let (tag, len) = (le32(tlvs, at)?, le32(tlvs, at + 4)? as usize);
+                if tag == 0x3ef {
+                    bytes_per_row = Some(le32(tlvs, at + 8)?);
+                }
+                at += 8 + len;
+            }
+            let payload = v.get(184 + tlv_len..).unwrap_or_default().to_vec();
             let tag = v.get(184 + tlv_len..188 + tlv_len).unwrap_or_default();
             let mut tag = tag.to_vec();
             tag.reverse();
@@ -650,6 +778,8 @@ impl Car {
                 height: le32(v, 16)?,
                 scale: le32(v, 20)?,
                 data_tag: String::from_utf8_lossy(&tag).into_owned(),
+                bytes_per_row,
+                payload,
             });
         }
         Ok(Car { facets, renditions })
@@ -721,6 +851,13 @@ mod tests {
             (color.layout, color.data_tag.as_str()),
             (LAYOUT_COLOR, "COLR")
         );
+        assert_eq!(color.color().unwrap(), (1, [1.0, 0.5, 0.25, 1.0]));
+        let img = logo2.image().unwrap();
+        assert_eq!((img.width, img.height), (20, 20));
+        // Premultiplied storage loses a little precision at alpha 128.
+        assert_eq!(&img.rgba[..4], &[255, 0, 0, 128]);
+        assert_eq!(car.renditions_of("Logo").count(), 3);
+        assert_eq!(car.renditions_of("Nope").count(), 0);
         assert_eq!(
             car.renditions
                 .iter()
