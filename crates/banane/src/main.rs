@@ -5,8 +5,10 @@
 //! argument may name a tool (`banane xcodebuild -list`) or a banane command
 //! (`banane install-tools`).
 
+mod actool;
 mod diag;
 mod env;
+mod ibtool;
 mod sign;
 mod tools;
 
