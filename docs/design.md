@@ -140,6 +140,19 @@ gaps.
 
 pomme work starts after milestone 1.
 
+### Hardening (after the milestones)
+
+Closer Xcode parity that nothing needs yet, deferred until the milestones are
+done. None of it gets harder by waiting:
+
+- An Xcode comparison in conformance: each app is also built with Xcode on a
+  Mac, and each difference is sorted into affects runtime, affects App Store
+  upload, affects tools, or cosmetic. CI fails on the first three.
+- Info.plist `DT*` build keys (`DTSDKBuild`, `DTXcode`, `DTPlatformBuild` and
+  so on), needed only if uploading banane builds to App Store Connect becomes
+  a goal.
+- Real library versions in cerise's `.tbd` stubs, and `LC_SOURCE_VERSION`.
+
 ## Shared crates
 
 banane and pomme share Rust crates, started as separate crates in the banane
