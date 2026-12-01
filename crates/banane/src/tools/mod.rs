@@ -5,6 +5,8 @@ pub mod actool;
 pub mod banane;
 pub mod codesign;
 pub mod ibtool;
+pub mod ld;
+pub mod libtool;
 pub mod plutil;
 pub mod xcode_select;
 pub mod xcodebuild;
@@ -50,6 +52,40 @@ pub(crate) fn print_version(tool: &str, xml: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Tools only Swift Build runs, from banane's developer directory. They
+/// are not installed on PATH, where they would shadow the real ones.
+pub const INTERNAL_TOOLS: &[(&str, ToolMain)] =
+    &[("libtool", libtool::main), ("ld64.lld", ld::main)];
+
 pub fn lookup(name: &str) -> Option<ToolMain> {
-    TOOLS.iter().find(|(n, _)| *n == name).map(|(_, f)| *f)
+    TOOLS
+        .iter()
+        .chain(INTERNAL_TOOLS)
+        .find(|(n, _)| *n == name)
+        .map(|(_, f)| *f)
+}
+
+/// A dependency-info file, in ld64's binary format: records of one opcode
+/// byte and a NUL-terminated string. 0x00 is the tool version, 0x10 an input
+/// and 0x40 an output. Xcode and Swift Build read it for incremental builds,
+/// and reject an empty file.
+pub(crate) fn dependency_info(
+    version: &str,
+    inputs: &[std::path::PathBuf],
+    outputs: &[std::path::PathBuf],
+) -> Vec<u8> {
+    let mut d = Vec::new();
+    let mut record = |op: u8, s: &str| {
+        d.push(op);
+        d.extend_from_slice(s.as_bytes());
+        d.push(0);
+    };
+    record(0x00, version);
+    for i in inputs {
+        record(0x10, &i.to_string_lossy());
+    }
+    for o in outputs {
+        record(0x40, &o.to_string_lossy());
+    }
+    d
 }

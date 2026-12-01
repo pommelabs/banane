@@ -1,0 +1,263 @@
+//! Swift packages: resolving a workspace's package references with SwiftPM,
+//! and reading the packages' PIF for Swift Build.
+//!
+//! Xcode resolves packages itself and builds their PIF with SwiftPM's
+//! library. banane writes a root package that depends on every package the
+//! workspace refers to, and lets the toolchain's `swift build` resolve it
+//! (into `SourcePackages/checkouts`, as Xcode does) and write the PIF
+//! (`SourcePackages/manifest.pif`). The root package's own project is then
+//! dropped, and the rest is appended to the workspace's PIF.
+
+use crate::env::Toolchain;
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use xcodeproj::packages::{PackageRef, PackageSource, Requirement};
+use xcodeproj::pif::Packages;
+use xcodeproj::Project;
+
+const ROOT: &str = "BananeWorkspacePackages";
+
+/// Resolves the packages the projects refer to. `resolved_file` is where
+/// Xcode keeps `Package.resolved` for the workspace.
+pub fn resolve(
+    projects: &[&Project],
+    resolved_file: &Path,
+    source_packages: &Path,
+    tc: &Toolchain,
+    quiet: bool,
+) -> Result<Packages> {
+    let mut refs: Vec<PackageRef> = Vec::new();
+    let mut products: Vec<(String, String)> = Vec::new();
+    for p in projects {
+        for r in p.package_references()? {
+            if !refs.iter().any(|x| x.identity == r.identity) {
+                refs.push(r);
+            }
+        }
+        for pp in p.package_products()? {
+            if !products.contains(&pp) {
+                products.push(pp);
+            }
+        }
+    }
+    if refs.is_empty() {
+        return Ok(Packages::default());
+    }
+
+    let root = source_packages.join(ROOT);
+    std::fs::create_dir_all(root.join("Sources"))?;
+    std::fs::write(root.join("Sources/Root.swift"), "")?;
+    std::fs::write(root.join("Package.swift"), manifest(&refs, &products))?;
+    let root_resolved = root.join("Package.resolved");
+    if resolved_file.is_file() {
+        std::fs::copy(resolved_file, &root_resolved)?;
+    }
+
+    let swift_build = tc
+        .swiftc
+        .as_ref()
+        .and_then(|s| s.parent())
+        .map(|d| d.join("swift-build"))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| anyhow!("Swift packages need a Swift toolchain with swift-build (banane toolchain use-swift DIR)"))?;
+    let pif_path = source_packages.join("manifest.pif");
+    let _ = std::fs::remove_file(&pif_path);
+    if !quiet {
+        println!("Resolve Package Graph\n");
+    }
+    // SwiftPM writes the PIF while planning, before it looks for the
+    // target. Naming a target that doesn't exist stops it there, so nothing
+    // is built for the host.
+    let out = Command::new(&swift_build)
+        .arg("--package-path")
+        .arg(&root)
+        .arg("--scratch-path")
+        .arg(source_packages)
+        .args(["--target", "__banane_no_such_target__"])
+        .output()
+        .with_context(|| format!("running {}", swift_build.display()))?;
+    if !pif_path.is_file() {
+        bail!(
+            "resolving Swift packages failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Like Xcode, record the resolved versions for the workspace.
+    if !resolved_file.exists() && root_resolved.is_file() {
+        if let Some(dir) = resolved_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::copy(&root_resolved, resolved_file)?;
+    }
+
+    let pif: Vec<Value> = serde_json::from_slice(&std::fs::read(&pif_path)?)
+        .with_context(|| format!("reading {}", pif_path.display()))?;
+    from_pif(pif, &root)
+}
+
+/// Keeps the dependency packages' projects and targets, and maps their
+/// products to GUIDs.
+fn from_pif(pif: Vec<Value>, root: &Path) -> Result<Packages> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut dropped: HashSet<String> = HashSet::new();
+    let mut owner: std::collections::HashMap<String, String> = Default::default();
+    for o in &pif {
+        if o["type"] != "project" {
+            continue;
+        }
+        let c = &o["contents"];
+        let dir = PathBuf::from(c["projectDirectory"].as_str().unwrap_or(""));
+        let ours = c["projectIsPackage"] != "true"
+            || std::fs::canonicalize(&dir).unwrap_or(dir.clone()) == root;
+        let targets = c["targets"].as_array().cloned().unwrap_or_default();
+        if ours {
+            dropped.insert(o["signature"].as_str().unwrap_or("").to_string());
+        }
+        let identity = xcodeproj::packages::identity(&dir.to_string_lossy());
+        for t in targets {
+            let sig = t.as_str().unwrap_or("").to_string();
+            if ours {
+                dropped.insert(sig);
+            } else {
+                owner.insert(sig, identity.clone());
+            }
+        }
+    }
+    let mut packages = Packages::default();
+    for o in pif {
+        let sig = o["signature"].as_str().unwrap_or("").to_string();
+        if o["type"] == "workspace" || dropped.contains(&sig) {
+            continue;
+        }
+        if o["type"] == "target" && o["contents"]["type"] == "packageProduct" {
+            let c = &o["contents"];
+            let name = c["name"].as_str().unwrap_or("");
+            if let (Some(product), Some(identity)) =
+                (name.strip_suffix("-product"), owner.get(&sig))
+            {
+                packages.products.insert(
+                    (identity.clone(), product.to_string()),
+                    c["guid"].as_str().unwrap_or("").to_string(),
+                );
+            }
+        }
+        packages.objects.push(o);
+    }
+    Ok(packages)
+}
+
+fn quote(s: &str) -> String {
+    format!("{s:?}")
+}
+
+/// A root package that depends on every referenced package and product.
+fn manifest(refs: &[PackageRef], products: &[(String, String)]) -> String {
+    let deps: Vec<String> = refs
+        .iter()
+        .map(|r| match &r.source {
+            PackageSource::Local { path } => {
+                format!(".package(path: {})", quote(&path.to_string_lossy()))
+            }
+            PackageSource::Remote { url, requirement } => {
+                let url = quote(url);
+                match requirement {
+                    Requirement::Exact(v) => format!(".package(url: {url}, exact: {})", quote(v)),
+                    Requirement::UpToNextMajor(v) => {
+                        format!(".package(url: {url}, from: {})", quote(v))
+                    }
+                    Requirement::UpToNextMinor(v) => {
+                        format!(".package(url: {url}, .upToNextMinor(from: {}))", quote(v))
+                    }
+                    Requirement::Range(lo, hi) => {
+                        format!(".package(url: {url}, {}..<{})", quote(lo), quote(hi))
+                    }
+                    Requirement::Branch(b) => format!(".package(url: {url}, branch: {})", quote(b)),
+                    Requirement::Revision(r) => {
+                        format!(".package(url: {url}, revision: {})", quote(r))
+                    }
+                }
+            }
+        })
+        .collect();
+    let products: Vec<String> = products
+        .iter()
+        .map(|(pkg, name)| format!(".product(name: {}, package: {})", quote(name), quote(pkg)))
+        .collect();
+    format!(
+        "// swift-tools-version:5.9\n// Written by banane to resolve the workspace's Swift packages.\nimport PackageDescription\n\nlet package = Package(\n    name: \"{ROOT}\",\n    dependencies: [\n        {}\n    ],\n    targets: [\n        .target(name: \"{ROOT}\", dependencies: [\n            {}\n        ], path: \"Sources\"),\n    ]\n)\n",
+        deps.join(",\n        "),
+        products.join(",\n            ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn writes_a_root_manifest() {
+        let refs = vec![
+            PackageRef {
+                identity: "swift-collections".into(),
+                source: PackageSource::Remote {
+                    url: "https://github.com/apple/swift-collections.git".into(),
+                    requirement: Requirement::Exact("1.1.4".into()),
+                },
+            },
+            PackageRef {
+                identity: "local".into(),
+                source: PackageSource::Local {
+                    path: "/src/Local".into(),
+                },
+            },
+        ];
+        let m = manifest(&refs, &[("swift-collections".into(), "DequeModule".into())]);
+        assert!(m.contains(
+            r#".package(url: "https://github.com/apple/swift-collections.git", exact: "1.1.4")"#
+        ));
+        assert!(m.contains(r#".package(path: "/src/Local")"#));
+        assert!(m.contains(r#".product(name: "DequeModule", package: "swift-collections")"#));
+    }
+
+    #[test]
+    fn keeps_dependency_packages_only() {
+        let root = std::env::temp_dir().join(format!("banane-spm-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pif = vec![
+            json!({"type": "workspace", "signature": "W", "contents": {}}),
+            json!({"type": "project", "signature": "P0", "contents": {
+                "projectIsPackage": "true",
+                "projectDirectory": root.to_string_lossy(),
+                "targets": ["T0"]}}),
+            json!({"type": "target", "signature": "T0", "contents": {"type": "standard", "name": "Root"}}),
+            json!({"type": "project", "signature": "P1", "contents": {
+                "projectIsPackage": "true",
+                "projectDirectory": "/b/checkouts/swift-collections",
+                "targets": ["T1", "T2"]}}),
+            json!({"type": "target", "signature": "T1", "contents": {
+                "type": "packageProduct", "name": "DequeModule-product",
+                "guid": "PACKAGE-PRODUCT:DequeModule"}}),
+            json!({"type": "target", "signature": "T2", "contents": {"type": "standard", "name": "DequeModule"}}),
+            json!({"type": "project", "signature": "P2", "contents": {
+                "projectName": "Aggregate", "projectDirectory": "/b", "targets": ["T3"]}}),
+            json!({"type": "target", "signature": "T3", "contents": {"type": "aggregate", "name": "All"}}),
+        ];
+        let p = from_pif(pif, &root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let sigs: Vec<&str> = p
+            .objects
+            .iter()
+            .map(|o| o["signature"].as_str().unwrap())
+            .collect();
+        assert_eq!(sigs, ["P1", "T1", "T2"]);
+        assert_eq!(
+            p.products[&("swift-collections".to_string(), "DequeModule".to_string())],
+            "PACKAGE-PRODUCT:DequeModule"
+        );
+    }
+}

@@ -11,6 +11,7 @@ mod engine;
 mod env;
 mod ibtool;
 mod sign;
+mod spm;
 mod tools;
 
 use std::path::Path;

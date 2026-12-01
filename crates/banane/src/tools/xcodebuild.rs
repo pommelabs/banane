@@ -306,7 +306,24 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                     .clone()
                     .map(|d| abs(&d))
                     .unwrap_or_else(|| PathBuf::from(&objroot).join("SwiftBuild"));
-                let pif = project.to_pif()?;
+                // Every project in the workspace goes into the PIF, so Swift
+                // Build can find dependencies across them (CocoaPods' Pods
+                // project), along with any Swift packages.
+                let (ws_path, ws_name, others) = workspace_of(&o, &project)?;
+                let mut projects: Vec<&Project> = vec![&project];
+                projects.extend(others.iter().filter(|p| p.path != project.path));
+                let packages = crate::spm::resolve(
+                    &projects,
+                    &ws_path.join("xcshareddata/swiftpm/Package.resolved"),
+                    &derived.join("SourcePackages"),
+                    &tc,
+                    o.quiet,
+                )?;
+                let pif = xcodeproj::pif::workspace(&ws_name, &ws_path, &projects, &packages)?;
+                let guids = target_names
+                    .iter()
+                    .map(|n| project.target_guid(n))
+                    .collect::<Result<Vec<_>>>()?;
                 for name in &target_names {
                     println!("=== BUILD TARGET {name} OF PROJECT {} WITH CONFIGURATION {configuration} ===\n", project.name);
                 }
@@ -315,7 +332,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                     &tc,
                     &crate::engine::Request {
                         pif: &pif,
-                        targets: &target_names,
+                        targets: &guids,
                         configuration: &configuration,
                         sdk: sdk_name.as_ref().map(|_| &sdk),
                         action: "build",
@@ -525,6 +542,31 @@ fn open_project(o: &Opts) -> Result<Project> {
         None => xcodeproj::find_project_in(Path::new("."))?,
     };
     Project::open(&path)
+}
+
+/// The workspace being built (absolute path and name) and all its projects.
+/// For a lone project, that's its own `project.xcworkspace`.
+fn workspace_of(o: &Opts, project: &Project) -> Result<(PathBuf, String, Vec<Project>)> {
+    match &o.workspace {
+        Some(ws) => {
+            let projects = workspace_projects(ws)?
+                .iter()
+                .map(Project::open)
+                .collect::<Result<Vec<_>>>()?;
+            let name = ws
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Ok((PathBuf::from(xcodeproj::pif::abs_path(ws)), name, projects))
+        }
+        None => Ok((
+            PathBuf::from(xcodeproj::pif::abs_path(
+                &project.path.join("project.xcworkspace"),
+            )),
+            project.name.clone(),
+            Vec::new(),
+        )),
+    }
 }
 
 /// Project paths listed in a workspace's `contents.xcworkspacedata`.

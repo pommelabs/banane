@@ -15,10 +15,15 @@ work. Asset catalogs (images, colours, app icons) compile to `Assets.car`, and
 storyboards built from views, image views and labels with Auto Layout compile
 to nibs, which covers typical launch screens.
 
-Not yet supported (reported as gaps): Swift, xibs, other storyboard elements
+With [Swift Build](https://github.com/swiftlang/swift-build) set up (below),
+banane builds the way Xcode does: Swift apps, CocoaPods workspaces and Swift
+package dependencies work, for devices and the simulator.
+
+Not yet supported (reported as gaps): xibs, other storyboard elements
 (buttons, stack views, navigation controllers, segues and so on), dark-mode
-and other appearance variants in asset catalogs, vector (PDF/SVG) images,
-localized resources, and multi-target and CocoaPods workspaces.
+and other appearance variants in asset catalogs, vector (PDF/SVG) images, and
+localized resources. Without Swift Build, banane's built-in steps also lack
+Swift packages and multi-project workspaces.
 
 ## Install
 
@@ -34,6 +39,23 @@ banane doctor
 banane needs `clang` and `ld64.lld` (from LLVM's lld) on `PATH`, or a
 toolchain directory set with `banane toolchain use DIR`. A pinned toolchain
 download is planned.
+
+### Swift Build
+
+Xcode's build engine is open source. banane converts projects to its input
+and runs it, with cerise as the SDK and banane's tools in place of Xcode's:
+
+```sh
+banane toolchain use-swift /path/to/swift-6.4.3-RELEASE-ubuntu24.04   # swiftc, swift-build
+banane toolchain use-swift-build /path/to/swift-build/.build/release    # has swbuild
+```
+
+`BANANE_ENGINE=native` switches back to banane's built-in build steps.
+Swift packages are resolved with the toolchain's `swift build` into
+`<build dir>/SwiftBuild/SourcePackages`, as Xcode resolves them into
+DerivedData. CocoaPods works as on a Mac: run `pod install`, then build the
+workspace. banane also needs `llvm-libtool-darwin` and `llvm-lipo` (both in
+LLVM) for static libraries and simulator builds.
 
 ## Use
 
