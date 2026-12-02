@@ -118,24 +118,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install clang, lld and rsync
         run: sudo apt-get update && sudo apt-get install -y clang lld rsync
-      - name: Install Flutter
+      - name: Find the Flutter version
         run: |
           # One Flutter version for every Flutter app (they pin the same one).
-          version=$(python3 -c "import json,glob; print({json.load(open(p)).get('flutter_version') for p in glob.glob('conformance/apps/*/app.json')} - {None})" | tr -d "{}'")
-          echo "Flutter $version"
+          version=$(python3 -c "import json,glob; print(' '.join(sorted({json.load(open(p)).get('flutter_version') for p in glob.glob('conformance/apps/*/app.json')} - {None})))")
+          case "$version" in
+            "") echo "No Flutter apps in conformance" ;;
+            *" "*) echo "Flutter apps pin different versions: $version" >&2; exit 1 ;;
+            *) echo "Flutter $version"; echo "FLUTTER_VERSION=$version" >> "$GITHUB_ENV" ;;
+          esac
+      - name: Install Flutter
+        if: env.FLUTTER_VERSION != ''
+        run: |
+          version=$FLUTTER_VERSION
           curl -sSfL "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${version}-stable.tar.xz" | tar xJ -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
           "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
           echo "DART_REVISION=$(grep -oP "'dart_revision': '\\K[0-9a-f]{40}" "$RUNNER_TEMP/flutter/DEPS")" >> "$GITHUB_ENV"
       - name: Restore gen_snapshot
+        if: env.FLUTTER_VERSION != ''
         id: gen-snapshot
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/gen_snapshot
           key: gen-snapshot-ios-arm64-${{ env.DART_REVISION }}-${{ hashFiles('scripts/flutter-gen-snapshot.sh') }}
       - name: Build gen_snapshot for iOS
-        if: steps.gen-snapshot.outputs.cache-hit != 'true'
+        if: env.FLUTTER_VERSION != '' && steps.gen-snapshot.outputs.cache-hit != 'true'
         run: |
           # The Dart checkout needs more disk than the runner has free.
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -143,8 +152,10 @@ jobs:
           cp "$RUNNER_TEMP/gen-snapshot-work/out/$DART_REVISION/gen_snapshot" "$RUNNER_TEMP/gen_snapshot"
           rm -rf "$RUNNER_TEMP/gen-snapshot-work"
       - name: Install gen_snapshot
+        if: env.FLUTTER_VERSION != ''
         run: BANANE_GEN_SNAPSHOT="$RUNNER_TEMP/gen_snapshot" scripts/flutter-gen-snapshot.sh "$RUNNER_TEMP/flutter"
       - name: Build and install banane
+        if: env.FLUTTER_VERSION != ''
         run: |
           cargo build --release
           export BANANE_HOME="$RUNNER_TEMP/banane"
@@ -155,6 +166,7 @@ jobs:
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
       - name: Build conformance Flutter apps
+        if: env.FLUTTER_VERSION != ''
         run: |
           target/release/banane doctor
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
