@@ -57,6 +57,14 @@ DerivedData. CocoaPods works as on a Mac: run `pod install`, then build the
 workspace. banane also needs `llvm-libtool-darwin` and `llvm-lipo` (both in
 LLVM) for static libraries and simulator builds.
 
+React Native's bundle phase runs the Hermes compiler from the macOS folder
+by default. Point it at the Linux build that `hermes-compiler` also ships,
+in `ios/.xcode.env.local` (React Native's place for per-machine settings):
+
+```sh
+export HERMES_CLI_PATH="$PODS_ROOT/../../node_modules/hermes-compiler/hermesc/linux64-bin/hermesc"
+```
+
 ## Use
 
 The same commands you would use on a Mac:
