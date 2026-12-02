@@ -169,14 +169,19 @@ chmod +x "$dest"
 [ -z "$exe" ] || cp "$out" "$dest$exe"
 if [ "$host_os" = win ]; then
   # Flutter's Xcode build script runs bin/flutter, a shell script, as a
-  # program; on Windows that needs the shell (which runs flutter.bat).
-  backend="$flutter_root/packages/flutter_tools/bin/xcode_backend.dart"
-  old='return Process.runSync(bin, args, workingDirectory: workingDirectory);'
-  new='return Process.runSync(bin, args, workingDirectory: workingDirectory, runInShell: Platform.isWindows);'
-  if ! grep -qF "$new" "$backend"; then
-    grep -qF "$old" "$backend" || { echo "$backend has changed; update scripts/flutter-gen-snapshot.sh" >&2; exit 1; }
-    sed -i "s|$old|$new|" "$backend"
-  fi
+  # program; on Windows that needs cmd (which runs flutter.bat).
+  python3 - "$flutter_root/packages/flutter_tools/bin/xcode_backend.dart" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+old = "return Process.runSync(bin, args, workingDirectory: workingDirectory);"
+new = ("return Process.runSync(bin, args, workingDirectory: workingDirectory,"
+       " runInShell: Platform.isWindows && bin.endsWith('/bin/flutter'));")
+if new not in s:
+    if old not in s:
+        sys.exit(p + " has changed; update scripts/flutter-gen-snapshot.sh")
+    open(p, "w", encoding="utf-8", newline="").write(s.replace(old, new, 1))
+PY
 fi
 echo "installed $dest"
 "$dest" --version 2>&1 | head -n 1
