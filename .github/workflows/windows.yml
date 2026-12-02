@@ -1,0 +1,96 @@
+name: Windows
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Builds the conformance apps on Windows with banane's built-in steps and
+  # the runner's LLVM for Windows, as the Linux conformance job does.
+  conformance:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/cerise
+          path: cerise
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/conformance
+          path: conformance
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Show the toolchain
+        run: |
+          clang --version
+          ls "/c/Program Files/LLVM/bin" | grep -E 'lld|lipo|libtool' || true
+      - name: Install Swift for Windows
+        shell: pwsh
+        run: |
+          $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\swift-installer.exe"
+          (Get-Item "$env:RUNNER_TEMP\swift-installer.exe").Length
+          $p = Start-Process -Wait -PassThru -FilePath "$env:RUNNER_TEMP\swift-installer.exe" -ArgumentList "/quiet","/norestart","/log","$env:RUNNER_TEMP\swift-install.log"
+          "installer exit code: $($p.ExitCode)"
+          Get-ChildItem -Recurse -Filter swiftc.exe -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\Programs", "C:\Program Files", "C:\Library" | Select-Object -First 3 -ExpandProperty FullName
+      - name: Build and install banane
+        run: |
+          cargo build --release
+          export BANANE_HOME="$RUNNER_TEMP/banane"
+          echo "BANANE_HOME=$BANANE_HOME" >> "$GITHUB_ENV"
+          target/release/banane install-tools "$BANANE_HOME/bin"
+          echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
+          echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+          target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
+          target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+          swiftc=$(find "$LOCALAPPDATA/Programs/Swift" "/c/Program Files/Swift" "/c/Library" -name swiftc.exe 2>/dev/null | head -n 1 || true)
+          echo "swiftc: $swiftc"; ls "$LOCALAPPDATA/Programs/Swift/Platforms"/*/ || true
+          target/release/banane toolchain use-swift "$(dirname "$(dirname "$swiftc")")"
+      - name: Build conformance apps
+        run: |
+          # The Swift installer sets SDKROOT to its Windows SDK for new shells.
+          export SDKROOT="$LOCALAPPDATA\\Programs\\Swift\\Platforms\\6.4.3\\Windows.platform\\Developer\\SDKs\\Windows.sdk"
+          ls "$SDKROOT"
+          target/release/banane doctor
+          xcrun --show-sdk-path
+          export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
+          status=0
+          for app in conformance/apps/*/; do
+            # Apps that need Swift Build (workspaces, Swift packages) can't
+            # build with banane's built-in steps, which is all this job sets up.
+            if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
+              echo "SKIP: $(basename "$app") requires Swift Build"; continue
+            fi
+            conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+          done
+          if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
+          exit $status
+      - name: Build conformance apps for the simulator
+        run: |
+          mkdir -p "$RUNNER_TEMP/sim"
+          for app in conformance/apps/*/; do
+            if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
+              echo "SKIP: $(basename "$app") requires Swift Build"; continue
+            fi
+            name=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['scheme'])" "$app/app.json")
+            (cd "$app" && xcodebuild -scheme "$name" -destination 'generic/platform=iOS Simulator' \
+              -configuration Debug -derivedDataPath "$RUNNER_TEMP/sim-dd/$name" build)
+            ls -R "$RUNNER_TEMP/sim-dd/$name/Build/Products/Debug-iphonesimulator/$name.app"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-output
+          path: |
+            ${{ runner.temp }}/out/**/export/*.ipa
+            ${{ runner.temp }}/gaps.jsonl
+            ${{ runner.temp }}/swift-install.log
+          if-no-files-found: ignore

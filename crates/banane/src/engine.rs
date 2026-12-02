@@ -164,7 +164,7 @@ fn prepare_developer_dir() -> Result<PathBuf> {
 }
 
 fn add_platform(platforms: &Path, sdk: &Sdk) -> Result<()> {
-    let sdk_dir = std::fs::canonicalize(&sdk.path).unwrap_or_else(|_| sdk.path.clone());
+    let sdk_dir = crate::env::canonicalize(&sdk.path).unwrap_or_else(|_| sdk.path.clone());
     let stem = sdk_dir
         .file_stem()
         .and_then(|s| s.to_str())

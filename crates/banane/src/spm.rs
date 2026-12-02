@@ -102,7 +102,7 @@ pub fn resolve(
 /// Keeps the dependency packages' projects and targets, and maps their
 /// products to GUIDs.
 fn from_pif(pif: Vec<Value>, root: &Path) -> Result<Packages> {
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = crate::env::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut dropped: HashSet<String> = HashSet::new();
     let mut owner: std::collections::HashMap<String, String> = Default::default();
     for o in &pif {
@@ -112,7 +112,7 @@ fn from_pif(pif: Vec<Value>, root: &Path) -> Result<Packages> {
         let c = &o["contents"];
         let dir = PathBuf::from(c["projectDirectory"].as_str().unwrap_or(""));
         let ours = c["projectIsPackage"] != "true"
-            || std::fs::canonicalize(&dir).unwrap_or(dir.clone()) == root;
+            || crate::env::canonicalize(&dir).unwrap_or(dir.clone()) == root;
         let targets = c["targets"].as_array().cloned().unwrap_or_default();
         if ours {
             dropped.insert(o["signature"].as_str().unwrap_or("").to_string());

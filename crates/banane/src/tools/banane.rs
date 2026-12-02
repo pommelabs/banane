@@ -37,14 +37,14 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             ["use", dir] => {
                 let mut cfg = env::load_config();
                 let dir =
-                    std::fs::canonicalize(dir).with_context(|| format!("{dir} does not exist"))?;
+                    env::canonicalize(dir).with_context(|| format!("{dir} does not exist"))?;
                 cfg["toolchain"] = json!(dir.to_string_lossy());
                 env::save_config(&cfg)?;
                 toolchain_show()
             }
             ["use-swift", dir] => {
                 let mut cfg = env::load_config();
-                let dir = std::fs::canonicalize(dir)
+                let dir = env::canonicalize(dir)
                     .with_context(|| format!("{dir} does not exist"))?;
                 cfg["swift_toolchain"] = json!(dir.to_string_lossy());
                 env::save_config(&cfg)?;
@@ -52,7 +52,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             }
             ["use-swift-build", dir] => {
                 let mut cfg = env::load_config();
-                let dir = std::fs::canonicalize(dir)
+                let dir = env::canonicalize(dir)
                     .with_context(|| format!("{dir} does not exist"))?;
                 if !dir.join("swbuild").is_file() {
                     bail!("{} has no swbuild", dir.display());
@@ -112,8 +112,8 @@ fn link_tool(exe: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 fn sdk_add(path: &Path) -> Result<u8> {
-    let path = std::fs::canonicalize(path)
-        .with_context(|| format!("{} does not exist", path.display()))?;
+    let path =
+        env::canonicalize(path).with_context(|| format!("{} does not exist", path.display()))?;
     let sdk = env::Sdk::load(&path)?;
     let mut cfg = env::load_config();
     let mut list: Vec<Value> = cfg
