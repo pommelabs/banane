@@ -67,6 +67,10 @@ jobs:
             if python3 -c "import json,sys; sys.exit('flutter' not in json.load(open('$app/app.json')).get('requires', []))"; then
               echo "SKIP: $(basename "$app") requires Flutter"; continue
             fi
+            # Godot apps build in the godot job.
+            if python3 -c "import json,sys; sys.exit('godot' not in json.load(open('$app/app.json')).get('requires', []))"; then
+              echo "SKIP: $(basename "$app") requires Godot"; continue
+            fi
             conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
@@ -83,6 +87,10 @@ jobs:
             # Flutter apps build in the flutter job.
             if python3 -c "import json,sys; sys.exit('flutter' not in json.load(open('$app/app.json')).get('requires', []))"; then
               echo "SKIP: $(basename "$app") requires Flutter"; continue
+            fi
+            # Godot apps build in the godot job.
+            if python3 -c "import json,sys; sys.exit('godot' not in json.load(open('$app/app.json')).get('requires', []))"; then
+              echo "SKIP: $(basename "$app") requires Godot"; continue
             fi
             name=$(python3 -c "import json; print(json.load(open('$app/app.json'))['scheme'])")
             (cd "$app" && xcodebuild -scheme "$name" -destination 'generic/platform=iOS Simulator' \
@@ -194,4 +202,96 @@ jobs:
             ${{ runner.temp }}/out/**/export/*.ipa
             ${{ runner.temp }}/gaps.jsonl
             ${{ runner.temp }}/sim/*.zip
+          if-no-files-found: ignore
+
+  # Builds the conformance Godot apps: Godot's iOS export writes the Xcode
+  # project (and the engine's XCFrameworks) on Linux, then banane builds it.
+  # Godot apps don't link against cerise yet (Metal, GameController,
+  # CoreHaptics, AVFAudio, OpenGLES and SwiftUI symbols are missing), so this
+  # job reports its gaps without failing the workflow until they do.
+  godot:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/cerise
+          path: cerise
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/conformance
+          path: conformance
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Find the Godot version
+        run: |
+          # One Godot version for every Godot app (they pin the same one).
+          version=$(python3 -c "import json,glob; print(' '.join(sorted({json.load(open(p)).get('godot_version') for p in glob.glob('conformance/apps/*/app.json')} - {None})))")
+          case "$version" in
+            "") echo "No Godot apps in conformance" ;;
+            *" "*) echo "Godot apps pin different versions: $version" >&2; exit 1 ;;
+            *) echo "Godot $version"; echo "GODOT_VERSION=$version" >> "$GITHUB_ENV" ;;
+          esac
+      - name: Restore Godot
+        if: env.GODOT_VERSION != ''
+        id: godot-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/godot
+          key: godot-${{ env.GODOT_VERSION }}-linux-ios-template
+      - name: Download Godot and its iOS export template
+        if: env.GODOT_VERSION != '' && steps.godot-cache.outputs.cache-hit != 'true'
+        run: |
+          v=$GODOT_VERSION
+          d="$RUNNER_TEMP/godot"
+          mkdir -p "$d"
+          base="https://downloads.godotengine.org/?version=$v&flavor=stable"
+          curl -sSfL -o "$d/editor.zip" "$base&slug=linux.x86_64.zip&platform=linux.64"
+          (cd "$d" && unzip -q editor.zip && rm editor.zip && mv Godot_v*_linux.x86_64 godot)
+          # The templates archive has every platform (over 1 GB); keep iOS's.
+          curl -sSfL -o "$d/templates.tpz" "$base&slug=export_templates.tpz&platform=templates"
+          (cd "$d" && unzip -q templates.tpz templates/ios.zip templates/version.txt && rm templates.tpz)
+      - name: Install Godot
+        if: env.GODOT_VERSION != ''
+        run: |
+          d="$RUNNER_TEMP/godot"
+          t="$HOME/.local/share/godot/export_templates/$(cat "$d/templates/version.txt")"
+          mkdir -p "$t" && cp "$d/templates/ios.zip" "$d/templates/version.txt" "$t/"
+          echo "GODOT=$d/godot" >> "$GITHUB_ENV"
+      - name: Install clang and lld
+        if: env.GODOT_VERSION != ''
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Build and install banane
+        if: env.GODOT_VERSION != ''
+        run: |
+          cargo build --release
+          export BANANE_HOME="$RUNNER_TEMP/banane"
+          echo "BANANE_HOME=$BANANE_HOME" >> "$GITHUB_ENV"
+          target/release/banane install-tools "$BANANE_HOME/bin"
+          echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
+          echo "$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | sort -V | tail -n 1)")" >> "$GITHUB_PATH"
+          target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
+          target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+      - name: Build conformance Godot apps
+        if: env.GODOT_VERSION != ''
+        run: |
+          target/release/banane doctor
+          export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
+          status=0
+          for app in conformance/apps/*/; do
+            if python3 -c "import json,sys; sys.exit('godot' in json.load(open('$app/app.json')).get('requires', []))"; then
+              continue
+            fi
+            conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+          done
+          if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conformance-godot-output
+          path: |
+            ${{ runner.temp }}/out/**/export/*.ipa
+            ${{ runner.temp }}/gaps.jsonl
           if-no-files-found: ignore
