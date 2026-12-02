@@ -135,10 +135,24 @@ pub fn installed_sdks() -> Vec<Sdk> {
         .unwrap_or_default()
 }
 
+/// Whether `v` names an SDK (`iphoneos`) or is the path of an Apple one.
+fn is_apple_sdk_ref(v: &str) -> bool {
+    const APPLE: &[&str] = &["iphone", "macosx", "appletv", "watch", "xr"];
+    let p = Path::new(v);
+    if !p.join("SDKSettings.json").exists() {
+        return !p.is_absolute();
+    }
+    Sdk::load(p).is_ok_and(|s| APPLE.iter().any(|a| s.platform.starts_with(a)))
+}
+
 /// Resolves an SDK by name (`iphoneos`, `iphoneos26.0`) or path.
 /// With no name, uses `SDKROOT` if set, else `iphoneos`.
 pub fn find_sdk(name: Option<&str>) -> Result<Sdk> {
-    let env_root = std::env::var("SDKROOT").ok().filter(|v| !v.is_empty());
+    // Swift for Windows sets SDKROOT to its Windows SDK for every program, so
+    // only an Apple SDK (or an SDK name) there counts.
+    let env_root = std::env::var("SDKROOT")
+        .ok()
+        .filter(|v| !v.is_empty() && is_apple_sdk_ref(v));
     let name = name
         .map(str::to_string)
         .or(env_root)
@@ -417,5 +431,29 @@ mod windows_tests {
         );
         assert_eq!(s(r"C:\plain"), PathBuf::from(r"C:\plain"));
         assert_eq!(s(r"\\?\Volume{abc}\x"), PathBuf::from(r"\\?\Volume{abc}\x"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_apple_sdk_ref;
+
+    #[test]
+    fn sdkroot_ignores_non_apple_sdks() {
+        let dir = std::env::temp_dir().join(format!("banane-sdkroot-{}", std::process::id()));
+        let sdk = |name: &str, platform: &str| {
+            let p = dir.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(
+                p.join("SDKSettings.json"),
+                format!(r#"{{"DefaultProperties": {{"PLATFORM_NAME": "{platform}"}}}}"#),
+            )
+            .unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        assert!(!is_apple_sdk_ref(&sdk("Windows.sdk", "windows")));
+        assert!(is_apple_sdk_ref(&sdk("iPhoneOS.sdk", "iphoneos")));
+        assert!(is_apple_sdk_ref("iphonesimulator"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

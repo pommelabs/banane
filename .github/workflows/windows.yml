@@ -58,7 +58,11 @@ jobs:
           target/release/banane toolchain use-swift "$(dirname "$(dirname "$swiftc")")"
       - name: Build conformance apps
         run: |
+          # The Swift installer sets SDKROOT to its Windows SDK for new shells.
+          export SDKROOT="$LOCALAPPDATA\\Programs\\Swift\\Platforms\\6.4.3\\Windows.platform\\Developer\\SDKs\\Windows.sdk"
+          ls "$SDKROOT"
           target/release/banane doctor
+          xcrun --show-sdk-path
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
           status=0
           for app in conformance/apps/*/; do
