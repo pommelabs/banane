@@ -167,5 +167,16 @@ cp "$out" "$dest"
 chmod +x "$dest"
 # Windows runs `gen_snapshot_arm64` as gen_snapshot_arm64.exe.
 [ -z "$exe" ] || cp "$out" "$dest$exe"
+if [ "$host_os" = win ]; then
+  # Flutter's Xcode build script runs bin/flutter, a shell script, as a
+  # program; on Windows that needs the shell (which runs flutter.bat).
+  backend="$flutter_root/packages/flutter_tools/bin/xcode_backend.dart"
+  old='return Process.runSync(bin, args, workingDirectory: workingDirectory);'
+  new='return Process.runSync(bin, args, workingDirectory: workingDirectory, runInShell: Platform.isWindows);'
+  if ! grep -qF "$new" "$backend"; then
+    grep -qF "$old" "$backend" || { echo "$backend has changed; update scripts/flutter-gen-snapshot.sh" >&2; exit 1; }
+    sed -i "s|$old|$new|" "$backend"
+  fi
+fi
 echo "installed $dest"
 "$dest" --version 2>&1 | head -n 1
