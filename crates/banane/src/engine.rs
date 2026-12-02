@@ -177,6 +177,10 @@ fn prepare_developer_dir() -> Result<PathBuf> {
     // and stands in for `ld -r`.
     symlink(&exe, &bin.join(self::exe("ld64.lld")))?;
     symlink(&exe, &bin.join(self::exe("libtool")))?;
+    if cfg!(windows) {
+        // Swift Build's touch step, through ComSpec (see tools/cmd.rs).
+        symlink(&exe, &bin.join(self::exe("cmd")))?;
+    }
     // otool, nm, lipo and the other cctools, which banane runs as LLVM's.
     for (name, _) in crate::tools::cctools::NAMES {
         symlink(&exe, &bin.join(self::exe(name)))?;
@@ -318,6 +322,8 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
             let upper = k.to_string_lossy().to_ascii_uppercase();
             if upper == "SYSTEMROOT" {
                 cmd.env("SystemRoot", v);
+            } else if upper == "COMSPEC" {
+                cmd.env("ComSpec", dev.join("usr/bin").join(exe("cmd")));
             } else if upper != "PATH" {
                 cmd.env(k, v);
             }

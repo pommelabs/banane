@@ -4,6 +4,7 @@
 pub mod actool;
 pub mod banane;
 pub mod cctools;
+pub mod cmd;
 pub mod codesign;
 pub mod ibtool;
 pub mod ld;
@@ -69,8 +70,11 @@ pub(crate) fn print_version(tool: &str, xml: bool) -> anyhow::Result<()> {
 
 /// Tools only Swift Build runs, from banane's developer directory. They
 /// are not installed on PATH, where they would shadow the real ones.
-pub const INTERNAL_TOOLS: &[(&str, ToolMain)] =
-    &[("libtool", libtool::main), ("ld64.lld", ld::main)];
+pub const INTERNAL_TOOLS: &[(&str, ToolMain)] = &[
+    ("libtool", libtool::main),
+    ("ld64.lld", ld::main),
+    ("cmd", cmd::main),
+];
 
 pub fn lookup(name: &str) -> Option<ToolMain> {
     TOOLS
