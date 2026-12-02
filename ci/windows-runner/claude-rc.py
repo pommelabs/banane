@@ -14,8 +14,10 @@ Files live in C:\\bootstrap\\claude.
 """
 
 import os
+import queue
 import re
 import sys
+import threading
 import time
 
 from winpty import PtyProcess
@@ -39,26 +41,43 @@ def spawn(args, cwd=None):
     return PtyProcess.spawn([CLAUDE] + args, cwd=cwd or os.getcwd(), dimensions=(50, 400))
 
 
-def pump(proc, log, answer, idle_exit=None):
+def pump(proc, log, answer):
     """Copies claude's output to the log and answers its questions.
 
     answer(text) gets the output seen since the last answer and returns what
-    to type, or None. Returns when claude exits.
+    to type, or None. Anything written to input.txt is typed too (\\r for
+    Enter). Returns when claude exits.
     """
-    pending = ""
-    last = time.time()
+    chunks = queue.Queue()
+
+    def reader():
+        while True:
+            try:
+                chunks.put(proc.read(4096))
+            except EOFError:
+                chunks.put(None)
+                return
+
+    threading.Thread(target=reader, daemon=True).start()
     raw = open(log.name + ".raw", "a", encoding="utf-8", buffering=1)
-    while proc.isalive():
+    typed = os.path.join(HOME, "input.txt")
+    pending = ""
+    while True:
         try:
-            chunk = proc.read(4096)
-        except EOFError:
-            break
-        if not chunk:
-            time.sleep(0.2)
-            if idle_exit and time.time() - last > idle_exit:
+            chunk = chunks.get(timeout=1)
+        except queue.Empty:
+            chunk = ""
+            if not proc.isalive():
                 break
+        if chunk is None:
+            break
+        if os.path.exists(typed):
+            keys = open(typed, encoding="utf-8").read().replace("\\r", "\r")
+            os.remove(typed)
+            proc.write(keys)
+            log.write(f"\n[claude-rc typed {keys!r} from input.txt]\n")
+        if not chunk:
             continue
-        last = time.time()
         raw.write(chunk)
         # Links come as OSC 8 escapes, whose target is the full URL.
         text = ANSI.sub(lambda m: OSC8_TARGET(m.group(0)), chunk)
