@@ -11,6 +11,7 @@ pub mod ibtool;
 pub mod ld;
 pub mod libtool;
 pub mod plutil;
+pub mod posix;
 pub mod preview_macros;
 pub mod sh;
 pub mod xcode_select;
@@ -80,6 +81,9 @@ pub const INTERNAL_TOOLS: &[(&str, ToolMain)] = &[
     ("cmd", cmd::main),
     // Swift Build runs script phases as `/bin/sh -c`; see tools/sh.rs.
     ("sh", sh::main),
+    // React Native's tooling runs /bin/cp and /usr/bin/rsync; see posix.rs.
+    ("cp", posix::cp),
+    ("rsync", posix::rsync),
     ("banane-preview-macros", preview_macros::main),
 ];
 
