@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds Flutter's AOT compiler, gen_snapshot, for this Linux host targeting
+# Builds Flutter's AOT compiler, gen_snapshot, for this host (Linux or Windows) targeting
 # iOS arm64, and installs it into a Flutter SDK's artifact cache in place of
 # the macOS binary Flutter ships, so release builds (`xcodebuild archive` on a
 # Flutter app) work with banane.
@@ -28,10 +28,18 @@ if [ -z "$flutter_root" ]; then
 fi
 work=${2:-${BANANE_HOME:-$HOME/.banane}/flutter-gen-snapshot}
 
+exe=
+host_os=linux
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) host_toolchain=clang_x64 ;;
   Linux-aarch64) host_toolchain=clang_arm64 ;;
-  *) echo "only Linux (x86_64 or arm64) hosts are supported so far" >&2; exit 1 ;;
+  MINGW*-x86_64 | MSYS*-x86_64)
+    # Needs Visual Studio's C++ tools and Windows SDK (Dart builds with its
+    # own clang-cl against them).
+    host_toolchain=clang_x64 exe=.exe host_os=win
+    export DEPOT_TOOLS_WIN_TOOLCHAIN=0
+    ;;
+  *) echo "only Linux (x86_64 or arm64) and Windows (x64) hosts are supported" >&2; exit 1 ;;
 esac
 
 # The Dart revision this Flutter SDK's engine is built from.
@@ -44,7 +52,7 @@ PY
 [ -n "$rev" ] || { echo "no dart_revision in $flutter_root/DEPS" >&2; exit 1; }
 echo "Flutter SDK: $flutter_root (Dart $rev)"
 
-out="$work/out/$rev/gen_snapshot"
+out="$work/out/$rev/gen_snapshot$exe"
 if [ -n "${BANANE_GEN_SNAPSHOT:-}" ]; then
   out=$BANANE_GEN_SNAPSHOT
 elif [ ! -x "$out" ]; then
@@ -69,7 +77,11 @@ solutions = [{
   },
 }]
 GCLIENT
-  (cd "$work/dart" && gclient sync --no-history --shallow --force -j 8)
+  if [ "$host_os" = win ]; then
+    (cd "$work/dart" && cmd //c gclient.bat sync --no-history --shallow --force -j 8)
+  else
+    (cd "$work/dart" && gclient sync --no-history --shallow --force -j 8)
+  fi
   sdk="$work/dart/sdk"
 
   # Let a GN argument set the iOS target defines on a non-Mac host.
@@ -98,7 +110,7 @@ PY
   build="$sdk/out/FlutterIOSReleaseARM64"
   mkdir -p "$build"
   cat > "$build/args.gn" <<ARGS
-target_os = "linux"
+target_os = "$host_os"
 target_cpu = "arm64"
 dart_target_arch = "arm64"
 dart_target_os_override = "ios"
@@ -114,15 +126,15 @@ dart_snapshot_kind = "kernel"
 exclude_kernel_service = false
 dart_vm_code_coverage = false
 dart_dynamic_modules = false
-dart_sysroot = "debian"
+$([ "$host_os" = linux ] && echo 'dart_sysroot = "debian"')
 use_rbe = false
 verify_sdk_hash = true
 dart_sdk_verification_hash = "$(echo "$rev" | cut -c1-10)"
 dart_version_git_info = true
 ARGS
-  (cd "$sdk" && buildtools/gn gen "$build" && buildtools/ninja/ninja -C "$build" "$host_toolchain/gen_snapshot")
+  (cd "$sdk" && "buildtools/gn$exe" gen "$build" && "buildtools/ninja/ninja$exe" -C "$build" "$host_toolchain/gen_snapshot")
   mkdir -p "$(dirname "$out")"
-  cp "$build/$host_toolchain/gen_snapshot" "$out"
+  cp "$build/$host_toolchain/gen_snapshot$exe" "$out"
 fi
 
 # Flutter's tool downloads the iOS artifacts on any host.
@@ -133,5 +145,7 @@ if [ -f "$dest" ] && [ ! -f "$dest.macos" ] && head -c 4 "$dest" | od -An -tx1 |
 fi
 cp "$out" "$dest"
 chmod +x "$dest"
+# Windows runs `gen_snapshot_arm64` as gen_snapshot_arm64.exe.
+[ -z "$exe" ] || cp "$out" "$dest$exe"
 echo "installed $dest"
 "$dest" --version 2>&1 | head -n 1
