@@ -3,6 +3,7 @@
 
 pub mod actool;
 pub mod banane;
+pub mod cctools;
 pub mod codesign;
 pub mod ibtool;
 pub mod ld;
@@ -23,6 +24,12 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("codesign", codesign::main),
     ("actool", actool::main),
     ("ibtool", ibtool::main),
+    ("otool", cctools::main),
+    ("nm", cctools::main),
+    ("strip", cctools::main),
+    ("size", cctools::main),
+    ("install_name_tool", cctools::main),
+    ("lipo", cctools::main),
 ];
 
 /// Whether the command line asks for XML plist output
