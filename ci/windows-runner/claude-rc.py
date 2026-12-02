@@ -25,6 +25,11 @@ CLAUDE = os.path.expandvars(r"%USERPROFILE%\.local\bin\claude.exe")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)|\x1b[=>()][0-9A-Za-z]?")
 
 
+def OSC8_TARGET(esc):
+    m = re.match(r"\x1b\]8;[^;]*;([^\x07\x1b]+)", esc)
+    return f" <{m.group(1)}> " if m else ""
+
+
 def log_to(name):
     os.makedirs(HOME, exist_ok=True)
     return open(os.path.join(HOME, name), "a", encoding="utf-8", buffering=1)
@@ -42,6 +47,7 @@ def pump(proc, log, answer, idle_exit=None):
     """
     pending = ""
     last = time.time()
+    raw = open(log.name + ".raw", "a", encoding="utf-8", buffering=1)
     while proc.isalive():
         try:
             chunk = proc.read(4096)
@@ -53,7 +59,9 @@ def pump(proc, log, answer, idle_exit=None):
                 break
             continue
         last = time.time()
-        text = ANSI.sub("", chunk)
+        raw.write(chunk)
+        # Links come as OSC 8 escapes, whose target is the full URL.
+        text = ANSI.sub(lambda m: OSC8_TARGET(m.group(0)), chunk)
         log.write(text)
         pending += text
         reply = answer(pending)
