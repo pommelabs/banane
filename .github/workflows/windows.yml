@@ -53,7 +53,7 @@ jobs:
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
           swiftc=$(find "$LOCALAPPDATA/Programs/Swift" "/c/Program Files/Swift" "/c/Library" -name swiftc.exe 2>/dev/null | head -n 1 || true)
-          echo "swiftc: $swiftc"
+          echo "swiftc: $swiftc"; ls "$LOCALAPPDATA/Programs/Swift/Platforms"/*/ || true
           target/release/banane toolchain use-swift "$(dirname "$(dirname "$swiftc")")"
       - name: Build conformance apps
         run: |

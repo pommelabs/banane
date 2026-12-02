@@ -202,11 +202,14 @@ pub fn swift_version(swiftc: &Path) -> Result<String> {
 /// that module map.
 pub fn swift_resource_dir(swiftc: &Path) -> Result<PathBuf> {
     let swiftc = canonicalize(swiftc).unwrap_or_else(|_| swiftc.to_path_buf());
-    let lib = swiftc
-        .parent()
-        .and_then(Path::parent)
-        .map(|usr| usr.join("lib/swift"))
-        .filter(|d| d.join("shims").is_dir())
+    let usr = swiftc.parent().and_then(Path::parent);
+    let lib = usr
+        .map(|usr| usr.join("lib").join("swift"))
+        .ok_or_else(|| anyhow!("{} is not in a toolchain's usr/bin", swiftc.display()))?;
+    // Swift for Windows keeps the shims in its Windows SDK, not the toolchain.
+    let shims_lib = std::iter::once(lib.clone())
+        .chain(usr.map(windows_sdk_swift_libs).unwrap_or_default())
+        .find(|d| d.join("shims").is_dir())
         .ok_or_else(|| anyhow!("{} has no lib/swift/shims next to it", swiftc.display()))?;
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in lib.to_string_lossy().bytes() {
@@ -221,7 +224,11 @@ pub fn swift_resource_dir(swiftc: &Path) -> Result<PathBuf> {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     for name in ["clang", "shims", "host", "apinotes"] {
-        let src = lib.join(name);
+        let src = if name == "shims" {
+            shims_lib.join(name)
+        } else {
+            lib.join(name)
+        };
         if src.exists() {
             link_or_copy(&src, &tmp.join(name))?;
         }
@@ -235,6 +242,32 @@ pub fn swift_resource_dir(swiftc: &Path) -> Result<PathBuf> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir)?;
     Ok(dir)
+}
+
+/// The `usr/lib/swift` directories of the Windows SDKs installed beside a
+/// Swift for Windows toolchain: `Swift/Toolchains/<v>/usr` has
+/// `Swift/Platforms/<v>/Windows.platform/Developer/SDKs/Windows.sdk/usr`.
+fn windows_sdk_swift_libs(usr: &Path) -> Vec<PathBuf> {
+    let (Some(toolchain), Some(swift)) = (usr.parent(), usr.ancestors().nth(3)) else {
+        return Vec::new();
+    };
+    let sdk_lib = |v: &Path| v.join("Windows.platform/Developer/SDKs/Windows.sdk/usr/lib/swift");
+    // Prefer the platform of the toolchain's own version ("6.4.3" for "6.4.3+Asserts").
+    let version = toolchain
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.split('+').next())
+        .unwrap_or_default();
+    let platforms = swift.join("Platforms");
+    let mut libs = vec![sdk_lib(&platforms.join(version))];
+    libs.extend(
+        std::fs::read_dir(&platforms)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|v| sdk_lib(&v.path())),
+    );
+    libs
 }
 
 #[cfg(unix)]
