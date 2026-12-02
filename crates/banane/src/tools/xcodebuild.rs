@@ -1611,6 +1611,12 @@ impl<'a> Builder<'a> {
         }
         args.extend(objects.iter().map(|o| o.display().to_string()));
         args.extend(extra.iter().cloned());
+        // What Xcode's toolchain links implicitly (clang's builtins for
+        // availability checks, Swift's back-deployment libraries).
+        match crate::rt::archive(&self.tc.clang, &args[1], &s.get("SDKROOT")) {
+            Ok(a) => args.push(a.display().to_string()),
+            Err(e) => eprintln!("warning: banane's link-time runtime: {e:#}"),
+        }
         for d in s.list("LIBRARY_SEARCH_PATHS") {
             args.push(format!("-L{}", d.trim_end_matches("/**")));
         }

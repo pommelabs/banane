@@ -53,6 +53,14 @@ banane needs `clang` and `ld64.lld` (from LLVM's lld) on `PATH`, or a
 toolchain directory set with `banane toolchain use DIR`. A pinned toolchain
 download is planned.
 
+Apps also link a small runtime banane builds on first use (into
+`~/.banane/rt`, with the toolchain's clang and `llvm-ar`): the helpers that
+Xcode's toolchain links implicitly and LLVM and Swift for Linux don't have
+for iOS, namely clang's `__isPlatformVersionAtLeast` for `@available` checks
+and the force-load symbols of Swift's back-deployment libraries
+(`libswiftCompatibility56.a` and so on), which prebuilt Swift code such as
+Godot's engine references.
+
 ### Swift Build
 
 Xcode's build engine is open source. banane converts projects to its input

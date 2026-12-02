@@ -10,6 +10,7 @@ mod diag;
 mod engine;
 mod env;
 mod ibtool;
+mod rt;
 mod sign;
 mod spm;
 mod tools;

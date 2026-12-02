@@ -206,12 +206,8 @@ jobs:
 
   # Builds the conformance Godot apps: Godot's iOS export writes the Xcode
   # project (and the engine's XCFrameworks) on Linux, then banane builds it.
-  # Godot apps don't link against cerise yet (Metal, GameController,
-  # CoreHaptics, AVFAudio, OpenGLES and SwiftUI symbols are missing), so this
-  # job reports its gaps without failing the workflow until they do.
   godot:
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
