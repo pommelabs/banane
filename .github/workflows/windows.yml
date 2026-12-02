@@ -38,7 +38,10 @@ jobs:
         run: |
           $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
           Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\swift-installer.exe"
-          Start-Process -Wait -FilePath "$env:RUNNER_TEMP\swift-installer.exe" -ArgumentList "/quiet","/norestart"
+          (Get-Item "$env:RUNNER_TEMP\swift-installer.exe").Length
+          $p = Start-Process -Wait -PassThru -FilePath "$env:RUNNER_TEMP\swift-installer.exe" -ArgumentList "/quiet","/norestart","/log","$env:RUNNER_TEMP\swift-install.log"
+          "installer exit code: $($p.ExitCode)"
+          Get-ChildItem -Recurse -Filter swiftc.exe -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\Programs", "C:\Program Files", "C:\Library" | Select-Object -First 3 -ExpandProperty FullName
       - name: Build and install banane
         run: |
           cargo build --release
@@ -49,7 +52,7 @@ jobs:
           echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
-          swiftc=$(find "$LOCALAPPDATA/Programs/Swift" "/c/Program Files/Swift" -name swiftc.exe 2>/dev/null | head -n 1)
+          swiftc=$(find "$LOCALAPPDATA/Programs/Swift" "/c/Program Files/Swift" "/c/Library" -name swiftc.exe 2>/dev/null | head -n 1 || true)
           echo "swiftc: $swiftc"
           target/release/banane toolchain use-swift "$(dirname "$(dirname "$swiftc")")"
       - name: Build conformance apps
@@ -86,4 +89,5 @@ jobs:
           path: |
             ${{ runner.temp }}/out/**/export/*.ipa
             ${{ runner.temp }}/gaps.jsonl
+            ${{ runner.temp }}/swift-install.log
           if-no-files-found: ignore
