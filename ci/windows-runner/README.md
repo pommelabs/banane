@@ -55,3 +55,18 @@ The runner carries the `banane-win` label. If the machine is down, set the
 repository variable `BANANE_WINDOWS_RUNNER` to `github-hosted` and the
 Windows jobs go back to GitHub's image. Pull requests from forks always use
 GitHub's image, so code from outside the repository never runs here.
+
+## Claude Code Remote Control
+
+Claude Code runs on the machine as SYSTEM, under `claude-rc.py`, so Claude
+sessions can work on it as one of the owner's Remote Control devices. A
+scheduled task, `claude-rc`, runs `claude-rc.py serve` from `C:\dev\banane`
+at boot. It answers Claude Code's first-run questions (enable Remote Control,
+trust the folder) and restarts it if it stops; its output goes to
+`C:\bootstrap\claude\remote-control.log`.
+
+Signing in has to be the owner. `claude-rc.py login` writes the sign-in URL
+to `C:\bootstrap\claude\login.log` and waits; the owner opens it, and the
+code the page shows goes in `C:\bootstrap\claude\code.txt`. The login
+expires after a while (`claude auth status --text` says when); sign in again
+the same way.
