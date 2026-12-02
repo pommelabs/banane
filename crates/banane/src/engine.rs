@@ -109,6 +109,12 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
             ),
         ),
     ];
+    if cfg!(windows) {
+        // The Swift toolchain for Windows ships an assertions build of
+        // clang, which asserts on module debug info (-gmodules) for the
+        // modules a scan builds. Plain debug info is unaffected.
+        o.push(("CLANG_ENABLE_MODULE_DEBUGGING".into(), "NO".into()));
+    }
     if let Some(swiftc) = &tc.swiftc {
         let rdir = env::swift_resource_dir(swiftc)?;
         o.push(("SWIFT_RESOURCE_DIR".into(), rdir.display().to_string()));
