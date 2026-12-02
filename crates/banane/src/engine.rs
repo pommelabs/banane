@@ -446,6 +446,10 @@ struct EventLog {
     result: Option<String>,
     failed: Vec<String>,
     failed_output: Vec<(String, String)>,
+    /// Errors Swift Build reports on a task rather than in its output
+    /// (builtin tasks such as ScanDependencies), printed at the end unless
+    /// a failed task's output already has them.
+    task_errors: Vec<String>,
 }
 
 impl EventLog {
@@ -456,6 +460,7 @@ impl EventLog {
             result: None,
             failed: Vec::new(),
             failed_output: Vec::new(),
+            task_errors: Vec::new(),
         }
     }
 
@@ -507,6 +512,12 @@ impl EventLog {
                     }
                 }
             }
+            "error" if line.contains("\"taskID\"") => {
+                let msg = s("message");
+                if !msg.is_empty() && !self.task_errors.iter().any(|m| m == msg) {
+                    self.task_errors.push(msg.to_string());
+                }
+            }
             "error" | "warning" if !line.contains("\"taskID\"") => {
                 // Diagnostics not tied to a task's output (planning errors).
                 let loc = e
@@ -522,6 +533,8 @@ impl EventLog {
                         .is_some())
                 {
                     eprintln!("{loc}{kind}: {msg}");
+                } else if !self.task_errors.iter().any(|m| m == msg) {
+                    self.task_errors.push(msg.to_string());
                 }
                 if kind == "error"
                     && e.get("locationContext2")
@@ -531,7 +544,18 @@ impl EventLog {
                     self.failed.push(msg.to_string());
                 }
             }
-            "buildCompleted" => self.result = Some(s("result").to_string()),
+            "buildCompleted" => {
+                for m in &self.task_errors {
+                    if !self
+                        .failed_output
+                        .iter()
+                        .any(|(_, o)| o.contains(m.as_str()))
+                    {
+                        eprintln!("error: {m}");
+                    }
+                }
+                self.result = Some(s("result").to_string())
+            }
             _ => {}
         }
     }
