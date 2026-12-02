@@ -94,3 +94,72 @@ jobs:
             ${{ runner.temp }}/gaps.jsonl
             ${{ runner.temp }}/swift-install.log
           if-no-files-found: ignore
+
+  # Builds swbuild, Swift Build's command-line tool, for Windows, then builds
+  # the conformance apps through it, as Xcode would.
+  swift-build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/cerise
+          path: cerise
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/conformance
+          path: conformance
+      - uses: actions/checkout@v4
+        with:
+          repository: swiftlang/swift-build
+          ref: swift-6.4.3-RELEASE
+          path: swift-build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Swift for Windows
+        shell: pwsh
+        run: |
+          $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\swift-installer.exe"
+          $p = Start-Process -Wait -PassThru -FilePath "$env:RUNNER_TEMP\swift-installer.exe" -ArgumentList "/quiet","/norestart"
+          "installer exit code: $($p.ExitCode)"
+          # The installer sets PATH and SDKROOT for new sessions; pass them on.
+          [Environment]::GetEnvironmentVariable("Path", "User").Split(";") | Where-Object { $_ -match "Swift" } | Add-Content $env:GITHUB_PATH
+          "SDKROOT=$([Environment]::GetEnvironmentVariable('SDKROOT', 'User'))" | Add-Content $env:GITHUB_ENV
+          Get-Content $env:GITHUB_PATH
+      - uses: actions/cache@v4
+        with:
+          path: swift-build/.build
+          key: swbuild-windows-swift-6.4.3-RELEASE
+      - name: Build swbuild
+        working-directory: swift-build
+        run: |
+          swift --version
+          swift build -c release --product swbuild
+          ls .build/release/ | head -50
+      - name: Build and install banane
+        run: |
+          cargo build --release
+          export BANANE_HOME="$RUNNER_TEMP/banane"
+          echo "BANANE_HOME=$BANANE_HOME" >> "$GITHUB_ENV"
+          target/release/banane install-tools "$BANANE_HOME/bin"
+          echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
+          echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+          target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
+          target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+          target/release/banane toolchain use-swift "$(dirname "$(dirname "$(command -v swiftc)")")"
+          target/release/banane toolchain use-swift-build swift-build/.build/release
+          target/release/banane doctor
+      - name: Build conformance apps with Swift Build
+        run: |
+          export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
+          status=0
+          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift; do
+            conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+          done
+          if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
+          exit $status

@@ -34,7 +34,13 @@ pub fn swift_build_dir() -> Option<PathBuf> {
                 .and_then(Value::as_str)
                 .map(PathBuf::from)
         })
-        .filter(|d| d.join("swbuild").is_file())
+        .filter(|d| d.join(exe("swbuild")).is_file())
+}
+
+/// A program's file name on this OS: `name.exe` on Windows, where a file
+/// without the extension can't be run, else `name`.
+pub fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
 /// Build settings banane always passes to Swift Build.
@@ -55,17 +61,23 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
         ("ALTERNATE_LINKER".into(), "lld".into()),
         (
             "ALTERNATE_LINKER_PATH".into(),
-            dev.join("usr/bin/ld64.lld").display().to_string(),
+            dev.join("usr/bin")
+                .join(exe("ld64.lld"))
+                .display()
+                .to_string(),
         ),
         ("CODE_SIGNING_ALLOWED".into(), "NO".into()),
         (
             "LIPO".into(),
-            dev.join("usr/bin/lipo").display().to_string(),
+            dev.join("usr/bin").join(exe("lipo")).display().to_string(),
         ),
         // Static libraries: banane's libtool, which runs llvm-libtool-darwin.
         (
             "LIBTOOL".into(),
-            dev.join("usr/bin/libtool").display().to_string(),
+            dev.join("usr/bin")
+                .join(exe("libtool"))
+                .display()
+                .to_string(),
         ),
         ("LM_SKIP_METADATA_EXTRACTION".into(), "YES".into()),
         ("DONT_RUN_SWIFT_STDLIB_TOOL".into(), "YES".into()),
@@ -79,7 +91,7 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
         o.push(("SWIFT_RESOURCE_DIR".into(), rdir.display().to_string()));
     }
     // dSYMs need dsymutil; use it when the toolchain has one.
-    if which_in(&tool_path(tc), "dsymutil").is_none() {
+    if which_in(&tool_path(tc), &exe("dsymutil")).is_none() {
         o.push(("DEBUG_INFORMATION_FORMAT".into(), "dwarf".into()));
     }
     Ok(o)
@@ -144,15 +156,15 @@ fn prepare_developer_dir() -> Result<PathBuf> {
         "codesign",
         "xcode-select",
     ] {
-        symlink(&exe, &bin.join(name))?;
+        symlink(&exe, &bin.join(self::exe(name)))?;
     }
     // banane's linker step, which runs the real ld64.lld (BANANE_REAL_LD)
     // and stands in for `ld -r`.
-    symlink(&exe, &bin.join("ld64.lld"))?;
-    symlink(&exe, &bin.join("libtool"))?;
+    symlink(&exe, &bin.join(self::exe("ld64.lld")))?;
+    symlink(&exe, &bin.join(self::exe("libtool")))?;
     // otool, nm, lipo and the other cctools, which banane runs as LLVM's.
     for (name, _) in crate::tools::cctools::NAMES {
-        symlink(&exe, &bin.join(name))?;
+        symlink(&exe, &bin.join(self::exe(name)))?;
     }
 
     let platforms = dev.join("Platforms");
@@ -270,7 +282,7 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
     let request_path = r.derived_data.join("banane.request.json");
     std::fs::write(&request_path, serde_json::to_vec(&request)?)?;
 
-    let mut cmd = Command::new(dir.join("swbuild"));
+    let mut cmd = Command::new(dir.join(exe("swbuild")));
     cmd.arg("build")
         .arg("--buildRequestFile")
         .arg(&request_path)
@@ -287,7 +299,7 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
         .stderr(Stdio::inherit());
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("running {}", dir.join("swbuild").display()))?;
+        .with_context(|| format!("running {}", dir.join(exe("swbuild")).display()))?;
     let stdout = child.stdout.take().expect("piped stdout");
     let mut log = EventLog::new(r.quiet);
     for line in BufReader::new(stdout).lines() {
