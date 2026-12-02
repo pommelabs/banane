@@ -69,7 +69,10 @@ jobs:
             if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Swift Build"; continue
             fi
-            conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+            # Only CocoaPods needs MSYS2's DLLs; keep them out of the other
+            # apps' PATH so they cannot shadow the toolchain.
+            if [ "$(basename "$app")" = hello-deps ]; then p="$PATH:/c/msys64/ucrt64/bin"; else p="$PATH"; fi
+            PATH="$p" conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
@@ -171,15 +174,18 @@ jobs:
           gem install cocoapods --no-document
           # CocoaPods downloads specs with libcurl, which Ruby for Windows
           # lacks; MSYS2 (Ruby's devkit) has it.
-          ridk exec pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-curl
-          ls /c/msys64/ucrt64/bin | grep -i curl
-          echo "C:\msys64\ucrt64\bin" >> "$GITHUB_PATH"
+          # Ruby's FFI looks for "libcurl.dll"; MSYS2 names it libcurl-4.dll.
+          /c/msys64/usr/bin/bash.exe -lc 'pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-curl'
+          cp /c/msys64/ucrt64/bin/libcurl-4.dll /c/msys64/ucrt64/bin/libcurl.dll
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
           status=0
           for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift conformance/apps/hello-deps; do
-            conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+            # Only CocoaPods needs MSYS2's DLLs; keep them out of the other
+            # apps' PATH so they cannot shadow the toolchain.
+            if [ "$(basename "$app")" = hello-deps ]; then p="$PATH:/c/msys64/ucrt64/bin"; else p="$PATH"; fi
+            PATH="$p" conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
