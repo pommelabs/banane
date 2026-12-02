@@ -161,7 +161,13 @@ fn preview_plugin_at(exe: &Path, bin: &Path) -> Result<PathBuf> {
     // swiftc resolves symbolic links and runs the plugin by its real path,
     // which would make it plain `banane`; a hard link (or a copy) keeps the
     // name banane picks the tool by.
-    let _ = std::fs::remove_file(&p);
+    if std::fs::remove_file(&p).is_err() && p.exists() {
+        // Windows won't delete a link to a running executable (banane
+        // itself, through this hard link), but it will rename one.
+        let old = p.with_extension(format!("old-{}", std::process::id()));
+        let _ = std::fs::rename(&p, &old);
+        let _ = std::fs::remove_file(&old);
+    }
     if std::fs::hard_link(exe, &p).is_err() {
         std::fs::copy(exe, &p)
             .with_context(|| format!("copying {} to {}", exe.display(), p.display()))?;
