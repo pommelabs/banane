@@ -903,7 +903,7 @@ impl<'a> Builder<'a> {
 
         // Swift first: Objective-C sources may import the generated
         // <Module>-Swift.h.
-        let swift_files: Vec<PathBuf> = phases
+        let mut swift_files: Vec<PathBuf> = phases
             .iter()
             .filter(|p| p.isa == "PBXSourcesBuildPhase")
             .flat_map(|p| p.files.iter())
@@ -911,6 +911,11 @@ impl<'a> Builder<'a> {
             .map(|f| f.path.clone())
             .collect();
         let uses_swift = !swift_files.is_empty();
+        if uses_swift {
+            if let Some(f) = self.asset_symbols(&phases, s, &objdir)? {
+                swift_files.push(f);
+            }
+        }
         if uses_swift {
             if let Some(obj) = self.compile_swift(s, &swift_files, &objdir, &header_dirs) {
                 objects.push(obj);
@@ -1283,6 +1288,11 @@ impl<'a> Builder<'a> {
         // Swift 5.6 (iOS 15.4). cerise doesn't build them yet; see the gap
         // recorded below for deployment targets that would need them.
         args.extend(["-runtime-compatibility-version".into(), "none".into()]);
+        // banane's plugin for SwiftUI's #Preview macro.
+        match crate::engine::preview_plugin_flag() {
+            Ok(f) => args.extend(["-load-plugin-executable".into(), f]),
+            Err(e) => eprintln!("warning: no #Preview macro plugin: {e:#}"),
+        }
         if env::version_key(&s.get("IPHONEOS_DEPLOYMENT_TARGET")) < vec![15, 4] {
             self.gaps.push(Gap::new(
                 Kind::UnsupportedFeature,
@@ -1481,6 +1491,60 @@ impl<'a> Builder<'a> {
             bail!("linking failed");
         }
         Ok(())
+    }
+
+    /// Writes `GeneratedAssetSymbols.swift` for the target's asset catalogs,
+    /// as Xcode does when `ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOLS`
+    /// is on (its default), and returns it for compiling with the target's
+    /// Swift sources.
+    fn asset_symbols(
+        &mut self,
+        phases: &[BuildPhase],
+        s: &Settings,
+        objdir: &Path,
+    ) -> Result<Option<PathBuf>> {
+        if s.get("ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOLS") == "NO" {
+            return Ok(None);
+        }
+        let catalogs: Vec<PathBuf> = phases
+            .iter()
+            .filter(|p| p.isa == "PBXResourcesBuildPhase")
+            .flat_map(|p| p.files.iter())
+            .filter(|f| f.path.extension().and_then(|e| e.to_str()) == Some("xcassets"))
+            .map(|f| f.path.clone())
+            .collect();
+        if catalogs.is_empty() {
+            return Ok(None);
+        }
+        let accent =
+            Some(s.get("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME")).filter(|v| !v.is_empty());
+        let o = crate::actool::Options {
+            catalogs,
+            // The catalog is compiled for real with the resources; this
+            // pass only collects the names.
+            output_dir: objdir.join("banane-asset-symbols"),
+            platform: s.get("PLATFORM_NAME"),
+            deployment_target: s.get("IPHONEOS_DEPLOYMENT_TARGET"),
+            app_icon: None,
+            accent_color: accent.clone(),
+            target_devices: Vec::new(),
+        };
+        let out = crate::actool::compile(&o)?;
+        let text = crate::actool::swift_symbols(
+            &out,
+            &crate::actool::SymbolOptions {
+                extensions: s.get("ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS")
+                    == "YES",
+                skip: accent.into_iter().collect(),
+                frameworks: s.list("ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOL_FRAMEWORKS"),
+            },
+        );
+        let derived = PathBuf::from(s.get("DERIVED_FILE_DIR"));
+        std::fs::create_dir_all(&derived)?;
+        let path = derived.join("GeneratedAssetSymbols.swift");
+        self.log(format!("GenerateAssetSymbols {}", path.display()));
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        Ok(Some(path))
     }
 
     /// Compiles every asset catalog of the target together into one

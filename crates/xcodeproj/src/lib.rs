@@ -4,6 +4,7 @@
 pub mod packages;
 pub mod pif;
 pub mod settings;
+mod sync;
 
 use anyhow::{anyhow, bail, Context, Result};
 use indexmap::IndexMap;
@@ -117,16 +118,7 @@ impl Project {
             .get_str("rootObject")
             .ok_or_else(|| anyhow!("{} has no rootObject", pbx.display()))?
             .to_string();
-        let mut parents = HashMap::new();
-        for (id, obj) in &objects {
-            if let Some(children) = obj.get("children").and_then(|c| c.as_array()) {
-                for c in children {
-                    if let Some(cid) = c.as_str() {
-                        parents.insert(cid.to_string(), id.clone());
-                    }
-                }
-            }
-        }
+        let parents = sync::parents_of(&objects);
         let dir = path
             .parent()
             .map(Path::to_path_buf)
@@ -141,14 +133,16 @@ impl Project {
             .and_then(|s| s.to_str())
             .unwrap_or("Project")
             .to_string();
-        Ok(Project {
+        let mut project = Project {
             path,
             dir,
             name,
             objects,
             root,
             parents,
-        })
+        };
+        project.expand_synchronized_groups()?;
+        Ok(project)
     }
 
     fn obj(&self, id: &str) -> Result<&Value> {

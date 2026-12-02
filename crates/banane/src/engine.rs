@@ -98,7 +98,15 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
         ("DONT_RUN_SWIFT_STDLIB_TOOL".into(), "YES".into()),
         (
             "OTHER_SWIFT_FLAGS".into(),
-            "$(inherited) -runtime-compatibility-version none".into(),
+            format!(
+                "$(inherited) -runtime-compatibility-version none -load-plugin-executable {}",
+                quote_setting(&format!(
+                    "{}#{PREVIEW_MODULE}",
+                    dev.join("usr/bin")
+                        .join(format!("{PREVIEW_PLUGIN}{}", std::env::consts::EXE_SUFFIX))
+                        .display()
+                ))
+            ),
         ),
     ];
     if let Some(swiftc) = &tc.swiftc {
@@ -110,6 +118,16 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
         o.push(("DEBUG_INFORMATION_FORMAT".into(), "dwarf".into()));
     }
     Ok(o)
+}
+
+/// Quotes a value for a list-valued build setting, which Swift Build splits
+/// at whitespace.
+fn quote_setting(v: &str) -> String {
+    if v.contains(char::is_whitespace) || v.contains('"') {
+        format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        v.to_string()
+    }
 }
 
 fn which_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
@@ -131,6 +149,34 @@ fn tool_path(tc: &Toolchain) -> Vec<PathBuf> {
             .unwrap_or_default(),
     );
     dirs
+}
+
+/// The name swiftc runs banane's `#Preview` plugin as, and the module
+/// cerise's SwiftUI names in its `#externalMacro`.
+const PREVIEW_PLUGIN: &str = "banane-preview-macros";
+const PREVIEW_MODULE: &str = "BananePreviewMacros";
+
+fn preview_plugin_at(exe: &Path, bin: &Path) -> Result<PathBuf> {
+    let p = bin.join(format!("{PREVIEW_PLUGIN}{}", std::env::consts::EXE_SUFFIX));
+    // swiftc resolves symbolic links and runs the plugin by its real path,
+    // which would make it plain `banane`; a hard link (or a copy) keeps the
+    // name banane picks the tool by.
+    let _ = std::fs::remove_file(&p);
+    if std::fs::hard_link(exe, &p).is_err() {
+        std::fs::copy(exe, &p)
+            .with_context(|| format!("copying {} to {}", exe.display(), p.display()))?;
+    }
+    Ok(p)
+}
+
+/// The `-load-plugin-executable` flag that gives swiftc banane's macro
+/// plugin, for `#Preview` in SwiftUI code.
+pub fn preview_plugin_flag() -> Result<String> {
+    let bin = developer_dir().join("usr/bin");
+    std::fs::create_dir_all(&bin)?;
+    let exe = std::env::current_exe().context("finding the banane executable")?;
+    let p = preview_plugin_at(&exe, &bin)?;
+    Ok(format!("{}#{PREVIEW_MODULE}", p.display()))
 }
 
 fn developer_dir() -> PathBuf {
@@ -181,6 +227,7 @@ fn prepare_developer_dir() -> Result<PathBuf> {
         // Swift Build's touch step, through ComSpec (see tools/cmd.rs).
         symlink(&exe, &bin.join(self::exe("cmd")))?;
     }
+    preview_plugin_at(&exe, &bin)?;
     // otool, nm, lipo and the other cctools, which banane runs as LLVM's.
     for (name, _) in crate::tools::cctools::NAMES {
         symlink(&exe, &bin.join(self::exe(name)))?;
