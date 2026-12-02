@@ -49,10 +49,19 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         }
     }
     if let Some(dest) = link {
-        // Linking copies compiled storyboards into the product.
+        // Linking copies compiled storyboards into the product, keeping a
+        // localization directory (`Base.lproj/Main.storyboardc`).
         for i in &inputs {
             let name = i.file_name().context("input without a name")?;
-            crate::tools::xcodebuild::copy_tree(i, &dest.join(name))?;
+            let lproj = i
+                .parent()
+                .and_then(|p| p.file_name())
+                .filter(|p| p.to_string_lossy().ends_with(".lproj"));
+            let to = match lproj {
+                Some(l) => dest.join(l).join(name),
+                None => dest.join(name),
+            };
+            crate::tools::xcodebuild::copy_tree(i, &to)?;
         }
         return Ok(0);
     }
@@ -116,4 +125,21 @@ pub fn main(args: Vec<String>) -> Result<u8> {
 
 fn v_path(a: String) -> PathBuf {
     PathBuf::from(a)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn link_keeps_the_lproj_directory() {
+        let d = std::env::temp_dir().join(format!("banane-ibtool-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let sb = d.join("build/Base.lproj/Main.storyboardc");
+        std::fs::create_dir_all(&sb).unwrap();
+        std::fs::write(sb.join("Info.plist"), "x").unwrap();
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let app = d.join("Runner.app");
+        let args = ["ibtool", "--link", &s(&app), &s(&sb)];
+        super::main(args.iter().map(|a| a.to_string()).collect()).unwrap();
+        assert!(app.join("Base.lproj/Main.storyboardc/Info.plist").is_file());
+    }
 }
