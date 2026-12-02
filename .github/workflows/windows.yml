@@ -131,16 +131,25 @@ jobs:
           [Environment]::GetEnvironmentVariable("Path", "User").Split(";") | Where-Object { $_ -match "Swift" } | Add-Content $env:GITHUB_PATH
           "SDKROOT=$([Environment]::GetEnvironmentVariable('SDKROOT', 'User'))" | Add-Content $env:GITHUB_ENV
           Get-Content $env:GITHUB_PATH
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: swbuild-cache
         with:
           path: swift-build/.build
           key: swbuild-windows-swift-6.4.3-RELEASE
       - name: Build swbuild
+        if: steps.swbuild-cache.outputs.cache-hit != 'true'
         working-directory: swift-build
         run: |
           swift --version
-          swift build -c release --product swbuild
-          ls .build/release/ | head -50
+          # lld-link sometimes fails with "not supported" while linking in
+          # parallel; a second run picks up where the first stopped.
+          swift build -c release --product swbuild || swift build -c release --product swbuild
+      # Saved as soon as swbuild builds, so a later failing step keeps it.
+      - uses: actions/cache/save@v4
+        if: steps.swbuild-cache.outputs.cache-hit != 'true'
+        with:
+          path: swift-build/.build
+          key: swbuild-windows-swift-6.4.3-RELEASE
       - name: Build and install banane
         run: |
           cargo build --release
