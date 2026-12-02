@@ -111,40 +111,300 @@ fn symbol_words(name: &str) -> String {
         .collect()
 }
 
-/// The Swift file `--generate-swift-asset-symbols` asks for: a
-/// `ColorResource` and `ImageResource` constant for each colour and image.
-pub fn swift_symbols(out: &Output) -> String {
-    let mut s = String::from("import Foundation\n#if canImport(DeveloperToolsSupport)\nimport DeveloperToolsSupport\n\nprivate class BananeResourceBundleClass {}\nprivate let resourceBundle = Foundation.Bundle(for: BananeResourceBundleClass.self)\n");
-    for (ty, names) in [
-        ("ColorResource", &out.colors),
-        ("ImageResource", &out.images),
-    ] {
-        let mut seen = std::collections::HashSet::new();
-        let members: Vec<String> = names
-            .iter()
-            .filter_map(|n| {
-                let w = symbol_words(n);
-                let mut id = w.chars();
-                let first = id.next()?;
-                if first.is_ascii_digit() {
-                    return None;
-                }
-                let id = std::iter::once(first.to_ascii_lowercase())
-                    .chain(id)
-                    .collect::<String>();
-                seen.insert(id.clone()).then(|| {
-                    format!("    static let {id} = {ty}(name: \"{n}\", bundle: resourceBundle)\n")
-                })
-            })
-            .collect();
-        if !members.is_empty() {
-            s += &format!(
-                "\n@available(iOS 17.0, *)\nextension DeveloperToolsSupport.{ty} {{\n{}}}\n",
-                members.concat()
-            );
+/// Settings for [`swift_symbols`].
+#[derive(Debug, Default, Clone)]
+pub struct SymbolOptions {
+    /// `ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS`: also
+    /// `UIColor`, `UIImage`, SwiftUI `Color` and `ShapeStyle` members.
+    pub extensions: bool,
+    /// Asset names that get no symbol: the global accent colour.
+    pub skip: Vec<String>,
+    /// `ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOL_FRAMEWORKS`: which of
+    /// AppKit, UIKit and SwiftUI get extensions. Empty means all three.
+    pub frameworks: Vec<String>,
+}
+
+impl SymbolOptions {
+    fn wants(&self, framework: &str) -> bool {
+        self.extensions
+            && (self.frameworks.is_empty() || self.frameworks.iter().any(|f| f == framework))
+    }
+}
+
+/// Swift identifiers for asset names, first come first served: an asset
+/// whose identifier would start with a digit, or repeat an earlier one,
+/// gets none.
+fn swift_identifiers<'n>(names: &'n [String], skip: &[String]) -> Vec<(String, &'n str)> {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .iter()
+        .filter(|n| !skip.contains(n))
+        .filter_map(|n| {
+            let w = symbol_words(n);
+            let mut id = w.chars();
+            let first = id.next()?;
+            if first.is_ascii_digit() {
+                return None;
+            }
+            let id = std::iter::once(first.to_ascii_lowercase())
+                .chain(id)
+                .collect::<String>();
+            seen.insert(id.clone()).then_some((id, n.as_str()))
+        })
+        .collect()
+}
+
+const AVAILABLE: &str = "@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *)";
+
+/// An extension of `ty` with one member per symbol, under `guard` (an
+/// `#if` condition) when given.
+fn symbol_extension(
+    guard: Option<&str>,
+    attrs: &str,
+    ty: &str,
+    syms: &[(String, &str)],
+    member: impl Fn(&str, &str) -> String,
+) -> String {
+    let mut s = String::new();
+    if let Some(g) = guard {
+        s += &format!("#if {g}\n");
+    }
+    s += &format!("{attrs}\nextension {ty} {{\n\n");
+    for (id, name) in syms {
+        s += &member(id, name);
+        s += "\n";
+    }
+    s += "}\n";
+    if guard.is_some() {
+        s += "#endif\n";
+    }
+    s
+}
+
+/// A platform image or colour member: `.init(resource:)` where the type has
+/// it, an empty value elsewhere.
+fn platform_member<'a>(
+    kind: &'a str,
+    ty: &'a str,
+    unless: &'a str,
+) -> impl Fn(&str, &str) -> String + 'a {
+    move |id: &str, name: &str| {
+        format!(
+            "    /// The \"{name}\" asset catalog {kind}.\n    static var {id}: {ty} {{\n#if {unless}\n        .init(resource: .{id})\n#else\n        .init()\n#endif\n    }}\n"
+        )
+    }
+}
+
+const THINNABLE_COLOR: &str = r#"@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *)
+@available(watchOS, unavailable)
+extension DeveloperToolsSupport.ColorResource {
+
+    private init?(thinnableName: Swift.String, bundle: Foundation.Bundle) {
+#if canImport(AppKit) && os(macOS)
+        if AppKit.NSColor(named: NSColor.Name(thinnableName), bundle: bundle) != nil {
+            self.init(name: thinnableName, bundle: bundle)
+        } else {
+            return nil
+        }
+#elseif canImport(UIKit) && !os(watchOS)
+        if UIKit.UIColor(named: thinnableName, in: bundle, compatibleWith: nil) != nil {
+            self.init(name: thinnableName, bundle: bundle)
+        } else {
+            return nil
+        }
+#else
+        return nil
+#endif
+    }
+
+}
+"#;
+
+const THINNABLE_IMAGE: &str = r#"@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *)
+@available(watchOS, unavailable)
+extension DeveloperToolsSupport.ImageResource {
+
+    private init?(thinnableName: Swift.String, bundle: Foundation.Bundle) {
+#if canImport(AppKit) && os(macOS)
+        if bundle.image(forResource: NSImage.Name(thinnableName)) != nil {
+            self.init(name: thinnableName, bundle: bundle)
+        } else {
+            return nil
+        }
+#elseif canImport(UIKit) && !os(watchOS)
+        if UIKit.UIImage(named: thinnableName, in: bundle, compatibleWith: nil) != nil {
+            self.init(name: thinnableName, bundle: bundle)
+        } else {
+            return nil
+        }
+#else
+        return nil
+#endif
+    }
+
+}
+"#;
+
+/// A failable `init?(thinnableResource:)` on a platform type.
+fn thinnable_platform(guard: &str, attrs: &str, ty: &str, res: &str, unless: &str) -> String {
+    format!(
+        "#if {guard}\n{attrs}\nextension {ty} {{\n\n    private convenience init?(thinnableResource: DeveloperToolsSupport.{res}?) {{\n#if {unless}\n        if let resource = thinnableResource {{\n            self.init(resource: resource)\n        }} else {{\n            return nil\n        }}\n#else\n        return nil\n#endif\n    }}\n\n}}\n#endif\n"
+    )
+}
+
+/// The Swift file `--generate-swift-asset-symbols` asks for, laid out as
+/// Xcode's: `ColorResource` and `ImageResource` constants for each colour
+/// and image and, with extensions on, members of the UIKit, AppKit and
+/// SwiftUI types too. Code for other platforms stays behind `#if`s, as in
+/// Xcode's file, so the same file builds wherever Xcode's would.
+pub fn swift_symbols(out: &Output, o: &SymbolOptions) -> String {
+    let colors = swift_identifiers(&out.colors, &o.skip);
+    let images = swift_identifiers(&out.images, &o.skip);
+    let mut s = String::from(
+        "import Foundation\n#if canImport(AppKit)\nimport AppKit\n#endif\n#if canImport(UIKit)\nimport UIKit\n#endif\n#if canImport(SwiftUI)\nimport SwiftUI\n#endif\n#if canImport(DeveloperToolsSupport)\nimport DeveloperToolsSupport\n#endif\n\n#if SWIFT_PACKAGE\nprivate let resourceBundle = Foundation.Bundle.module\n#else\nprivate class ResourceBundleClass {}\nprivate let resourceBundle = Foundation.Bundle(for: ResourceBundleClass.self)\n#endif\n",
+    );
+    let resource = |kind: &'static str, ty: &'static str| {
+        move |id: &str, name: &str| {
+            format!(
+                "    /// The \"{name}\" asset catalog {kind} resource.\n    static let {id} = DeveloperToolsSupport.{ty}(name: \"{name}\", bundle: resourceBundle)\n"
+            )
+        }
+    };
+    s += "\n// MARK: - Color Symbols -\n\n";
+    if !colors.is_empty() {
+        s += &symbol_extension(
+            None,
+            AVAILABLE,
+            "DeveloperToolsSupport.ColorResource",
+            &colors,
+            resource("color", "ColorResource"),
+        );
+        s += "\n";
+    }
+    s += "// MARK: - Image Symbols -\n\n";
+    if !images.is_empty() {
+        s += &symbol_extension(
+            None,
+            AVAILABLE,
+            "DeveloperToolsSupport.ImageResource",
+            &images,
+            resource("image", "ImageResource"),
+        );
+        s += "\n";
+    }
+    if !o.extensions {
+        return s;
+    }
+    let (appkit, uikit, swiftui) = (o.wants("AppKit"), o.wants("UIKit"), o.wants("SwiftUI"));
+    let appkit_attrs = "@available(macOS 14.0, *)\n@available(macCatalyst, unavailable)";
+    let uikit_attrs = "@available(iOS 17.0, tvOS 17.0, *)\n@available(watchOS, unavailable)";
+    let swiftui_color = |id: &str, name: &str| {
+        format!(
+            "    /// The \"{name}\" asset catalog color.\n    static var {id}: SwiftUI.Color {{ .init(.{id}) }}\n"
+        )
+    };
+    // Each section is its blocks, a blank line between and after them.
+    let section = |s: &mut String, title: &str, blocks: Vec<String>| {
+        *s += &format!("// MARK: - {title} -\n\n");
+        if !blocks.is_empty() {
+            *s += &blocks.join("\n");
+            *s += "\n";
+        }
+    };
+    let swiftui_group = |a: String, b: String| format!("#if canImport(SwiftUI)\n{a}\n{b}#endif\n");
+    let mut blocks = Vec::new();
+    if !colors.is_empty() {
+        if appkit {
+            blocks.push(symbol_extension(
+                Some("canImport(AppKit)"),
+                appkit_attrs,
+                "AppKit.NSColor",
+                &colors,
+                platform_member("color", "AppKit.NSColor", "!targetEnvironment(macCatalyst)"),
+            ));
+        }
+        if uikit {
+            blocks.push(symbol_extension(
+                Some("canImport(UIKit)"),
+                uikit_attrs,
+                "UIKit.UIColor",
+                &colors,
+                platform_member("color", "UIKit.UIColor", "!os(watchOS)"),
+            ));
+        }
+        if swiftui {
+            blocks.push(swiftui_group(
+                symbol_extension(None, AVAILABLE, "SwiftUI.Color", &colors, swiftui_color),
+                symbol_extension(
+                    None,
+                    AVAILABLE,
+                    "SwiftUI.ShapeStyle where Self == SwiftUI.Color",
+                    &colors,
+                    swiftui_color,
+                ),
+            ));
         }
     }
-    s += "#endif\n";
+    section(&mut s, "Color Symbol Extensions", blocks);
+    let mut blocks = Vec::new();
+    if !images.is_empty() {
+        if appkit {
+            blocks.push(symbol_extension(
+                Some("canImport(AppKit)"),
+                appkit_attrs,
+                "AppKit.NSImage",
+                &images,
+                platform_member("image", "AppKit.NSImage", "!targetEnvironment(macCatalyst)"),
+            ));
+        }
+        if uikit {
+            blocks.push(symbol_extension(
+                Some("canImport(UIKit)"),
+                uikit_attrs,
+                "UIKit.UIImage",
+                &images,
+                platform_member("image", "UIKit.UIImage", "!os(watchOS)"),
+            ));
+        }
+    }
+    section(&mut s, "Image Symbol Extensions", blocks);
+    let swiftui_thinnable = |ty: &str| {
+        format!(
+            "{AVAILABLE}\nextension {ty} {{\n\n    private init?(thinnableResource: DeveloperToolsSupport.ColorResource?) {{\n        if let resource = thinnableResource {{\n            self.init(resource)\n        }} else {{\n            return nil\n        }}\n    }}\n\n}}\n"
+        )
+    };
+    let mut blocks = vec![THINNABLE_COLOR.to_string()];
+    for (kind, image) in [("Color", false), ("Image", true)] {
+        if image {
+            blocks.push(THINNABLE_IMAGE.to_string());
+        }
+        let res = format!("{kind}Resource");
+        if appkit {
+            blocks.push(thinnable_platform(
+                "canImport(AppKit)",
+                appkit_attrs,
+                &format!("AppKit.NS{kind}"),
+                &res,
+                "!targetEnvironment(macCatalyst)",
+            ));
+        }
+        if uikit {
+            blocks.push(thinnable_platform(
+                "canImport(UIKit)",
+                uikit_attrs,
+                &format!("UIKit.UI{kind}"),
+                &res,
+                "!os(watchOS)",
+            ));
+        }
+        if swiftui && !image {
+            blocks.push(swiftui_group(
+                swiftui_thinnable("SwiftUI.Color"),
+                swiftui_thinnable("SwiftUI.ShapeStyle where Self == SwiftUI.Color"),
+            ));
+        }
+    }
+    section(&mut s, "Thinnable Asset Support", blocks);
     s
 }
 
@@ -528,10 +788,16 @@ mod tests {
             images: vec!["Icons/home_icon".into(), "1x".into()],
             ..Default::default()
         };
-        let swift = swift_symbols(&out);
-        assert!(swift.contains("static let accentColor = ColorResource(name: \"AccentColor\""));
-        assert!(swift.contains("static let brandBlue = ColorResource(name: \"brand-blue\""));
-        assert!(swift.contains("static let homeIcon = ImageResource(name: \"Icons/home_icon\""));
+        let swift = swift_symbols(&out, &SymbolOptions::default());
+        assert!(swift.contains(
+            "static let accentColor = DeveloperToolsSupport.ColorResource(name: \"AccentColor\""
+        ));
+        assert!(swift.contains(
+            "static let brandBlue = DeveloperToolsSupport.ColorResource(name: \"brand-blue\""
+        ));
+        assert!(swift.contains(
+            "static let homeIcon = DeveloperToolsSupport.ImageResource(name: \"Icons/home_icon\""
+        ));
         assert!(!swift.contains("\"1x\""));
         let objc = objc_symbols(&out);
         assert!(objc.contains("static NSString * const ACColorNameBrandBlue = @\"brand-blue\";"));
@@ -539,11 +805,50 @@ mod tests {
             objc.contains("static NSString * const ACImageNameHomeIcon = @\"Icons/home_icon\";")
         );
         assert_eq!(
-            swift_symbols(&Output::default())
+            swift_symbols(&Output::default(), &SymbolOptions::default())
                 .matches("extension")
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn asset_symbol_extensions() {
+        let out = Output {
+            colors: vec!["AccentColor".into(), "Brand".into()],
+            images: vec!["Logo".into()],
+            ..Default::default()
+        };
+        let all = swift_symbols(
+            &out,
+            &SymbolOptions {
+                extensions: true,
+                skip: vec!["AccentColor".into()],
+                frameworks: Vec::new(),
+            },
+        );
+        assert!(!all.contains("accentColor"));
+        for member in [
+            "static var brand: UIKit.UIColor {",
+            "static var brand: AppKit.NSColor {",
+            "static var brand: SwiftUI.Color { .init(.brand) }",
+            "extension SwiftUI.ShapeStyle where Self == SwiftUI.Color {",
+            "static var logo: UIKit.UIImage {",
+            "private convenience init?(thinnableResource: DeveloperToolsSupport.ImageResource?) {",
+        ] {
+            assert!(all.contains(member), "{member}");
+        }
+        let swiftui_only = swift_symbols(
+            &out,
+            &SymbolOptions {
+                extensions: true,
+                skip: Vec::new(),
+                frameworks: vec!["SwiftUI".into()],
+            },
+        );
+        assert!(swiftui_only.contains("static var brand: SwiftUI.Color"));
+        assert!(!swiftui_only.contains("UIKit.UIColor {"));
+        assert!(!swiftui_only.contains("AppKit.NSImage {"));
     }
 
     #[test]
