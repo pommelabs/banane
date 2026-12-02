@@ -1,0 +1,62 @@
+name: Windows
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Builds hello-objc to a signed .ipa on Windows with banane's built-in
+  # steps and LLVM for Windows, the same way the Linux conformance job does.
+  conformance:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/cerise
+          path: cerise
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/conformance
+          path: conformance
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Show the toolchain
+        run: |
+          git config --get core.symlinks || true
+          ls "/c/Program Files/LLVM/bin" | head -60
+          clang --version || true
+          which python3 python unzip zip sh || true
+          head -c 200 cerise/sdk/iPhoneOS.sdk/usr/lib/libSystem.tbd; echo
+      - name: Build and install banane
+        run: |
+          cargo build --release
+          export BANANE_HOME="$RUNNER_TEMP/banane"
+          echo "BANANE_HOME=$BANANE_HOME" >> "$GITHUB_ENV"
+          target/release/banane install-tools "$BANANE_HOME/bin"
+          echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
+          echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+          target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
+          target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+      - name: Build hello-objc
+        run: |
+          target/release/banane doctor || true
+          export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
+          # Git Bash on Windows has python but no python3.
+          command -v python3 || { mkdir -p "$RUNNER_TEMP/shim"; printf '#!/bin/sh\nexec python "$@"\n' > "$RUNNER_TEMP/shim/python3"; export PATH="$RUNNER_TEMP/shim:$PATH"; }
+          conformance/scripts/check-app.sh conformance/apps/hello-objc "$RUNNER_TEMP/out/hello-objc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-output
+          path: |
+            ${{ runner.temp }}/out/**/export/*.ipa
+            ${{ runner.temp }}/gaps.jsonl
+          if-no-files-found: ignore
