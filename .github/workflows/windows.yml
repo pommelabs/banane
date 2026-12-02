@@ -179,11 +179,12 @@ jobs:
           cp /c/msys64/ucrt64/bin/libcurl-4.dll /c/msys64/ucrt64/bin/libcurl.dll
       - name: Give script phases a /bin/sh
         run: |
-          # Swift Build runs script phases as `/bin/sh -c`, which Windows
-          # looks up as \bin\sh.exe on the build's drive. banane named sh
-          # passes them to Git's bash (crates/banane/src/tools/sh.rs).
+          # Swift Build runs script phases as `/bin/sh -c`, and llbuild hands
+          # that path to CreateProcess as is: \bin\sh, with no .exe, on the
+          # build's drive. banane named sh passes the script to Git's bash
+          # (crates/banane/src/tools/sh.rs).
           mkdir -p /d/bin
-          cp target/release/banane.exe /d/bin/sh.exe
+          cp target/release/banane.exe /d/bin/sh
           touch /d/bin/sh.log
       - name: Build conformance apps with Swift Build
         run: |
@@ -205,7 +206,3 @@ jobs:
           f=$(ls "$RUNNER_TEMP"/out/hello-deps/HelloDeps.xcarchive.intermediates/HelloDeps.build/Release-iphoneos/HelloDeps.build/Script-*.sh | head -1)
           head -5 "$f"
           cd conformance/apps/hello-deps
-          /d/bin/sh.exe -c "echo hi from banane sh" || echo "exit $?"
-          cmd //c '\bin\sh.exe -c "echo hi via cmd"' || echo "exit $?"
-          w=$(cygpath -w "$f")
-          /d/bin/sh.exe -c "$(printf '%q' "$w")" || echo "exit $?"

@@ -1,7 +1,8 @@
 //! `sh`: the shell for Run Script phases on Windows. Swift Build runs every
-//! script phase as `/bin/sh -c <script file>`, which Windows resolves to
-//! `\bin\sh.exe` on the current drive; a copy of banane there, named
-//! `sh.exe`, hands the script to Git for Windows' bash.
+//! script phase as `/bin/sh -c <script file>`, and llbuild passes that path
+//! to CreateProcess as the program: `\bin\sh`, with no `.exe`, on the
+//! current drive. A copy of banane there, named `sh`, hands the script to
+//! Git for Windows' bash.
 
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
