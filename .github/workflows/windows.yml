@@ -162,8 +162,10 @@ jobs:
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
           target/release/banane toolchain use-swift "$(dirname "$(dirname "$(command -v swiftc)")")"
           target/release/banane toolchain use-swift-build swift-build/.build/release
+          # clang and lld from LLVM for Windows: the Swift toolchain's
+          # llvm-ar and lld fail to write files here ("not supported").
+          target/release/banane toolchain use "C:\Program Files\LLVM\bin"
           target/release/banane doctor
-          ls "$(dirname "$(command -v swiftc)")" "/c/Program Files/LLVM/bin" | grep -i -E 'libtool|lipo|llvm-ar' || true
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
