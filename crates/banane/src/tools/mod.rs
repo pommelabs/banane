@@ -9,6 +9,7 @@ pub mod ibtool;
 pub mod ld;
 pub mod libtool;
 pub mod plutil;
+pub mod preview_macros;
 pub mod xcode_select;
 pub mod xcodebuild;
 pub mod xcrun;
@@ -61,8 +62,11 @@ pub(crate) fn print_version(tool: &str, xml: bool) -> anyhow::Result<()> {
 
 /// Tools only Swift Build runs, from banane's developer directory. They
 /// are not installed on PATH, where they would shadow the real ones.
-pub const INTERNAL_TOOLS: &[(&str, ToolMain)] =
-    &[("libtool", libtool::main), ("ld64.lld", ld::main)];
+pub const INTERNAL_TOOLS: &[(&str, ToolMain)] = &[
+    ("libtool", libtool::main),
+    ("ld64.lld", ld::main),
+    ("banane-preview-macros", preview_macros::main),
+];
 
 pub fn lookup(name: &str) -> Option<ToolMain> {
     TOOLS

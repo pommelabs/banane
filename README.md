@@ -15,6 +15,13 @@ work. Asset catalogs (images, colours, app icons) compile to `Assets.car`, and
 storyboards built from views, image views and labels with Auto Layout compile
 to nibs, which covers typical launch screens.
 
+Milestone 2 has started: Xcode's SwiftUI app template (conformance's
+`hello-swiftui`) builds with either engine against cerise's SwiftUI SDK.
+banane reads Xcode 16+ synchronized folders, expands `#Preview` with its own
+compiler plugin (`banane-preview-macros`, passed to swiftc as
+`-load-plugin-executable`), and writes `GeneratedAssetSymbols.swift` in
+Xcode's layout, including the UIKit, AppKit and SwiftUI extensions.
+
 With [Swift Build](https://github.com/swiftlang/swift-build) set up (below),
 banane builds the way Xcode does: Swift apps, CocoaPods workspaces and Swift
 package dependencies work, for devices and the simulator.

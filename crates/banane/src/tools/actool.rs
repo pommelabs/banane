@@ -54,6 +54,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     let mut swift_symbols: Option<PathBuf> = None;
     let mut objc_symbols: Option<PathBuf> = None;
     let mut symbol_index: Option<PathBuf> = None;
+    // actool makes the extensions unless told not to; Swift Build passes
+    // `--generate-swift-asset-symbol-extensions NO` when the setting is off.
+    let mut symbol_extensions = true;
+    let mut symbol_frameworks: Vec<String> = Vec::new();
     let xml = super::wants_xml(&args);
     if args.iter().any(|a| a == "--version") {
         super::print_version("actool", xml)?;
@@ -90,6 +94,8 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 "--generate-swift-asset-symbols" => swift_symbols = Some(v.into()),
                 "--generate-objc-asset-symbols" => objc_symbols = Some(v.into()),
                 "--generate-asset-symbol-index" => symbol_index = Some(v.into()),
+                "--generate-swift-asset-symbol-extensions" => symbol_extensions = v != "NO",
+                "--generate-asset-symbol-framework-support" => symbol_frameworks.push(v),
                 _ => {}
             }
         } else {
@@ -108,7 +114,17 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     }
     let out = compile(&o)?;
     for (path, text) in [
-        (&swift_symbols, crate::actool::swift_symbols(&out)),
+        (
+            &swift_symbols,
+            crate::actool::swift_symbols(
+                &out,
+                &crate::actool::SymbolOptions {
+                    extensions: symbol_extensions,
+                    skip: o.accent_color.iter().cloned().collect(),
+                    frameworks: symbol_frameworks,
+                },
+            ),
+        ),
         (&objc_symbols, crate::actool::objc_symbols(&out)),
     ] {
         if let Some(p) = path {
