@@ -344,6 +344,21 @@ pub struct Outcome {
 }
 
 pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
+    let mut tries = 0;
+    loop {
+        let (outcome, in_use) = build_once(dir, tc, r)?;
+        tries += 1;
+        // On Windows a file Swift Build replaces can still be open in a tool
+        // it started meanwhile (handles are inherited), and the write fails
+        // with a sharing violation. The step passes when run again.
+        if outcome.succeeded || !in_use || tries == 3 {
+            return Ok(outcome);
+        }
+        eprintln!("note: a file was in use; building again");
+    }
+}
+
+fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)> {
     let dev = prepare_developer_dir()?;
     std::fs::create_dir_all(r.derived_data)?;
     let pif_path = r.derived_data.join("banane.pif.json");
@@ -431,11 +446,18 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
         log.line(&line?);
     }
     let status = child.wait()?;
-    Ok(Outcome {
-        succeeded: status.success() && log.result.as_deref() == Some("ok"),
-        failed: log.failed,
-        failed_output: log.failed_output,
-    })
+    let in_use = log
+        .task_errors
+        .iter()
+        .any(|m| m.contains("Win32Error(code: 32)"));
+    Ok((
+        Outcome {
+            succeeded: status.success() && log.result.as_deref() == Some("ok"),
+            failed: log.failed,
+            failed_output: log.failed_output,
+        },
+        in_use,
+    ))
 }
 
 /// Turns Swift Build's JSON events into xcodebuild-style output.
