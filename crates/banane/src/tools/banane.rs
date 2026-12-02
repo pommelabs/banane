@@ -86,7 +86,12 @@ fn install_tools(dir: Option<PathBuf>) -> Result<u8> {
     let dir = dir.unwrap_or_else(|| env::home().join("bin"));
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let exe = std::env::current_exe().context("finding the banane executable")?;
-    for (name, _) in crate::tools::TOOLS {
+    let windows: &[_] = if cfg!(windows) {
+        crate::tools::WINDOWS_TOOLS
+    } else {
+        &[]
+    };
+    for (name, _) in crate::tools::TOOLS.iter().chain(windows) {
         let dest = dir.join(if cfg!(windows) {
             format!("{name}.exe")
         } else {
