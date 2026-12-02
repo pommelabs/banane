@@ -89,25 +89,6 @@ fn unix_path(key: &str, value: &str) -> Option<String> {
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::unix_path;
-
-    #[test]
-    fn paths_become_unix_paths() {
-        assert_eq!(
-            unix_path("SRCROOT", r"C:\dev\app\ios").as_deref(),
-            Some("/c/dev/app/ios")
-        );
-        assert_eq!(unix_path("X", r"D:/a b/c").as_deref(), Some("/d/a b/c"));
-        assert_eq!(unix_path("SystemRoot", r"C:\Windows"), None);
-        assert_eq!(unix_path("HEADER_SEARCH_PATHS", r"C:\a C:\b"), None);
-        assert_eq!(unix_path("X", r"C:\a;C:\b"), None);
-        assert_eq!(unix_path("ARCHS", "arm64"), None);
-        assert_eq!(unix_path("X", "C:"), None);
-    }
-}
-
 /// Git for Windows' bash, found from git on PATH (not System32's bash,
 /// which is WSL's).
 pub fn find() -> Option<PathBuf> {
@@ -125,4 +106,23 @@ pub fn find() -> Option<PathBuf> {
     }
     let default = PathBuf::from(r"C:\Program Files\Git\bin\bash.exe");
     default.is_file().then_some(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unix_path;
+
+    #[test]
+    fn paths_become_unix_paths() {
+        assert_eq!(
+            unix_path("SRCROOT", r"C:\dev\app\ios").as_deref(),
+            Some("/c/dev/app/ios")
+        );
+        assert_eq!(unix_path("X", r"D:/a b/c").as_deref(), Some("/d/a b/c"));
+        assert_eq!(unix_path("SystemRoot", r"C:\Windows"), None);
+        assert_eq!(unix_path("HEADER_SEARCH_PATHS", r"C:\a C:\b"), None);
+        assert_eq!(unix_path("X", r"C:\a;C:\b"), None);
+        assert_eq!(unix_path("ARCHS", "arm64"), None);
+        assert_eq!(unix_path("X", "C:"), None);
+    }
 }
