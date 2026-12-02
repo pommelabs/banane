@@ -95,7 +95,7 @@ impl Project {
                     .get_str("relativePath")
                     .ok_or_else(|| anyhow!("local package reference {id} has no relativePath"))?;
                 let path = self.dir.join(rel);
-                let path = std::fs::canonicalize(&path).unwrap_or(path);
+                let path = crate::pif::canonicalize(&path).unwrap_or(path);
                 Ok(PackageRef {
                     identity: identity(&path.to_string_lossy()),
                     source: PackageSource::Local { path },

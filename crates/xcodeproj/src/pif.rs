@@ -75,6 +75,21 @@ pub fn workspace(
     Ok(Json::Array(out))
 }
 
+/// `std::fs::canonicalize` without the `\\?\` prefix it adds on Windows.
+/// Swift Build runs tools in these directories, and clang then fails to
+/// tell `@executable_path/...` arguments from response files under them.
+pub fn canonicalize(p: &Path) -> std::io::Result<std::path::PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    if cfg!(windows) {
+        if let Some(rest) = c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return Ok(rest.into());
+            }
+        }
+    }
+    Ok(c)
+}
+
 /// Swift Build needs absolute paths.
 pub fn abs_path(p: &Path) -> String {
     let p = if p.is_absolute() {
@@ -86,8 +101,8 @@ pub fn abs_path(p: &Path) -> String {
     };
     // Canonicalize the part that exists (project.xcworkspace may not).
     let canon = match (p.parent(), p.file_name()) {
-        (Some(dir), Some(name)) => std::fs::canonicalize(dir).map(|d| d.join(name)),
-        _ => std::fs::canonicalize(&p),
+        (Some(dir), Some(name)) => canonicalize(dir).map(|d| d.join(name)),
+        _ => canonicalize(&p),
     };
     canon.unwrap_or(p).to_string_lossy().into_owned()
 }
