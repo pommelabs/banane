@@ -146,6 +146,8 @@ fn compiler_rt(args: &[String]) -> Result<Option<PathBuf>> {
     let status = Command::new(&tc.clang)
         // Swift Build on Windows starts tools without a usable stdin.
         .stdin(std::process::Stdio::null())
+        // Swift for Windows sets SDKROOT to its Windows SDK.
+        .env_remove("SDKROOT")
         .args(["-target", &target, "-O2", "-fPIC", "-c"])
         .arg(format!("-DBANANE_PLATFORM={number}"))
         .arg(&src)
@@ -156,20 +158,17 @@ fn compiler_rt(args: &[String]) -> Result<Option<PathBuf>> {
     if !status.success() {
         bail!("building banane's compiler runtime for {target} failed");
     }
-    let libtool = crate::tools::libtool::find()
-        .ok_or_else(|| anyhow!("building banane's compiler runtime needs llvm-libtool-darwin"))?;
     let staged = tmp.join("libbanane_rt.a");
-    let status = Command::new(&libtool)
-        // Swift Build on Windows starts tools without a usable stdin.
-        .stdin(std::process::Stdio::null())
-        .arg("-static")
-        .arg("-o")
-        .arg(&staged)
-        .arg(&obj)
-        .status()
-        .with_context(|| format!("running {}", libtool.display()))?;
-    if !status.success() {
-        bail!("llvm-libtool-darwin failed on banane's compiler runtime");
+    // banane's libtool, which falls back to llvm-ar without llvm-libtool-darwin.
+    let code = crate::tools::libtool::main(vec![
+        "libtool".into(),
+        "-static".into(),
+        "-o".into(),
+        staged.to_string_lossy().into_owned(),
+        obj.to_string_lossy().into_owned(),
+    ])?;
+    if code != 0 {
+        bail!("libtool failed on banane's compiler runtime");
     }
     // Rename into place, so parallel links never see half an archive.
     std::fs::rename(&staged, &lib)?;
