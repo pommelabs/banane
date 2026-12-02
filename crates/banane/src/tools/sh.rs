@@ -39,6 +39,8 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         }
     }
     let status = Command::new(&real)
+        // Swift Build on Windows starts tools without a usable stdin.
+        .stdin(std::process::Stdio::null())
         .args(&rest)
         .status()
         .with_context(|| format!("running {}", real.display()))?;
