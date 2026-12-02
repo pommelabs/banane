@@ -12,7 +12,11 @@ jobs:
   # Builds the conformance apps on Windows with banane's built-in steps and
   # the runner's LLVM for Windows, as the Linux conformance job does.
   conformance:
-    runs-on: windows-2022
+    # banane's own Windows machine (ci/windows-runner). Pull requests from
+    # forks run on GitHub's image instead, so outside code never runs on it,
+    # and setting the BANANE_WINDOWS_RUNNER variable to github-hosted sends
+    # every run there, for when the machine is down.
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || vars.BANANE_WINDOWS_RUNNER == 'github-hosted') && 'windows-2022' || fromJSON('["self-hosted", "banane-win"]') }}
     defaults:
       run:
         shell: bash
@@ -35,11 +39,16 @@ jobs:
       - name: Install Swift for Windows
         shell: pwsh
         run: |
-          $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
-          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\swift-installer.exe"
-          (Get-Item "$env:RUNNER_TEMP\swift-installer.exe").Length
-          $p = Start-Process -Wait -PassThru -FilePath "$env:RUNNER_TEMP\swift-installer.exe" -ArgumentList "/quiet","/norestart","/log","$env:RUNNER_TEMP\swift-install.log"
-          "installer exit code: $($p.ExitCode)"
+          # banane's own machine keeps the toolchain between runs.
+          if (Test-Path "$env:LOCALAPPDATA\Programs\Swift\Platforms\6.4.3") {
+            "Swift 6.4.3 is already installed"
+          } else {
+            $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
+            Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\swift-installer.exe"
+            (Get-Item "$env:RUNNER_TEMP\swift-installer.exe").Length
+            $p = Start-Process -Wait -PassThru -FilePath "$env:RUNNER_TEMP\swift-installer.exe" -ArgumentList "/quiet","/norestart","/log","$env:RUNNER_TEMP\swift-install.log"
+            "installer exit code: $($p.ExitCode)"
+          }
           Get-ChildItem -Recurse -Filter swiftc.exe -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\Programs", "C:\Program Files", "C:\Library" | Select-Object -First 3 -ExpandProperty FullName
       - name: Build and install banane
         run: |
@@ -101,7 +110,11 @@ jobs:
   # Builds swbuild, Swift Build's command-line tool, for Windows, then builds
   # the conformance apps through it, as Xcode would.
   swift-build:
-    runs-on: windows-2022
+    # banane's own Windows machine (ci/windows-runner). Pull requests from
+    # forks run on GitHub's image instead, so outside code never runs on it,
+    # and setting the BANANE_WINDOWS_RUNNER variable to github-hosted sends
+    # every run there, for when the machine is down.
+    runs-on: ${{ ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || vars.BANANE_WINDOWS_RUNNER == 'github-hosted') && 'windows-2022' || fromJSON('["self-hosted", "banane-win"]') }}
     timeout-minutes: 90
     defaults:
       run:
@@ -126,10 +139,14 @@ jobs:
       - name: Install Swift for Windows
         shell: pwsh
         run: |
-          $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
-          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\swift-installer.exe"
-          $p = Start-Process -Wait -PassThru -FilePath "$env:RUNNER_TEMP\swift-installer.exe" -ArgumentList "/quiet","/norestart"
-          "installer exit code: $($p.ExitCode)"
+          if (Test-Path "$env:LOCALAPPDATA\Programs\Swift\Platforms\6.4.3") {
+            "Swift 6.4.3 is already installed"
+          } else {
+            $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
+            Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\swift-installer.exe"
+            $p = Start-Process -Wait -PassThru -FilePath "$env:RUNNER_TEMP\swift-installer.exe" -ArgumentList "/quiet","/norestart"
+            "installer exit code: $($p.ExitCode)"
+          }
           # The installer sets PATH and SDKROOT for new sessions; pass them on.
           [Environment]::GetEnvironmentVariable("Path", "User").Split(";") | Where-Object { $_ -match "Swift" } | Add-Content $env:GITHUB_PATH
           "SDKROOT=$([Environment]::GetEnvironmentVariable('SDKROOT', 'User'))" | Add-Content $env:GITHUB_ENV
@@ -171,7 +188,7 @@ jobs:
           target/release/banane doctor
       - name: Install CocoaPods
         run: |
-          gem install cocoapods --no-document
+          gem list -i cocoapods || gem install cocoapods --no-document
           # CocoaPods downloads specs with libcurl, which Ruby for Windows
           # lacks; MSYS2 (Ruby's devkit) has it.
           # Ruby's FFI looks for "libcurl.dll"; MSYS2 names it libcurl-4.dll.
@@ -182,9 +199,12 @@ jobs:
           # Swift Build runs script phases as `/bin/sh -c`, and llbuild hands
           # that path to CreateProcess as is: \bin\sh, with no .exe, on the
           # build's drive. banane named sh passes the script to Git's bash
-          # (crates/banane/src/tools/sh.rs).
-          mkdir -p /d/bin
-          cp target/release/banane.exe /d/bin/sh
+          # (crates/banane/src/tools/sh.rs). GitHub's image builds on D:,
+          # banane's own machine on C:.
+          drive=$(pwd -W | cut -c1 | tr 'A-Z' 'a-z')
+          mkdir -p "/$drive/bin"
+          # Development builds may be running the copy already there.
+          cp target/release/banane.exe "/$drive/bin/sh" || cmp target/release/banane.exe "/$drive/bin/sh" || echo "kept the existing /$drive/bin/sh"
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
