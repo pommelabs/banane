@@ -207,7 +207,12 @@ fn add_platform(platforms: &Path, sdk: &Sdk) -> Result<()> {
     let sdks = p.join("Developer/SDKs");
     std::fs::create_dir_all(&sdks)?;
     symlink(&info, &p.join("Info.plist"))?;
-    symlink(&sdk_dir, &sdks.join(format!("{stem}{}.sdk", sdk.version)))?;
+    // Xcode also has a versioned name for each SDK. Where symlinks become
+    // copies (Windows), Swift Build would see the copy as a second SDK with
+    // the same name and refuse both, so it gets only the plain one there.
+    if cfg!(unix) {
+        symlink(&sdk_dir, &sdks.join(format!("{stem}{}.sdk", sdk.version)))?;
+    }
     symlink(&sdk_dir, &sdks.join(format!("{stem}.sdk")))?;
     Ok(())
 }
