@@ -11,6 +11,7 @@ pub mod ld;
 pub mod libtool;
 pub mod plutil;
 pub mod preview_macros;
+pub mod sh;
 pub mod xcode_select;
 pub mod xcodebuild;
 pub mod xcrun;
@@ -75,6 +76,7 @@ pub const INTERNAL_TOOLS: &[(&str, ToolMain)] = &[
     ("libtool", libtool::main),
     ("ld64.lld", ld::main),
     ("cmd", cmd::main),
+    ("banane-sh", sh::main),
     ("banane-preview-macros", preview_macros::main),
 ];
 

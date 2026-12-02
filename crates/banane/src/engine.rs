@@ -226,6 +226,8 @@ fn prepare_developer_dir() -> Result<PathBuf> {
     if cfg!(windows) {
         // Swift Build's touch step, through ComSpec (see tools/cmd.rs).
         symlink(&exe, &bin.join(self::exe("cmd")))?;
+        // Run Script phases' shell (see tools/sh.rs).
+        symlink(&exe, &bin.join(self::exe("banane-sh")))?;
     }
     preview_plugin_at(&exe, &bin)?;
     // otool, nm, lipo and the other cctools, which banane runs as LLVM's.
@@ -311,11 +313,37 @@ pub struct Outcome {
     pub failed_output: Vec<(String, String)>,
 }
 
+/// Points every script phase's `shellPath` that names a Unix path at `sh`.
+fn windows_shell(v: &mut Value, sh: &str) {
+    match v {
+        Value::Object(m) => {
+            if let Some(Value::String(p)) = m.get("shellPath") {
+                if p.starts_with('/') {
+                    m.insert("shellPath".into(), sh.into());
+                }
+            }
+            for (_, x) in m.iter_mut() {
+                windows_shell(x, sh);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| windows_shell(x, sh)),
+        _ => {}
+    }
+}
+
 pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
     let dev = prepare_developer_dir()?;
     std::fs::create_dir_all(r.derived_data)?;
     let pif_path = r.derived_data.join("banane.pif.json");
-    std::fs::write(&pif_path, serde_json::to_vec(r.pif)?)?;
+    if cfg!(windows) {
+        // Scripts name a Unix shell (/bin/sh), which Windows lacks.
+        let mut pif = r.pif.clone();
+        let sh = dev.join("usr/bin").join(exe("banane-sh"));
+        windows_shell(&mut pif, &sh.to_string_lossy());
+        std::fs::write(&pif_path, serde_json::to_vec(&pif)?)?;
+    } else {
+        std::fs::write(&pif_path, serde_json::to_vec(r.pif)?)?;
+    }
 
     let mut table = serde_json::Map::new();
     for (k, v) in fixed_overrides(&dev, tc)? {
@@ -373,6 +401,12 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
                 cmd.env("ComSpec", dev.join("usr/bin").join(exe("cmd")));
             } else if upper != "PATH" {
                 cmd.env(k, v);
+            }
+        }
+        if std::env::var_os("BANANE_REAL_SH").is_none() {
+            // Found now, while PATH is still there.
+            if let Some(sh) = crate::tools::sh::find() {
+                cmd.env("BANANE_REAL_SH", sh);
             }
         }
     }
