@@ -9,8 +9,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Builds hello-objc to a signed .ipa on Windows with banane's built-in
-  # steps and LLVM for Windows, the same way the Linux conformance job does.
+  # Builds the conformance apps on Windows with banane's built-in steps and
+  # the runner's LLVM for Windows, as the Linux conformance job does.
   conformance:
     runs-on: windows-2022
     defaults:
@@ -31,11 +31,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Show the toolchain
         run: |
-          git config --get core.symlinks || true
-          ls "/c/Program Files/LLVM/bin" | head -60
-          clang --version || true
-          which python3 python unzip zip sh || true
-          head -c 200 cerise/sdk/iPhoneOS.sdk/usr/lib/libSystem.tbd; echo
+          clang --version
+          ls "/c/Program Files/LLVM/bin" | grep -E 'lld|lipo|libtool' || true
       - name: Build and install banane
         run: |
           cargo build --release
@@ -46,13 +43,33 @@ jobs:
           echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
-      - name: Build hello-objc
+      - name: Build conformance apps
         run: |
-          target/release/banane doctor || true
+          target/release/banane doctor
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
-          # Git Bash on Windows has python but no python3.
-          command -v python3 || { mkdir -p "$RUNNER_TEMP/shim"; printf '#!/bin/sh\nexec python "$@"\n' > "$RUNNER_TEMP/shim/python3"; export PATH="$RUNNER_TEMP/shim:$PATH"; }
-          conformance/scripts/check-app.sh conformance/apps/hello-objc "$RUNNER_TEMP/out/hello-objc"
+          status=0
+          for app in conformance/apps/*/; do
+            # Apps that need Swift Build (workspaces, Swift packages) can't
+            # build with banane's built-in steps, which is all this job sets up.
+            if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
+              echo "SKIP: $(basename "$app") requires Swift Build"; continue
+            fi
+            conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+          done
+          if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
+          exit $status
+      - name: Build conformance apps for the simulator
+        run: |
+          mkdir -p "$RUNNER_TEMP/sim"
+          for app in conformance/apps/*/; do
+            if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
+              echo "SKIP: $(basename "$app") requires Swift Build"; continue
+            fi
+            name=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['scheme'])" "$app/app.json")
+            (cd "$app" && xcodebuild -scheme "$name" -destination 'generic/platform=iOS Simulator' \
+              -configuration Debug -derivedDataPath "$RUNNER_TEMP/sim-dd/$name" build)
+            ls -R "$RUNNER_TEMP/sim-dd/$name/Build/Products/Debug-iphonesimulator/$name.app"
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
