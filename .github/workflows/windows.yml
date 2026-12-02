@@ -69,7 +69,10 @@ jobs:
             if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Swift Build"; continue
             fi
-            conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+            # Only CocoaPods needs MSYS2's DLLs; keep them out of the other
+            # apps' PATH so they cannot shadow the toolchain.
+            if [ "$(basename "$app")" = hello-deps ]; then p="$PATH:/c/msys64/ucrt64/bin"; else p="$PATH"; fi
+            PATH="$p" conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
@@ -94,3 +97,103 @@ jobs:
             ${{ runner.temp }}/gaps.jsonl
             ${{ runner.temp }}/swift-install.log
           if-no-files-found: ignore
+
+  # Builds swbuild, Swift Build's command-line tool, for Windows, then builds
+  # the conformance apps through it, as Xcode would.
+  swift-build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/cerise
+          path: cerise
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/conformance
+          path: conformance
+      - uses: actions/checkout@v4
+        with:
+          repository: swiftlang/swift-build
+          ref: swift-6.4.3-RELEASE
+          path: swift-build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Swift for Windows
+        shell: pwsh
+        run: |
+          $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
+          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\swift-installer.exe"
+          $p = Start-Process -Wait -PassThru -FilePath "$env:RUNNER_TEMP\swift-installer.exe" -ArgumentList "/quiet","/norestart"
+          "installer exit code: $($p.ExitCode)"
+          # The installer sets PATH and SDKROOT for new sessions; pass them on.
+          [Environment]::GetEnvironmentVariable("Path", "User").Split(";") | Where-Object { $_ -match "Swift" } | Add-Content $env:GITHUB_PATH
+          "SDKROOT=$([Environment]::GetEnvironmentVariable('SDKROOT', 'User'))" | Add-Content $env:GITHUB_ENV
+          Get-Content $env:GITHUB_PATH
+      - uses: actions/cache/restore@v4
+        id: swbuild-cache
+        with:
+          path: swift-build/.build
+          key: swbuild-windows-swift-6.4.3-RELEASE
+      - name: Build swbuild
+        if: steps.swbuild-cache.outputs.cache-hit != 'true'
+        working-directory: swift-build
+        run: |
+          swift --version
+          # lld-link sometimes fails with "not supported" while linking in
+          # parallel; a second run picks up where the first stopped.
+          swift build -c release --product swbuild || swift build -c release --product swbuild
+      # Saved as soon as swbuild builds, so a later failing step keeps it.
+      - uses: actions/cache/save@v4
+        if: steps.swbuild-cache.outputs.cache-hit != 'true'
+        with:
+          path: swift-build/.build
+          key: swbuild-windows-swift-6.4.3-RELEASE
+      - name: Build and install banane
+        run: |
+          cargo build --release
+          export BANANE_HOME="$RUNNER_TEMP/banane"
+          echo "BANANE_HOME=$BANANE_HOME" >> "$GITHUB_ENV"
+          target/release/banane install-tools "$BANANE_HOME/bin"
+          echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
+          echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+          target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
+          target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+          target/release/banane toolchain use-swift "$(dirname "$(dirname "$(command -v swiftc)")")"
+          target/release/banane toolchain use-swift-build swift-build/.build/release
+          # clang and lld from LLVM for Windows: the Swift toolchain's
+          # llvm-ar and lld fail to write files here ("not supported").
+          target/release/banane toolchain use "C:\Program Files\LLVM"
+          target/release/banane doctor
+      - name: Install CocoaPods
+        run: |
+          gem install cocoapods --no-document
+          # CocoaPods downloads specs with libcurl, which Ruby for Windows
+          # lacks; MSYS2 (Ruby's devkit) has it.
+          # Ruby's FFI looks for "libcurl.dll"; MSYS2 names it libcurl-4.dll.
+          /c/msys64/usr/bin/bash.exe -lc 'pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-curl'
+          cp /c/msys64/ucrt64/bin/libcurl-4.dll /c/msys64/ucrt64/bin/libcurl.dll
+      - name: Give script phases a /bin/sh
+        run: |
+          # Swift Build runs script phases as `/bin/sh -c`, and llbuild hands
+          # that path to CreateProcess as is: \bin\sh, with no .exe, on the
+          # build's drive. banane named sh passes the script to Git's bash
+          # (crates/banane/src/tools/sh.rs).
+          mkdir -p /d/bin
+          cp target/release/banane.exe /d/bin/sh
+      - name: Build conformance apps with Swift Build
+        run: |
+          export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
+          status=0
+          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift conformance/apps/hello-deps; do
+            # Only CocoaPods needs MSYS2's DLLs; keep them out of the other
+            # apps' PATH so they cannot shadow the toolchain.
+            if [ "$(basename "$app")" = hello-deps ]; then p="$PATH:/c/msys64/ucrt64/bin"; else p="$PATH"; fi
+            PATH="$p" conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+          done
+          if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
+          exit $status

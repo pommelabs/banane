@@ -54,7 +54,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 let mut cfg = env::load_config();
                 let dir = env::canonicalize(dir)
                     .with_context(|| format!("{dir} does not exist"))?;
-                if !dir.join("swbuild").is_file() {
+                if !dir.join(crate::engine::exe("swbuild")).is_file() {
                     bail!("{} has no swbuild", dir.display());
                 }
                 cfg["swift_build"] = json!(dir.to_string_lossy());
@@ -161,7 +161,10 @@ fn toolchain_show() -> Result<u8> {
         None => println!("swiftc: not found (needed only for Swift sources)"),
     }
     match crate::engine::swift_build_dir() {
-        Some(d) => println!("engine: Swift Build ({})", d.join("swbuild").display()),
+        Some(d) => println!(
+            "engine: Swift Build ({})",
+            d.join(crate::engine::exe("swbuild")).display()
+        ),
         None => println!("engine: banane's own build steps"),
     }
     Ok(0)

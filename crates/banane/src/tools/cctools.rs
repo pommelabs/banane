@@ -30,6 +30,8 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     let tool = crate::env::llvm_tool(llvm)
         .ok_or_else(|| anyhow!("{name} needs {llvm} (part of LLVM), which was not found"))?;
     let status = Command::new(&tool)
+        // Swift Build on Windows starts tools without a usable stdin.
+        .stdin(std::process::Stdio::null())
         .args(&args[1..])
         .status()
         .with_context(|| format!("running {}", tool.display()))?;

@@ -60,7 +60,7 @@ pub fn resolve(
         .swiftc
         .as_ref()
         .and_then(|s| s.parent())
-        .map(|d| d.join("swift-build"))
+        .map(|d| d.join(crate::engine::exe("swift-build")))
         .filter(|p| p.is_file())
         .ok_or_else(|| anyhow!("Swift packages need a Swift toolchain with swift-build (banane toolchain use-swift DIR)"))?;
     let pif_path = source_packages.join("manifest.pif");

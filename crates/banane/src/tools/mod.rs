@@ -4,12 +4,14 @@
 pub mod actool;
 pub mod banane;
 pub mod cctools;
+pub mod cmd;
 pub mod codesign;
 pub mod ibtool;
 pub mod ld;
 pub mod libtool;
 pub mod plutil;
 pub mod preview_macros;
+pub mod sh;
 pub mod xcode_select;
 pub mod xcodebuild;
 pub mod xcrun;
@@ -49,6 +51,14 @@ pub(crate) fn print_version(tool: &str, xml: bool) -> anyhow::Result<()> {
         details.insert("bundle-version".into(), v.into());
         details.insert("short-bundle-version".into(), v.into());
         let mut top = plist::Dictionary::new();
+        // Swift Build looks for the key under the name it ran the tool by,
+        // which on Windows ends in .exe.
+        if cfg!(windows) {
+            top.insert(
+                format!("com.apple.{tool}.exe.version"),
+                details.clone().into(),
+            );
+        }
         top.insert(format!("com.apple.{tool}.version"), details.into());
         plist::Value::Dictionary(top).to_writer_xml(std::io::stdout())?;
         println!();
@@ -65,6 +75,9 @@ pub(crate) fn print_version(tool: &str, xml: bool) -> anyhow::Result<()> {
 pub const INTERNAL_TOOLS: &[(&str, ToolMain)] = &[
     ("libtool", libtool::main),
     ("ld64.lld", ld::main),
+    ("cmd", cmd::main),
+    // Swift Build runs script phases as `/bin/sh -c`; see tools/sh.rs.
+    ("sh", sh::main),
     ("banane-preview-macros", preview_macros::main),
 ];
 
