@@ -125,3 +125,12 @@ pub(crate) fn dependency_info(
     }
     d
 }
+
+/// A child's exit status as ours. A Windows crash (an NTSTATUS such as
+/// 0xC000001D) or a Unix signal is a failure, not the low byte of the code.
+pub fn exit_code(status: std::process::ExitStatus) -> u8 {
+    match status.code() {
+        Some(c) if (0..=255).contains(&c) => c as u8,
+        _ => 1,
+    }
+}

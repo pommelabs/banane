@@ -96,8 +96,15 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             rest.insert(0, "-nostdlib".into());
         }
     }
+    // The Swift toolchain for Windows is an assertions build, and its
+    // dsymutil's classic linker trips one on Flutter's DWARF (exiting
+    // with a crash after writing an empty dSYM); the parallel linker
+    // handles it.
+    if cfg!(windows) && tool == "dsymutil" && !rest.iter().any(|a| a.starts_with("--linker")) {
+        rest.splice(0..0, ["--linker".to_string(), "parallel".to_string()]);
+    }
     let status = cmd.args(&rest).status()?;
-    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+    Ok(crate::tools::exit_code(status))
 }
 
 /// Finds a tool: banane's own tools, then the toolchain, then PATH.

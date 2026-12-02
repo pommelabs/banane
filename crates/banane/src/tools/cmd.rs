@@ -77,7 +77,7 @@ fn forward(args: &[String]) -> Result<u8> {
     let status = cmd
         .status()
         .with_context(|| format!("running {}", real.display()))?;
-    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+    Ok(crate::tools::exit_code(status))
 }
 
 /// This process's command line after the program name, as Windows gave it.

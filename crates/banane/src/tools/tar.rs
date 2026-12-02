@@ -24,7 +24,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             replace_links(&dir)?;
         }
     }
-    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+    Ok(crate::tools::exit_code(status))
 }
 
 fn real_tar() -> Option<PathBuf> {
