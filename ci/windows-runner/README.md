@@ -9,7 +9,7 @@ happens. It is a Lightsail instance, `banane-win`, in the Pomme AWS account
 
 `bootstrap.ps1` installs what GitHub's `windows-2022` image gives the
 Windows jobs: Visual Studio 2022 Build Tools (C++ and the Windows SDK), Git
-for Windows, LLVM 20, Python 3.11 (also as `python3`), Node LTS, Ruby, MSYS2
+for Windows, PowerShell 7, LLVM 20, Python 3.11 (also as `python3`), Node LTS, Ruby, MSYS2
 in `C:\msys64` with libcurl, and Rust in `C:\rust`, shared by everyone. Swift
 6.4.3 installs per user: the bootstrap installs it for SYSTEM, and the
 workflow installs it for the runner the first time it runs.

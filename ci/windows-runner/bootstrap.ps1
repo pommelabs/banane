@@ -125,7 +125,9 @@ if (-not (Test-Path 'C:\Program Files\LLVM\bin\clang.exe')) {
 }
 Add-MachinePath 'C:\Program Files\LLVM\bin'
 
-Step 'Python, Node, Ruby, MSYS2'
+Step 'PowerShell 7, Python, Node, Ruby, MSYS2'
+# Workflow steps with `shell: pwsh` need PowerShell 7.
+Install-Choco powershell-core --install-arguments='"ADD_PATH=1"'
 Install-Choco python311 --params "/InstallDir:C:\Python311"
 # The workflow calls python3; Windows only has a Store stub by that name.
 Copy-Item -Force C:\Python311\python.exe C:\Python311\python3.exe
