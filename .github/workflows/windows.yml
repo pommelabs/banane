@@ -204,7 +204,7 @@ jobs:
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
           status=0
-          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift conformance/apps/hello-deps conformance/apps/hello-rn; do
+          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift conformance/apps/hello-deps conformance/apps/hello-rn conformance/apps/hello-rn-query; do
             # Only CocoaPods needs MSYS2's DLLs; keep them out of the other
             # apps' PATH so they cannot shadow the toolchain.
             if [ "$(basename "$app")" = hello-deps ]; then p="$PATH:/c/msys64/ucrt64/bin"; else p="$PATH"; fi
