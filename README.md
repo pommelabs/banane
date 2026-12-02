@@ -22,6 +22,10 @@ compiler plugin (`banane-preview-macros`, passed to swiftc as
 `-load-plugin-executable`), and writes `GeneratedAssetSymbols.swift` in
 Xcode's layout, including the UIKit, AppKit and SwiftUI extensions.
 
+Milestone 3 has started: Flutter's app template without plugins (conformance's
+`hello-flutter`) builds on Linux, as a release `.ipa` and for the simulator.
+See [Flutter](#flutter).
+
 With [Swift Build](https://github.com/swiftlang/swift-build) set up (below),
 banane builds the way Xcode does: Swift apps, CocoaPods workspaces and Swift
 package dependencies work, for devices and the simulator.
@@ -29,8 +33,8 @@ package dependencies work, for devices and the simulator.
 Not yet supported (reported as gaps): xibs, other storyboard elements
 (buttons, stack views, navigation controllers, segues and so on), dark-mode
 and other appearance variants in asset catalogs, vector (PDF/SVG) images, and
-localized resources. Without Swift Build, banane's built-in steps also lack
-Swift packages and multi-project workspaces.
+localized strings (localized storyboards work). Without Swift Build, banane's
+built-in steps also lack Swift packages and multi-project workspaces.
 
 ## Install
 
@@ -63,6 +67,26 @@ Swift packages are resolved with the toolchain's `swift build` into
 DerivedData. CocoaPods works as on a Mac: run `pod install`, then build the
 workspace. banane also needs `llvm-libtool-darwin` and `llvm-lipo` (both in
 LLVM) for static libraries and simulator builds.
+
+### Flutter
+
+Flutter apps build with `xcodebuild` as on a Mac, after `flutter pub get`
+(which writes `ios/Flutter/Generated.xcconfig`). Debug builds need nothing
+else. Release builds compile Dart ahead of time with Flutter's
+`gen_snapshot`, which Flutter ships for macOS only;
+`scripts/flutter-gen-snapshot.sh` builds one for Linux from the Dart revision
+your Flutter SDK pins, and installs it into Flutter's artifact cache (it takes
+10 to 20 minutes and about 8 GB of disk, once per Flutter version):
+
+```sh
+scripts/flutter-gen-snapshot.sh            # uses the flutter on PATH
+cd my_app && flutter pub get
+xcodebuild -project ios/Runner.xcodeproj -scheme Runner -configuration Release \
+  -archivePath build/Runner.xcarchive archive
+```
+
+Flutter's scripts need `rsync`. Apps with plugins (CocoaPods or Flutter's
+Swift Package Manager integration) and Windows hosts aren't covered yet.
 
 React Native's bundle phase runs the Hermes compiler from the macOS folder
 by default. Point it at the Linux build that `hermes-compiler` also ships,

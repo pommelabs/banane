@@ -14,7 +14,7 @@ use build_gaps::{Gap, Kind};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use xcodeproj::{expand, settings::split_list, BuildPhase, Project, Settings, Target};
+use xcodeproj::{expand, settings::split_list, BuildPhase, FileRef, Project, Settings, Target};
 
 const TOOL: &str = "xcodebuild";
 const APP_PRODUCT: &str = "com.apple.product-type.application";
@@ -753,6 +753,15 @@ fn defaults(
         "$(WRAPPER_NAME)".into(),
     );
     put("INFOPLIST_PATH", "$(WRAPPER_NAME)/Info.plist".into());
+    put(
+        "FRAMEWORKS_FOLDER_PATH",
+        "$(WRAPPER_NAME)/Frameworks".into(),
+    );
+    put("PLUGINS_FOLDER_PATH", "$(WRAPPER_NAME)/PlugIns".into());
+    put(
+        "SHARED_FRAMEWORKS_FOLDER_PATH",
+        "$(WRAPPER_NAME)/SharedFrameworks".into(),
+    );
     put("TARGET_BUILD_DIR", "$(CONFIGURATION_BUILD_DIR)".into());
     put(
         "CODESIGNING_FOLDER_PATH",
@@ -901,7 +910,20 @@ impl<'a> Builder<'a> {
         let mut uses_cxx = false;
         let header_dirs = self.header_dirs();
 
-        // Swift first: Objective-C sources may import the generated
+        // Script phases before the first Sources phase run first, as in
+        // Xcode: they may produce what the sources need (Flutter's "Run
+        // Script" copies Flutter.framework into the built products).
+        let first_sources = phases
+            .iter()
+            .position(|p| p.isa == "PBXSourcesBuildPhase")
+            .unwrap_or(phases.len());
+        for phase in &phases[..first_sources] {
+            if phase.isa == "PBXShellScriptBuildPhase" {
+                self.run_script(phase, s)?;
+            }
+        }
+
+        // Swift next: Objective-C sources may import the generated
         // <Module>-Swift.h.
         let mut swift_files: Vec<PathBuf> = phases
             .iter()
@@ -922,8 +944,9 @@ impl<'a> Builder<'a> {
             }
         }
 
-        for phase in &phases {
+        for (i, phase) in phases.iter().enumerate() {
             match phase.isa.as_str() {
+                "PBXShellScriptBuildPhase" if i < first_sources => {} // run above
                 "PBXSourcesBuildPhase" => {
                     for f in &phase.files {
                         let ext = f
@@ -1111,6 +1134,8 @@ impl<'a> Builder<'a> {
         for d in s.list("HEADER_SEARCH_PATHS") {
             args.push(format!("-I{}", d.trim_end_matches("/**")));
         }
+        // Xcode always searches the built products for frameworks.
+        args.push(format!("-F{}", s.get("BUILT_PRODUCTS_DIR")));
         for d in s.list("FRAMEWORK_SEARCH_PATHS") {
             args.push(format!("-F{}", d.trim_end_matches("/**")));
         }
@@ -1335,6 +1360,8 @@ impl<'a> Builder<'a> {
         for d in s.list("SWIFT_INCLUDE_PATHS") {
             args.push(format!("-I{}", d.trim_end_matches("/**")));
         }
+        // Xcode always searches the built products for frameworks.
+        args.push(format!("-F{}", s.get("BUILT_PRODUCTS_DIR")));
         for d in s.list("FRAMEWORK_SEARCH_PATHS") {
             args.push(format!("-F{}", d.trim_end_matches("/**")));
         }
@@ -1422,6 +1449,8 @@ impl<'a> Builder<'a> {
         for d in s.list("LIBRARY_SEARCH_PATHS") {
             args.push(format!("-L{}", d.trim_end_matches("/**")));
         }
+        // Xcode always searches the built products for frameworks.
+        args.push(format!("-F{}", s.get("BUILT_PRODUCTS_DIR")));
         for d in s.list("FRAMEWORK_SEARCH_PATHS") {
             args.push(format!("-F{}", d.trim_end_matches("/**")));
         }
@@ -1669,11 +1698,7 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
             if f.isa == "PBXVariantGroup" {
-                self.unsupported(
-                    "copy-resources",
-                    "localized resources",
-                    &format!("copying localized resource {}", f.path.display()),
-                );
+                self.copy_localized(f, s, app)?;
                 continue;
             }
             let name = f
@@ -1688,6 +1713,49 @@ impl<'a> Builder<'a> {
             ));
             copy_recursive(&f.path, &dest)
                 .with_context(|| format!("copying resource {}", f.path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Copies or compiles each localization of a localized resource (a
+    /// variant group) into its `<region>.lproj` folder in the bundle.
+    fn copy_localized(&mut self, f: &FileRef, s: &Settings, app: &Path) -> Result<()> {
+        for v in &f.variants {
+            let region = v
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|n| n.ends_with(".lproj"));
+            let Some(region) = region else {
+                self.unsupported(
+                    "copy-resources",
+                    "localized resource outside an .lproj folder",
+                    &format!("copying localized resource {}", v.display()),
+                );
+                continue;
+            };
+            let dest = app.join(region);
+            std::fs::create_dir_all(&dest)?;
+            match v.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                "storyboard" => self.compile_storyboard(v, s, &dest)?,
+                "xib" | "strings" | "stringsdict" | "xcstrings" => self.unsupported(
+                    "copy-resources",
+                    "localized strings and xibs",
+                    &format!("compiling localized resource {}", v.display()),
+                ),
+                _ => {
+                    let name = v
+                        .file_name()
+                        .ok_or_else(|| anyhow!("resource without a name"))?;
+                    self.log(format!(
+                        "CpResource {} {}",
+                        v.display(),
+                        dest.join(name).display()
+                    ));
+                    std::fs::copy(v, dest.join(name))
+                        .with_context(|| format!("copying resource {}", v.display()))?;
+                }
+            }
         }
         Ok(())
     }
@@ -1710,6 +1778,14 @@ impl<'a> Builder<'a> {
             "Script-{}.sh",
             name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
         ));
+        // On macOS, /bin/sh is bash, and scripts rely on it (Flutter's
+        // xcode_backend.sh uses `set -o pipefail`). Where /bin/sh is another
+        // shell, such as dash on Debian and Ubuntu, use bash instead, for the
+        // phase and for `/bin/sh` commands in it.
+        let (shell, script) = match bash_for_sh(&shell) {
+            Some(bash) => (bash.clone(), sh_to_bash(&script, &bash)),
+            None => (shell, script),
+        };
         std::fs::write(&file, format!("#!{shell}\n{script}"))?;
         // Use the named shell if it exists here, else fall back to sh from PATH.
         let program = if Path::new(&shell).exists() {
@@ -2197,4 +2273,58 @@ fn is_executable(p: &Path) -> bool {
 fn is_executable(p: &Path) -> bool {
     // The app executable is the only file that needs the bit; it has no extension.
     p.extension().is_none()
+}
+
+/// bash, when `shell` is `/bin/sh` and this system's /bin/sh is not bash.
+fn bash_for_sh(shell: &str) -> Option<String> {
+    if shell != "/bin/sh" || cfg!(windows) {
+        return None;
+    }
+    let target = std::fs::canonicalize("/bin/sh").ok()?;
+    if target.file_name().is_some_and(|n| n == "bash") {
+        return None;
+    }
+    ["/bin/bash", "/usr/bin/bash"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .map(str::to_string)
+}
+
+/// Replaces `/bin/sh` where it is run as a command in `script` with `bash`.
+fn sh_to_bash(script: &str, bash: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut rest = script;
+    while let Some(i) = rest.find("/bin/sh") {
+        let before = rest[..i].chars().last().or_else(|| out.chars().last());
+        let after = rest[i + 7..].chars().next();
+        let starts = before.is_none_or(|c| c.is_whitespace() || ";&|(`\"'".contains(c));
+        let ends = after.is_none_or(|c| c.is_whitespace() || ";&|)`\"'".contains(c));
+        out.push_str(&rest[..i]);
+        out.push_str(if starts && ends { bash } else { "/bin/sh" });
+        rest = &rest[i + 7..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod sh_tests {
+    use super::sh_to_bash;
+
+    #[test]
+    fn replaces_sh_commands_only() {
+        let b = "/usr/bin/bash";
+        assert_eq!(
+            sh_to_bash("/bin/sh \"$FLUTTER_ROOT/x.sh\" build", b),
+            "/usr/bin/bash \"$FLUTTER_ROOT/x.sh\" build"
+        );
+        assert_eq!(
+            sh_to_bash("a && /bin/sh -c x", b),
+            "a && /usr/bin/bash -c x"
+        );
+        assert_eq!(
+            sh_to_bash("ls /bin/shells /x/bin/sh", b),
+            "ls /bin/shells /x/bin/sh"
+        );
+    }
 }

@@ -62,6 +62,9 @@ pub struct FileRef {
     pub file_type: Option<String>,
     /// Compiler flags set on this file in the build phase.
     pub compiler_flags: Option<String>,
+    /// For a `PBXVariantGroup` (a localized resource): the resolved path of
+    /// each localization, such as `Base.lproj/Main.storyboard`.
+    pub variants: Vec<PathBuf>,
 }
 
 /// One named build configuration (Debug, Release, ...) at project or target level.
@@ -301,6 +304,19 @@ impl Project {
                 };
                 let (path, source_tree) = self.file_path(fref)?;
                 let f = self.obj(fref)?;
+                let mut variants = Vec::new();
+                if f.get_str("isa") == Some("PBXVariantGroup") {
+                    for c in f
+                        .get("children")
+                        .and_then(|c| c.as_array())
+                        .map(<[Value]>::to_vec)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                    {
+                        variants.push(self.file_path(c)?.0);
+                    }
+                }
                 files.push(FileRef {
                     id: fref.to_string(),
                     isa: f.get_str("isa").unwrap_or("").to_string(),
@@ -311,6 +327,7 @@ impl Project {
                         .or_else(|| f.get_str("explicitFileType"))
                         .map(str::to_string),
                     compiler_flags: flags,
+                    variants,
                 });
             }
             phases.push(BuildPhase {

@@ -86,7 +86,12 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             cmd.env("SDKROOT", &sdk.path);
         }
     }
-    let status = cmd.args(&args[i + 1..]).status()?;
+    let mut rest: Vec<String> = args[i + 1..].to_vec();
+    if tool == "clang" || tool == "clang++" || tool == "cc" || tool == "c++" {
+        let tc = env::toolchain()?;
+        rest = apple_clang_args(rest, sdk_name.as_deref(), &tc.ld.0);
+    }
+    let status = cmd.args(&rest).status()?;
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
@@ -134,4 +139,119 @@ pub fn find_tool(name: &str) -> Result<PathBuf> {
         }
     }
     bail!("unable to find utility \"{name}\", not a developer tool or in PATH")
+}
+
+/// Apple's clang targets Darwin by default, so tools run `xcrun clang -arch
+/// arm64 -miphoneos-version-min=15.0 ...` without a target; LLVM's clang
+/// elsewhere targets the host. Adds the Apple target those flags describe,
+/// and Apple's linker (ld64.lld) when linking.
+fn apple_clang_args(
+    mut args: Vec<String>,
+    sdk_name: Option<&str>,
+    ld: &std::path::Path,
+) -> Vec<String> {
+    if args
+        .iter()
+        .any(|a| a == "-target" || a.starts_with("--target="))
+    {
+        return args;
+    }
+    let archs: Vec<String> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| *a == "-arch")
+        .filter_map(|(i, _)| args.get(i + 1).cloned())
+        .collect();
+    let Some(arch) = archs.first().cloned() else {
+        return args;
+    };
+    let mut os = "ios";
+    let mut version = String::new();
+    let mut simulator = sdk_name.is_some_and(|n| n.contains("simulator"));
+    let mut versioned = None;
+    for (i, a) in args.iter().enumerate() {
+        for (flag, o, sim) in [
+            ("-miphonesimulator-version-min=", "ios", true),
+            ("-mios-simulator-version-min=", "ios", true),
+            ("-miphoneos-version-min=", "ios", false),
+            ("-mios-version-min=", "ios", false),
+            ("-mmacosx-version-min=", "macos", false),
+            ("-mmacos-version-min=", "macos", false),
+        ] {
+            if let Some(v) = a.strip_prefix(flag) {
+                os = o;
+                version = v.to_string();
+                simulator = sim;
+                versioned = Some(i);
+            }
+        }
+        if a.contains("iPhoneSimulator") && a.contains(".sdk") {
+            simulator = true;
+        }
+    }
+    // The version goes in the target; a separate -m*-version-min would clash.
+    if let Some(i) = versioned {
+        args.remove(i);
+    }
+    if archs.len() == 1 {
+        if let Some(i) = args.iter().position(|a| a == "-arch") {
+            args.drain(i..(i + 2).min(args.len()));
+        }
+    }
+    let env = if simulator && os == "ios" {
+        "-simulator"
+    } else {
+        ""
+    };
+    let mut out = vec![format!("--target={arch}-apple-{os}{version}{env}")];
+    let compile_only = args
+        .iter()
+        .any(|a| a == "-c" || a == "-S" || a == "-E" || a == "-M" || a == "-MM");
+    if !compile_only {
+        out.push("-fuse-ld=lld".into());
+        out.push(format!("--ld-path={}", ld.display()));
+    }
+    out.extend(args);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apple_clang_args;
+    use std::path::Path;
+
+    fn v(s: &str) -> Vec<String> {
+        s.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn adds_the_apple_target() {
+        let ld = Path::new("/llvm/bin/ld64.lld");
+        assert_eq!(
+            apple_clang_args(v("-x c -arch arm64 a.c -dynamiclib -miphonesimulator-version-min=15.0 -o App"), None, ld),
+            v("--target=arm64-apple-ios15.0-simulator -fuse-ld=lld --ld-path=/llvm/bin/ld64.lld -x c a.c -dynamiclib -o App")
+        );
+        assert_eq!(
+            apple_clang_args(
+                v("-arch arm64 -miphoneos-version-min=13.0 -c a.S -o a.o"),
+                None,
+                ld
+            ),
+            v("--target=arm64-apple-ios13.0 -c a.S -o a.o")
+        );
+        assert_eq!(
+            apple_clang_args(
+                v("-arch arm64 -isysroot /s/iPhoneSimulator.sdk -c a.c"),
+                None,
+                ld
+            ),
+            v("--target=arm64-apple-ios-simulator -isysroot /s/iPhoneSimulator.sdk -c a.c")
+        );
+        // Already targeted, or no -arch: unchanged.
+        assert_eq!(
+            apple_clang_args(v("-target x -c a.c"), None, ld),
+            v("-target x -c a.c")
+        );
+        assert_eq!(apple_clang_args(v("--version"), None, ld), v("--version"));
+    }
 }
