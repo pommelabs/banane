@@ -167,7 +167,11 @@ jobs:
           target/release/banane toolchain use "C:\Program Files\LLVM"
           target/release/banane doctor
       - name: Install CocoaPods
-        run: gem install cocoapods --no-document && pod --version
+        run: |
+          gem install cocoapods --no-document
+          # CocoaPods downloads specs with libcurl, which Ruby for Windows
+          # lacks; Git for Windows has one.
+          echo "C:\Program Files\Git\mingw64\bin" >> "$GITHUB_PATH"
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
