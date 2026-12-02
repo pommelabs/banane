@@ -150,9 +150,9 @@ fn prepare_developer_dir() -> Result<PathBuf> {
     // and stands in for `ld -r`.
     symlink(&exe, &bin.join("ld64.lld"))?;
     symlink(&exe, &bin.join("libtool"))?;
-    // Universal (fat) binaries for the simulator.
-    if let Some(lipo) = env::llvm_tool("llvm-lipo") {
-        symlink(&lipo, &bin.join("lipo"))?;
+    // otool, nm, lipo and the other cctools, which banane runs as LLVM's.
+    for (name, _) in crate::tools::cctools::NAMES {
+        symlink(&exe, &bin.join(name))?;
     }
 
     let platforms = dev.join("Platforms");

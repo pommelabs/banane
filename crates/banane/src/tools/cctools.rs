@@ -1,0 +1,37 @@
+//! The binary tools macOS has in /usr/bin (otool, nm, strip, size,
+//! install_name_tool, lipo), as LLVM's equivalents. Scripts that come with
+//! projects, such as React Native's, run them by their cctools names.
+
+use anyhow::{anyhow, Context, Result};
+use std::path::Path;
+use std::process::Command;
+
+/// cctools name and the LLVM tool that stands in for it.
+pub const NAMES: &[(&str, &str)] = &[
+    ("otool", "llvm-otool"),
+    ("nm", "llvm-nm"),
+    ("strip", "llvm-strip"),
+    ("size", "llvm-size"),
+    ("install_name_tool", "llvm-install-name-tool"),
+    ("lipo", "llvm-lipo"),
+];
+
+pub fn main(args: Vec<String>) -> Result<u8> {
+    let name = args
+        .first()
+        .and_then(|a| Path::new(a).file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let llvm = NAMES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, l)| *l)
+        .ok_or_else(|| anyhow!("{name} is not a tool banane forwards"))?;
+    let tool = crate::env::llvm_tool(llvm)
+        .ok_or_else(|| anyhow!("{name} needs {llvm} (part of LLVM), which was not found"))?;
+    let status = Command::new(&tool)
+        .args(&args[1..])
+        .status()
+        .with_context(|| format!("running {}", tool.display()))?;
+    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+}

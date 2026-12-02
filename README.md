@@ -59,11 +59,16 @@ LLVM) for static libraries and simulator builds.
 
 React Native's bundle phase runs the Hermes compiler from the macOS folder
 by default. Point it at the Linux build that `hermes-compiler` also ships,
-in `ios/.xcode.env.local` (React Native's place for per-machine settings):
+by exporting `HERMES_CLI_PATH` before building (CocoaPods projects can put
+the line in `ios/.xcode.env.local` instead):
 
 ```sh
-export HERMES_CLI_PATH="$PODS_ROOT/../../node_modules/hermes-compiler/hermesc/linux64-bin/hermesc"
+export HERMES_CLI_PATH="$PWD/node_modules/hermes-compiler/hermesc/linux64-bin/hermesc"
 ```
+
+React Native's Swift Package Manager setup (`npx react-native spm`) runs
+`plutil` and `otool`; `banane install-tools` provides both, along with `nm`,
+`strip`, `size`, `install_name_tool` and `lipo`, which run LLVM's tools.
 
 ## Use
 
