@@ -9,23 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn main(args: Vec<String>) -> Result<u8> {
-    // Debugging: with an `sh.log` next to the executable, log each run.
-    let log = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join("sh.log")))
-        .filter(|l| l.is_file());
-    if let Some(l) = &log {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(l) {
-            let _ = writeln!(
-                f,
-                "args={args:?} cwd={:?} real={:?} env={}",
-                std::env::current_dir(),
-                std::env::var_os("BANANE_REAL_SH"),
-                std::env::vars().count()
-            );
-        }
-    }
     let real = std::env::var_os("BANANE_REAL_SH")
         .map(PathBuf::from)
         .or_else(find)

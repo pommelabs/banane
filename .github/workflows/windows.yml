@@ -185,7 +185,6 @@ jobs:
           # (crates/banane/src/tools/sh.rs).
           mkdir -p /d/bin
           cp target/release/banane.exe /d/bin/sh
-          touch /d/bin/sh.log
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
@@ -198,11 +197,3 @@ jobs:
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
-      - name: Debug script phases
-        if: failure()
-        run: |
-          set -x
-          cat /d/bin/sh.log || true
-          f=$(ls "$RUNNER_TEMP"/out/hello-deps/HelloDeps.xcarchive.intermediates/HelloDeps.build/Release-iphoneos/HelloDeps.build/Script-*.sh | head -1)
-          head -5 "$f"
-          cd conformance/apps/hello-deps
