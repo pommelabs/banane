@@ -196,3 +196,14 @@ jobs:
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
+      - name: Debug script phases
+        if: failure()
+        run: |
+          set -x
+          f=$(ls "$RUNNER_TEMP"/out/hello-deps/HelloDeps.xcarchive.intermediates/HelloDeps.build/Release-iphoneos/HelloDeps.build/Script-*.sh | head -1)
+          head -5 "$f"
+          cd conformance/apps/hello-deps
+          /d/bin/sh.exe -c "echo hi from banane sh" || echo "exit $?"
+          cmd //c '\bin\sh.exe -c "echo hi via cmd"' || echo "exit $?"
+          w=$(cygpath -w "$f")
+          /d/bin/sh.exe -c "$(printf '%q' "$w")" || echo "exit $?"
