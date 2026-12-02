@@ -6,10 +6,24 @@ use std::path::Path;
 
 /// Layered build settings. Later layers override earlier ones, and
 /// `$(inherited)` in a layer refers to the value from the layers below it.
+///
+/// A layer can also hold conditional settings, such as
+/// `KEY[sdk=iphoneos*][config=Release]`. Within a layer, the last one whose
+/// conditions all match wins over the plain `KEY`, as in Xcode.
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     layers: Vec<IndexMap<String, String>>,
+    /// For each layer, its conditional keys by setting name, in order.
+    conditional: Vec<IndexMap<String, Vec<String>>>,
 }
+
+/// The settings that conditions test, by condition name.
+const CONDITIONS: &[(&str, &str)] = &[
+    ("sdk", "SDK_NAME"),
+    ("config", "CONFIGURATION"),
+    ("arch", "CURRENT_ARCH"),
+    ("variant", "CURRENT_VARIANT"),
+];
 
 impl Settings {
     pub fn new() -> Settings {
@@ -17,22 +31,33 @@ impl Settings {
     }
 
     pub fn push_layer(&mut self, layer: IndexMap<String, String>) {
+        let mut conditional: IndexMap<String, Vec<String>> = IndexMap::new();
+        for k in layer.keys() {
+            if let Some((base, _)) = k.split_once('[') {
+                conditional
+                    .entry(base.trim().to_string())
+                    .or_default()
+                    .push(k.clone());
+            }
+        }
         self.layers.push(layer);
+        self.conditional.push(conditional);
     }
 
     /// Sets a value in a new top layer.
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
         let mut m = IndexMap::new();
         m.insert(key.to_string(), value.into());
-        self.layers.push(m);
+        self.push_layer(m);
     }
 
-    /// Every setting name defined in any layer, in first-seen order.
+    /// Every setting name defined in any layer, sorted, without conditions.
     pub fn keys(&self) -> Vec<String> {
         let mut out: IndexMap<String, ()> = IndexMap::new();
         for l in &self.layers {
             for k in l.keys() {
-                out.insert(k.clone(), ());
+                let base = k.split_once('[').map_or(k.as_str(), |(b, _)| b.trim());
+                out.insert(base.to_string(), ());
             }
         }
         let mut keys: Vec<String> = out.into_keys().collect();
@@ -42,12 +67,50 @@ impl Settings {
 
     /// The raw value at or below layer index `top` (exclusive), resolving `$(inherited)`.
     fn raw_below(&self, key: &str, top: usize) -> Option<(String, usize)> {
+        // A condition's own settings can't be conditional, or testing the
+        // condition would recurse.
+        let tested = CONDITIONS.iter().any(|(_, s)| *s == key);
         for i in (0..top).rev() {
+            if !tested {
+                if let Some(keys) = self.conditional[i].get(key) {
+                    let hit = keys.iter().rev().find(|k| self.conditions_hold(k, key));
+                    if let Some(k) = hit {
+                        return Some((self.layers[i][k.as_str()].clone(), i));
+                    }
+                }
+            }
             if let Some(v) = self.layers[i].get(key) {
                 return Some((v.clone(), i));
             }
         }
         None
+    }
+
+    /// Whether every condition in `full` (`KEY[sdk=iphoneos*][config=Release]`,
+    /// or `KEY[sdk=iphoneos*,arch=arm64]`) holds for these settings.
+    fn conditions_hold(&self, full: &str, key: &str) -> bool {
+        let rest = &full[full.find('[').unwrap_or(full.len())..];
+        rest.split(['[', ']', ','])
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .all(|c| {
+                let Some((name, pattern)) = c.split_once('=') else {
+                    return false;
+                };
+                let Some((_, setting)) = CONDITIONS.iter().find(|(n, _)| *n == name.trim()) else {
+                    return false;
+                };
+                if *setting == key {
+                    return false;
+                }
+                let value = self.get(setting);
+                let value = if value.is_empty() && *setting == "CURRENT_VARIANT" {
+                    "normal".to_string()
+                } else {
+                    value
+                };
+                glob_match(pattern.trim(), &value)
+            })
     }
 
     /// Fully expanded value of a setting, or empty if unset.
@@ -130,6 +193,21 @@ impl Settings {
             self.expand_key(name, self.layers.len(), depth + 1)
         };
         parts.fold(value, |v, op| apply_operator(&v, op))
+    }
+}
+
+/// Matches `text` against a condition pattern, where `*` matches any run.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((head, tail)) => {
+            let Some(rest) = text.strip_prefix(head) else {
+                return false;
+            };
+            (0..=rest.len())
+                .filter(|&i| rest.is_char_boundary(i))
+                .any(|i| glob_match(tail, &rest[i..]))
+        }
     }
 }
 
@@ -233,7 +311,8 @@ pub fn split_list(s: &str) -> Vec<String> {
 }
 
 /// Reads an `.xcconfig` file, following `#include` (and `#include?`) lines.
-/// Conditional settings (`KEY[sdk=...]`) are skipped for now.
+/// Conditional settings (`KEY[sdk=...]`) are kept as they are written, for
+/// [`Settings`] to resolve.
 pub fn read_xcconfig(path: &Path) -> Result<IndexMap<String, String>> {
     let mut out = IndexMap::new();
     read_xcconfig_into(path, &mut out, 0)?;
@@ -257,11 +336,19 @@ fn read_xcconfig_into(path: &Path, out: &mut IndexMap<String, String>, depth: us
             }
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim();
-            if k.contains('[') {
-                continue;
+        // The `=` that ends the name comes after any `[cond=value]`.
+        let mut name_end = line.find(['[', '=']).unwrap_or(0);
+        while line[name_end..].starts_with('[') {
+            match line[name_end..].find(']') {
+                Some(i) => name_end += i + 1,
+                None => break,
             }
+        }
+        let split = line[name_end..]
+            .find('=')
+            .map(|i| (&line[..name_end + i], &line[name_end + i + 1..]));
+        if let Some((k, v)) = split {
+            let k = k.trim();
             out.insert(
                 k.to_string(),
                 v.trim().trim_end_matches(';').trim().to_string(),
@@ -300,6 +387,57 @@ mod tests {
         assert_eq!(expand(&s, "${PRODUCT_NAME:c99extidentifier}"), "My_App");
         assert_eq!(s.get("UNSET"), "");
         assert_eq!(expand(&s, "$(UNSET:default=x)"), "x");
+    }
+
+    #[test]
+    fn conditional_settings() {
+        let mut s = Settings::new();
+        s.push_layer(layer(&[
+            ("SDK_NAME", "iphoneos27.2"),
+            ("CONFIGURATION", "Release"),
+            ("CURRENT_ARCH", "arm64"),
+        ]));
+        s.push_layer(layer(&[
+            ("FLAVOR", "release"),
+            ("FLAVOR[config=Debug]", "debug"),
+            ("FW[sdk=iphonesimulator*]", "sim/$(FLAVOR)"),
+            ("FW[sdk=iphoneos*]", "device/$(FLAVOR)"),
+            ("FLAGS", "-a"),
+            ("FLAGS[sdk=iphoneos*][arch=arm64]", "$(inherited) -b"),
+            ("FLAGS[sdk=iphoneos*,arch=x86_64]", "-x"),
+            ("ONLY[config=Debug]", "yes"),
+        ]));
+        s.push_layer(layer(&[("FLAGS", "$(inherited) -c")]));
+        assert_eq!(s.get("FLAVOR"), "release");
+        assert_eq!(s.get("FW"), "device/release");
+        assert_eq!(s.get("FLAGS").trim(), "-b -c");
+        assert_eq!(s.get("ONLY"), "");
+        assert!(s.keys().contains(&"FW".to_string()));
+        assert!(!s.keys().iter().any(|k| k.contains('[')));
+        s.set("CONFIGURATION", "Debug");
+        assert_eq!(s.get("FW"), "device/debug");
+        assert_eq!(s.get("ONLY"), "yes");
+        assert!(glob_match("iphone*", "iphoneos27.2"));
+        assert!(glob_match("*os*", "iphoneos"));
+        assert!(!glob_match("iphonesimulator*", "iphoneos27.2"));
+    }
+
+    #[test]
+    fn reads_conditional_xcconfig_lines() {
+        let dir = std::env::temp_dir().join(format!("xcconfig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.xcconfig");
+        std::fs::write(
+            &path,
+            "A = 1\nC = x[0]=y\nA[sdk=iphoneos*][config=Release] = $(X)/b=c // note\nB[arch=arm64]=2\n",
+        )
+        .unwrap();
+        let m = read_xcconfig(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(m["A"], "1");
+        assert_eq!(m["A[sdk=iphoneos*][config=Release]"], "$(X)/b=c");
+        assert_eq!(m["B[arch=arm64]"], "2");
+        assert_eq!(m["C"], "x[0]=y");
     }
 
     #[test]
