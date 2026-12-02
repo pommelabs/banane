@@ -166,11 +166,13 @@ jobs:
           # llvm-ar and lld fail to write files here ("not supported").
           target/release/banane toolchain use "C:\Program Files\LLVM"
           target/release/banane doctor
+      - name: Install CocoaPods
+        run: gem install cocoapods --no-document && pod --version
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
           status=0
-          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift; do
+          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift conformance/apps/hello-deps; do
             conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
