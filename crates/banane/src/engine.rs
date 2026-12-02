@@ -309,6 +309,20 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
         .arg("--derivedDataPath")
         .arg(r.derived_data)
         .arg(&pif_path);
+    if cfg!(windows) {
+        // Swift Build adds `SystemRoot` to the environment of the tools it
+        // runs, and crashes ("Duplicate values for key") if one is there in
+        // other letter case, as Git Bash spells it (`SYSTEMROOT`).
+        cmd.env_clear();
+        for (k, v) in std::env::vars_os() {
+            let upper = k.to_string_lossy().to_ascii_uppercase();
+            if upper == "SYSTEMROOT" {
+                cmd.env("SystemRoot", v);
+            } else if upper != "PATH" {
+                cmd.env(k, v);
+            }
+        }
+    }
     let path = std::env::join_paths(tool_path(tc))?;
     cmd.env("PATH", path)
         .env("XCODE_EXTRA_PLATFORM_FOLDERS", dev.join("Platforms"))

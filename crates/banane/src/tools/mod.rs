@@ -48,6 +48,14 @@ pub(crate) fn print_version(tool: &str, xml: bool) -> anyhow::Result<()> {
         details.insert("bundle-version".into(), v.into());
         details.insert("short-bundle-version".into(), v.into());
         let mut top = plist::Dictionary::new();
+        // Swift Build looks for the key under the name it ran the tool by,
+        // which on Windows ends in .exe.
+        if cfg!(windows) {
+            top.insert(
+                format!("com.apple.{tool}.exe.version"),
+                details.clone().into(),
+            );
+        }
         top.insert(format!("com.apple.{tool}.version"), details.into());
         plist::Value::Dictionary(top).to_writer_xml(std::io::stdout())?;
         println!();

@@ -392,7 +392,8 @@ pub fn llvm_tool(name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
-    if let Some(p) = dirs.iter().map(|d| d.join(name)).find(|p| p.is_file()) {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(p) = dirs.iter().map(|d| d.join(&file)).find(|p| p.is_file()) {
         return Some(p);
     }
     let prefix = format!("{name}-");
@@ -403,6 +404,9 @@ pub fn llvm_tool(name: &str) -> Option<PathBuf> {
         };
         for e in entries.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
+            let file = file
+                .strip_suffix(std::env::consts::EXE_SUFFIX)
+                .unwrap_or(&file);
             if let Some(v) = file
                 .strip_prefix(&prefix)
                 .and_then(|v| v.parse::<u32>().ok())
