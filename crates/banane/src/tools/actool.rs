@@ -27,6 +27,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--bundle-identifier",
     "--asset-pack-output-specifications",
     "--generate-swift-asset-symbols",
+    "--generate-swift-asset-symbol-extensions",
+    "--generate-swift-asset-symbol-framework-support",
     "--generate-objc-asset-symbols",
     "--generate-asset-symbol-index",
     "--sticker-pack-identifier-prefix",
@@ -49,6 +51,9 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     };
     let mut partial: Option<PathBuf> = None;
     let mut deps: Option<PathBuf> = None;
+    let mut swift_symbols: Option<PathBuf> = None;
+    let mut objc_symbols: Option<PathBuf> = None;
+    let mut symbol_index: Option<PathBuf> = None;
     let xml = super::wants_xml(&args);
     if args.iter().any(|a| a == "--version") {
         super::print_version("actool", xml)?;
@@ -82,16 +87,50 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 "--target-device" => o.target_devices.push(v),
                 "--output-partial-info-plist" => partial = Some(v.into()),
                 "--export-dependency-info" => deps = Some(v.into()),
+                "--generate-swift-asset-symbols" => swift_symbols = Some(v.into()),
+                "--generate-objc-asset-symbols" => objc_symbols = Some(v.into()),
+                "--generate-asset-symbol-index" => symbol_index = Some(v.into()),
                 _ => {}
             }
         } else {
             o.catalogs.push(a.into());
         }
     }
+    // Swift Build generates asset symbols in a step of its own, with no
+    // --compile directory.
+    let symbols_only =
+        o.output_dir.as_os_str().is_empty() && (swift_symbols.is_some() || objc_symbols.is_some());
+    if symbols_only {
+        o.output_dir = std::env::temp_dir().join(format!("banane-actool-{}", std::process::id()));
+    }
     if o.output_dir.as_os_str().is_empty() || o.catalogs.is_empty() {
         bail!("usage: actool <catalog.xcassets>... --compile <output-dir> [--app-icon NAME] [--accent-color NAME] [--target-device iphone|ipad] [--minimum-deployment-target VERSION] [--output-partial-info-plist PATH]");
     }
     let out = compile(&o)?;
+    for (path, text) in [
+        (&swift_symbols, crate::actool::swift_symbols(&out)),
+        (&objc_symbols, crate::actool::objc_symbols(&out)),
+    ] {
+        if let Some(p) = path {
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(p, text).with_context(|| format!("writing {}", p.display()))?;
+        }
+    }
+    if let Some(p) = &symbol_index {
+        // Which asset names the symbols stand for, by kind.
+        let names = |v: &Vec<String>| {
+            plist::Value::Array(v.iter().cloned().map(plist::Value::from).collect())
+        };
+        let mut d = plist::Dictionary::new();
+        d.insert("colors".into(), names(&out.colors));
+        d.insert("images".into(), names(&out.images));
+        plist::Value::Dictionary(d).to_file_xml(p)?;
+    }
+    if symbols_only {
+        let _ = std::fs::remove_dir_all(&o.output_dir);
+    }
     if let Some(p) = partial {
         plist::Value::Dictionary(out.info_plist.clone()).to_file_xml(&p)?;
     }
