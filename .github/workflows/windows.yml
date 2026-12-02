@@ -164,7 +164,7 @@ jobs:
           target/release/banane toolchain use-swift-build swift-build/.build/release
           # clang and lld from LLVM for Windows: the Swift toolchain's
           # llvm-ar and lld fail to write files here ("not supported").
-          target/release/banane toolchain use "C:\Program Files\LLVM\bin"
+          target/release/banane toolchain use "C:\Program Files\LLVM"
           target/release/banane doctor
       - name: Build conformance apps with Swift Build
         run: |
