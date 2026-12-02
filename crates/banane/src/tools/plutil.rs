@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: plutil <command> <options> <file>...\n\nCommands:\n  -lint                      check the property list files for syntax errors (default)\n  -convert fmt               rewrite files in format fmt: xml1, binary1 or json\n  -p                         print the property list in a human-readable form\n  -extract keypath fmt       print the value at keypath in format fmt (raw, xml1, json)\n\nOptions:\n  -o path                    write the output to path (with -convert)\n  -s                         silent (with -lint)\n";
+const USAGE: &str = "usage: plutil <command> <options> <file>...\n\nCommands:\n  -lint                      check the property list files for syntax errors (default)\n  -convert fmt               rewrite files in format fmt: xml1, binary1 or json\n  -p                         print the property list in a human-readable form\n  -extract keypath fmt       print the value at keypath in format fmt (raw, xml1, json)\n  -insert keypath -type v    insert a value (-string, -bool, -integer, -real, -json)\n  -replace keypath -type v   insert or replace a value\n\nOptions:\n  -o path                    write the output to path (with -convert)\n  -s                         silent (with -lint)\n";
 
 pub fn main(args: Vec<String>) -> Result<u8> {
     let mut cmd = "lint".to_string();
@@ -11,6 +11,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     let mut keypath = String::new();
     let mut out: Option<PathBuf> = None;
     let mut silent = false;
+    let mut newval = String::new();
     let mut files = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -27,6 +28,13 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 keypath = args.get(i + 1).cloned().unwrap_or_default();
                 fmt = args.get(i + 2).cloned().unwrap_or_default();
                 i += 2;
+            }
+            "-insert" | "-replace" => {
+                cmd = args[i][1..].to_string();
+                keypath = args.get(i + 1).cloned().unwrap_or_default();
+                fmt = args.get(i + 2).cloned().unwrap_or_default();
+                newval = args.get(i + 3).cloned().unwrap_or_default();
+                i += 3;
             }
             "-o" => {
                 i += 1;
@@ -91,6 +99,24 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                         println!("{}", String::from_utf8_lossy(&buf));
                     }
                 }
+            }
+            "insert" | "replace" => {
+                let mut v = parsed.with_context(|| format!("reading {f}"))?;
+                let new = match fmt.as_str() {
+                    "-string" => plist::Value::String(newval.clone()),
+                    "-bool" => plist::Value::Boolean(newval == "YES" || newval == "true"),
+                    "-integer" => plist::Value::Integer(newval.parse::<i64>()?.into()),
+                    "-real" => plist::Value::Real(newval.parse()?),
+                    "-json" => from_json(&serde_json::from_str(&newval)?),
+                    other => bail!("unsupported value type {other}"),
+                };
+                if let Err(e) = set(&mut v, &keypath, new, cmd == "insert") {
+                    eprintln!("{f}: Could not modify plist, error: {e}");
+                    return Ok(1);
+                }
+                let binary = std::fs::read(path)?.starts_with(b"bplist");
+                let dest = out.clone().unwrap_or_else(|| path.to_path_buf());
+                write_format(&v, if binary { "binary1" } else { "xml1" }, &dest)?;
             }
             _ => unreachable!(),
         }
@@ -184,5 +210,114 @@ fn pretty(v: &plist::Value, indent: usize) -> String {
         }
         plist::Value::String(s) => format!("\"{s}\""),
         other => raw(other),
+    }
+}
+
+fn from_json(j: &serde_json::Value) -> plist::Value {
+    use serde_json::Value as J;
+    match j {
+        J::Null => plist::Value::String(String::new()),
+        J::Bool(b) => plist::Value::Boolean(*b),
+        J::Number(n) => match n.as_i64() {
+            Some(i) => plist::Value::Integer(i.into()),
+            None => plist::Value::Real(n.as_f64().unwrap_or(0.0)),
+        },
+        J::String(s) => plist::Value::String(s.clone()),
+        J::Array(a) => plist::Value::Array(a.iter().map(from_json).collect()),
+        J::Object(o) => {
+            plist::Value::Dictionary(o.iter().map(|(k, v)| (k.clone(), from_json(v))).collect())
+        }
+    }
+}
+
+/// Sets the value at a dotted keypath (array elements by index), as
+/// `plutil -insert` (fails if present) and `-replace` (inserts or replaces).
+fn set(v: &mut plist::Value, keypath: &str, new: plist::Value, insert: bool) -> Result<()> {
+    let (head, last) = match keypath.rsplit_once('.') {
+        Some((h, l)) => (Some(h), l),
+        None => (None, keypath),
+    };
+    let mut cur = v;
+    if let Some(h) = head {
+        for k in h.split('.') {
+            cur = match cur {
+                plist::Value::Dictionary(d) => d.get_mut(k),
+                plist::Value::Array(a) => k.parse::<usize>().ok().and_then(|i| a.get_mut(i)),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                anyhow::anyhow!("No value at that key path or invalid key path: {keypath}")
+            })?;
+        }
+    }
+    match cur {
+        plist::Value::Dictionary(d) => {
+            if insert && d.contains_key(last) {
+                bail!("Value already exists at key path {keypath}");
+            }
+            d.insert(last.to_string(), new);
+        }
+        plist::Value::Array(a) => {
+            let i: usize = last.parse().context("invalid array index")?;
+            if i > a.len() {
+                bail!("Index out of range at key path {keypath}");
+            }
+            if insert || i == a.len() {
+                a.insert(i, new);
+            } else {
+                a[i] = new;
+            }
+        }
+        _ => bail!("Key path not a container: {keypath}"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_and_replace() {
+        let mut v = plist::Value::Dictionary(plist::Dictionary::new());
+        set(
+            &mut v,
+            "NSBonjourServices",
+            from_json(&serde_json::json!(["_a._tcp"])),
+            true,
+        )
+        .unwrap();
+        set(
+            &mut v,
+            "NSBonjourServices.0",
+            plist::Value::String("_b._tcp".into()),
+            true,
+        )
+        .unwrap();
+        let arr = v.as_dictionary().unwrap()["NSBonjourServices"]
+            .as_array()
+            .unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0].as_string(), Some("_b._tcp"));
+        // -insert refuses an existing key; -replace overwrites it.
+        assert!(set(
+            &mut v,
+            "NSBonjourServices",
+            plist::Value::Boolean(true),
+            true
+        )
+        .is_err());
+        set(
+            &mut v,
+            "NSBonjourServices",
+            plist::Value::Boolean(true),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            v.as_dictionary().unwrap()["NSBonjourServices"].as_boolean(),
+            Some(true)
+        );
+        assert!(set(&mut v, "Missing.Key", plist::Value::Boolean(true), true).is_err());
     }
 }

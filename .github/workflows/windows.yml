@@ -69,6 +69,10 @@ jobs:
             if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Swift Build"; continue
             fi
+            # Flutter apps build on Linux only so far (gen_snapshot).
+            if python3 -c "import json,sys; sys.exit('flutter' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
+              echo "SKIP: $(basename "$app") requires Flutter"; continue
+            fi
             # Only CocoaPods needs MSYS2's DLLs; keep them out of the other
             # apps' PATH so they cannot shadow the toolchain.
             if [ "$(basename "$app")" = hello-deps ]; then p="$PATH:/c/msys64/ucrt64/bin"; else p="$PATH"; fi
@@ -82,6 +86,10 @@ jobs:
           for app in conformance/apps/*/; do
             if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Swift Build"; continue
+            fi
+            # Flutter apps build on Linux only so far (gen_snapshot).
+            if python3 -c "import json,sys; sys.exit('flutter' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
+              echo "SKIP: $(basename "$app") requires Flutter"; continue
             fi
             name=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['scheme'])" "$app/app.json")
             (cd "$app" && xcodebuild -scheme "$name" -destination 'generic/platform=iOS Simulator' \
