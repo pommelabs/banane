@@ -193,11 +193,21 @@ jobs:
           # (crates/banane/src/tools/sh.rs).
           mkdir -p /d/bin
           cp target/release/banane.exe /d/bin/sh
+      - name: Answer React Native's Unix paths
+        run: |
+          # React Native runs /bin/cp from Node, which resolves it on the
+          # build's drive, and /usr/bin/rsync from its script phases (Git's
+          # bash maps /usr/bin to its own usr\bin).
+          cp target/release/banane.exe /d/bin/cp.exe
+          cp target/release/banane.exe "/c/Program Files/Git/usr/bin/rsync.exe"
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
+          # Git's bash puts its own usr/bin (GNU tar among it) ahead of the
+          # PATH entries above; banane's tools must come first.
+          export PATH="$BANANE_HOME/bin:$PATH"
           status=0
-          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift conformance/apps/hello-deps; do
+          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift conformance/apps/hello-deps conformance/apps/hello-rn conformance/apps/hello-rn-query; do
             # Only CocoaPods needs MSYS2's DLLs; keep them out of the other
             # apps' PATH so they cannot shadow the toolchain.
             if [ "$(basename "$app")" = hello-deps ]; then p="$PATH:/c/msys64/ucrt64/bin"; else p="$PATH"; fi

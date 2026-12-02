@@ -11,8 +11,10 @@ pub mod ibtool;
 pub mod ld;
 pub mod libtool;
 pub mod plutil;
+pub mod posix;
 pub mod preview_macros;
 pub mod sh;
+pub mod tar;
 pub mod xcode_select;
 pub mod xcodebuild;
 pub mod xcrun;
@@ -36,6 +38,10 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("lipo", cctools::main),
     ("command", command::main),
 ];
+
+/// Tools installed on PATH only on Windows, where the system's own don't
+/// do what macOS's do.
+pub const WINDOWS_TOOLS: &[(&str, ToolMain)] = &[("tar", tar::main)];
 
 /// Whether the command line asks for XML plist output
 /// (`--output-format xml1`), as Swift Build does for actool and ibtool.
@@ -80,6 +86,9 @@ pub const INTERNAL_TOOLS: &[(&str, ToolMain)] = &[
     ("cmd", cmd::main),
     // Swift Build runs script phases as `/bin/sh -c`; see tools/sh.rs.
     ("sh", sh::main),
+    // React Native's tooling runs /bin/cp and /usr/bin/rsync; see posix.rs.
+    ("cp", posix::cp),
+    ("rsync", posix::rsync),
     ("banane-preview-macros", preview_macros::main),
 ];
 
@@ -87,6 +96,7 @@ pub fn lookup(name: &str) -> Option<ToolMain> {
     TOOLS
         .iter()
         .chain(INTERNAL_TOOLS)
+        .chain(WINDOWS_TOOLS)
         .find(|(n, _)| *n == name)
         .map(|(_, f)| *f)
 }

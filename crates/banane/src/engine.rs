@@ -109,6 +109,12 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
             ),
         ),
     ];
+    if cfg!(windows) {
+        // The Swift toolchain for Windows ships an assertions build of
+        // clang, which asserts on module debug info (-gmodules) for the
+        // modules a scan builds. Plain debug info is unaffected.
+        o.push(("CLANG_ENABLE_MODULE_DEBUGGING".into(), "NO".into()));
+    }
     if let Some(swiftc) = &tc.swiftc {
         let rdir = env::swift_resource_dir(swiftc)?;
         o.push(("SWIFT_RESOURCE_DIR".into(), rdir.display().to_string()));
@@ -338,6 +344,21 @@ pub struct Outcome {
 }
 
 pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
+    let mut tries = 0;
+    loop {
+        let (outcome, in_use) = build_once(dir, tc, r)?;
+        tries += 1;
+        // On Windows a file Swift Build replaces can still be open in a tool
+        // it started meanwhile (handles are inherited), and the write fails
+        // with a sharing violation. The step passes when run again.
+        if outcome.succeeded || !in_use || tries == 3 {
+            return Ok(outcome);
+        }
+        eprintln!("note: a file was in use; building again");
+    }
+}
+
+fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)> {
     let dev = prepare_developer_dir()?;
     std::fs::create_dir_all(r.derived_data)?;
     let pif_path = r.derived_data.join("banane.pif.json");
@@ -425,11 +446,18 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
         log.line(&line?);
     }
     let status = child.wait()?;
-    Ok(Outcome {
-        succeeded: status.success() && log.result.as_deref() == Some("ok"),
-        failed: log.failed,
-        failed_output: log.failed_output,
-    })
+    let in_use = log
+        .task_errors
+        .iter()
+        .any(|m| m.contains("Win32Error(code: 32)"));
+    Ok((
+        Outcome {
+            succeeded: status.success() && log.result.as_deref() == Some("ok"),
+            failed: log.failed,
+            failed_output: log.failed_output,
+        },
+        in_use,
+    ))
 }
 
 /// Turns Swift Build's JSON events into xcodebuild-style output.
@@ -440,6 +468,10 @@ struct EventLog {
     result: Option<String>,
     failed: Vec<String>,
     failed_output: Vec<(String, String)>,
+    /// Errors Swift Build reports on a task rather than in its output
+    /// (builtin tasks such as ScanDependencies), printed at the end unless
+    /// a failed task's output already has them.
+    task_errors: Vec<String>,
 }
 
 impl EventLog {
@@ -450,6 +482,7 @@ impl EventLog {
             result: None,
             failed: Vec::new(),
             failed_output: Vec::new(),
+            task_errors: Vec::new(),
         }
     }
 
@@ -501,6 +534,12 @@ impl EventLog {
                     }
                 }
             }
+            "error" if line.contains("\"taskID\"") => {
+                let msg = s("message");
+                if !msg.is_empty() && !self.task_errors.iter().any(|m| m == msg) {
+                    self.task_errors.push(msg.to_string());
+                }
+            }
             "error" | "warning" if !line.contains("\"taskID\"") => {
                 // Diagnostics not tied to a task's output (planning errors).
                 let loc = e
@@ -516,6 +555,8 @@ impl EventLog {
                         .is_some())
                 {
                     eprintln!("{loc}{kind}: {msg}");
+                } else if !self.task_errors.iter().any(|m| m == msg) {
+                    self.task_errors.push(msg.to_string());
                 }
                 if kind == "error"
                     && e.get("locationContext2")
@@ -525,7 +566,18 @@ impl EventLog {
                     self.failed.push(msg.to_string());
                 }
             }
-            "buildCompleted" => self.result = Some(s("result").to_string()),
+            "buildCompleted" => {
+                for m in &self.task_errors {
+                    if !self
+                        .failed_output
+                        .iter()
+                        .any(|(_, o)| o.contains(m.as_str()))
+                    {
+                        eprintln!("error: {m}");
+                    }
+                }
+                self.result = Some(s("result").to_string())
+            }
             _ => {}
         }
     }
