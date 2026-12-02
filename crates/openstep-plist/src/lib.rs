@@ -76,6 +76,33 @@ pub fn parse(input: &str) -> Result<Value, Error> {
     Ok(v)
 }
 
+/// Parses a `.strings` file: the entries of a dictionary without the
+/// surrounding braces (`"key" = "value";`). A key on its own (`"key";`) maps
+/// to itself, as Foundation reads it.
+pub fn parse_strings(input: &str) -> Result<IndexMap<String, String>, Error> {
+    let mut p = Parser {
+        s: input.as_bytes(),
+        i: 0,
+    };
+    let mut map = IndexMap::new();
+    loop {
+        p.skip_ws()?;
+        if p.peek().is_none() {
+            return Ok(map);
+        }
+        let key = p.string()?;
+        p.skip_ws()?;
+        let value = if p.peek() == Some(b'=') {
+            p.i += 1;
+            p.string()?
+        } else {
+            key.clone()
+        };
+        p.expect(b';')?;
+        map.insert(key, value);
+    }
+}
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
@@ -330,6 +357,22 @@ mod tests {
         assert_eq!(flags.as_array().unwrap().len(), 2);
         assert_eq!(v.get("data"), Some(&Value::Data(vec![0x0f, 0xa1])));
         assert_eq!(v.get_str("quoted"), Some("a \"b\" \n\u{e9}"));
+    }
+
+    #[test]
+    fn parses_strings_files() {
+        let src = "/* Localized versions of Info.plist keys */\n\n\
+            \"CFBundleDisplayName\" = \"Hello \\\"Godot\\\"\";\n\
+            // a comment\n\
+            NSCameraUsageDescription = \"Camera\\nplease\";\n\
+            \"Alone\";\n";
+        let m = parse_strings(src).unwrap();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m["CFBundleDisplayName"], "Hello \"Godot\"");
+        assert_eq!(m["NSCameraUsageDescription"], "Camera\nplease");
+        assert_eq!(m["Alone"], "Alone");
+        assert!(parse_strings("/* only a comment */\n").unwrap().is_empty());
+        assert!(parse_strings("\"a\" = \"b\"").is_err());
     }
 
     #[test]

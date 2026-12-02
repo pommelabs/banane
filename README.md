@@ -32,9 +32,11 @@ package dependencies work, for devices and the simulator.
 
 Not yet supported (reported as gaps): xibs, other storyboard elements
 (buttons, stack views, navigation controllers, segues and so on), dark-mode
-and other appearance variants in asset catalogs, vector (PDF/SVG) images, and
-localized strings (localized storyboards work). Without Swift Build, banane's
-built-in steps also lack Swift packages and multi-project workspaces.
+and other appearance variants in asset catalogs, vector (PDF/SVG) images,
+string catalogs (`.xcstrings`; `.strings` and `.stringsdict` files work), and
+XCFrameworks that hold frameworks rather than static libraries. Without Swift
+Build, banane's built-in steps also lack Swift packages and multi-project
+workspaces.
 
 ## Install
 

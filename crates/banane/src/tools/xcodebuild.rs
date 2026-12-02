@@ -1119,7 +1119,9 @@ impl<'a> Builder<'a> {
                 "PBXFrameworksBuildPhase" => {
                     for f in &phase.files {
                         let name = f.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        if let Some(fw) = name.strip_suffix(".framework") {
+                        if name.ends_with(".xcframework") {
+                            self.link_xcframework(f, s, &mut link_extra)?;
+                        } else if let Some(fw) = name.strip_suffix(".framework") {
                             if f.source_tree == "SDKROOT" {
                                 link_extra.extend(["-framework".into(), fw.to_string()]);
                             } else {
@@ -1176,6 +1178,51 @@ impl<'a> Builder<'a> {
             self.codesign(s, &app)?;
         }
         Ok(app)
+    }
+
+    /// Links the library of an XCFramework that matches the platform and
+    /// architecture being built, as Xcode's ProcessXCFramework step picks it.
+    /// Static libraries are linked from where they are; frameworks inside
+    /// XCFrameworks are reported as gaps.
+    fn link_xcframework(
+        &mut self,
+        f: &FileRef,
+        s: &Settings,
+        link: &mut Vec<String>,
+    ) -> Result<()> {
+        let dir = abs(&f.path);
+        let variant = (s.get("PLATFORM_NAME") == "iphonesimulator").then_some("simulator");
+        let lib = xcframework_library(&dir, "ios", variant, &arch(s))
+            .with_context(|| format!("reading {}", dir.join("Info.plist").display()))?;
+        let Some(lib) = lib else {
+            self.unsupported(
+                "link",
+                "XCFramework without a library for this platform",
+                &format!(
+                    "{} has no library for {}{} {}",
+                    dir.display(),
+                    "ios",
+                    variant.map(|v| format!("-{v}")).unwrap_or_default(),
+                    arch(s)
+                ),
+            );
+            return Ok(());
+        };
+        if lib.extension().is_some_and(|e| e == "a") {
+            self.log(format!(
+                "ProcessXCFramework {} {}",
+                dir.display(),
+                lib.display()
+            ));
+            link.push(lib.display().to_string());
+        } else {
+            self.unsupported(
+                "link",
+                "XCFramework with a framework or dynamic library",
+                &format!("linking {}", lib.display()),
+            );
+        }
+        Ok(())
     }
 
     /// Directories containing project headers, for `#import "Foo.h"` across groups.
@@ -1856,7 +1903,24 @@ impl<'a> Builder<'a> {
             std::fs::create_dir_all(&dest)?;
             match v.extension().and_then(|e| e.to_str()).unwrap_or("") {
                 "storyboard" => self.compile_storyboard(v, s, &dest)?,
-                "xib" | "strings" | "stringsdict" | "xcstrings" => self.unsupported(
+                ext @ ("strings" | "stringsdict") => {
+                    let name = v
+                        .file_name()
+                        .ok_or_else(|| anyhow!("resource without a name"))?;
+                    let out = dest.join(name);
+                    self.log(format!("CopyStringsFile {} {}", out.display(), v.display()));
+                    let encoding = s.get("STRINGS_FILE_OUTPUT_ENCODING");
+                    if ext == "strings" {
+                        compile_strings_file(v, &out, &encoding)?;
+                    } else {
+                        // Xcode writes .stringsdict files as binary plists too.
+                        let d = plist::Value::from_file(v)
+                            .with_context(|| format!("reading {}", v.display()))?;
+                        d.to_file_binary(&out)
+                            .with_context(|| format!("writing {}", out.display()))?;
+                    }
+                }
+                "xib" | "xcstrings" => self.unsupported(
                     "copy-resources",
                     "localized strings and xibs",
                     &format!("compiling localized resource {}", v.display()),
@@ -2423,6 +2487,209 @@ fn sh_to_bash(script: &str, bash: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The library in an XCFramework for a platform (`ios`), variant
+/// (`simulator`, or `None` for devices) and architecture, from its Info.plist.
+fn xcframework_library(
+    dir: &Path,
+    platform: &str,
+    variant: Option<&str>,
+    arch: &str,
+) -> Result<Option<PathBuf>> {
+    let info = plist::Value::from_file(dir.join("Info.plist"))?;
+    let libs = info
+        .as_dictionary()
+        .and_then(|d| d.get("AvailableLibraries"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("no AvailableLibraries"))?;
+    for lib in libs.iter().filter_map(|l| l.as_dictionary()) {
+        let get = |k: &str| lib.get(k).and_then(|v| v.as_string());
+        let archs = lib
+            .get("SupportedArchitectures")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_string()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if get("SupportedPlatform") == Some(platform)
+            && get("SupportedPlatformVariant") == variant
+            && archs.contains(&arch)
+        {
+            let (Some(id), Some(path)) = (get("LibraryIdentifier"), get("LibraryPath")) else {
+                bail!("a library without LibraryIdentifier or LibraryPath");
+            };
+            return Ok(Some(dir.join(id).join(path)));
+        }
+    }
+    Ok(None)
+}
+
+/// Compiles a `.strings` file as Xcode's CopyStringsFile does: reads it as
+/// UTF-8 or UTF-16 (with a byte order mark), checks it, and writes it in
+/// `STRINGS_FILE_OUTPUT_ENCODING`. That is a binary plist on iOS unless a
+/// project asks for text, which is written as UTF-16 with a byte order mark,
+/// or UTF-8 when asked for by name.
+fn compile_strings_file(src: &Path, dest: &Path, encoding: &str) -> Result<()> {
+    let bytes = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
+    let text = decode_strings(&bytes)
+        .ok_or_else(|| anyhow!("{}: not UTF-8 or UTF-16 text", src.display()))?;
+    let entries =
+        openstep_plist::parse_strings(&text).map_err(|e| anyhow!("{}: {e}", src.display()))?;
+    let out = match encoding.to_ascii_lowercase().as_str() {
+        "" | "binary" => {
+            let dict: plist::Dictionary = entries
+                .into_iter()
+                .map(|(k, v)| (k, plist::Value::String(v)))
+                .collect();
+            let mut buf = Vec::new();
+            plist::Value::Dictionary(dict).to_writer_binary(&mut buf)?;
+            buf
+        }
+        "utf-8" | "utf8" | "4" => text.into_bytes(),
+        // "UTF-16", NSUnicodeStringEncoding (10) and anything else.
+        _ => {
+            let mut buf = vec![0xff, 0xfe];
+            for u in text.trim_start_matches('\u{feff}').encode_utf16() {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+            buf
+        }
+    };
+    std::fs::write(dest, out).with_context(|| format!("writing {}", dest.display()))
+}
+
+/// Decodes a text file in UTF-8 (with or without a byte order mark) or
+/// UTF-16 with a byte order mark, as Xcode accepts for `.strings` files.
+fn decode_strings(bytes: &[u8]) -> Option<String> {
+    let utf16 = |b: &[u8], le: bool| {
+        let units: Vec<u16> = b
+            .chunks_exact(2)
+            .map(|c| {
+                if le {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    match bytes {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, true),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, false),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+        _ => String::from_utf8(bytes.to_vec()).ok(),
+    }
+}
+
+#[cfg(test)]
+mod xcframework_tests {
+    use super::xcframework_library;
+    use std::path::Path;
+
+    #[test]
+    fn picks_the_library_for_the_platform_and_arch() {
+        let dir =
+            std::env::temp_dir().join(format!("banane-xcfw-{}.xcframework", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = |id: &str, archs: &[&str], variant: Option<&str>| {
+            let mut d = plist::Dictionary::new();
+            d.insert("LibraryIdentifier".into(), id.into());
+            d.insert("LibraryPath".into(), "libgodot.a".into());
+            d.insert("SupportedPlatform".into(), "ios".into());
+            d.insert(
+                "SupportedArchitectures".into(),
+                plist::Value::Array(archs.iter().map(|&a| a.into()).collect()),
+            );
+            if let Some(v) = variant {
+                d.insert("SupportedPlatformVariant".into(), v.into());
+            }
+            plist::Value::Dictionary(d)
+        };
+        let mut info = plist::Dictionary::new();
+        info.insert(
+            "AvailableLibraries".into(),
+            plist::Value::Array(vec![
+                lib("ios-arm64", &["arm64"], None),
+                lib(
+                    "ios-arm64_x86_64-simulator",
+                    &["arm64", "x86_64"],
+                    Some("simulator"),
+                ),
+            ]),
+        );
+        plist::Value::Dictionary(info)
+            .to_file_xml(dir.join("Info.plist"))
+            .unwrap();
+        let rel =
+            |p: Option<std::path::PathBuf>| p.map(|p| p.strip_prefix(&dir).unwrap().to_path_buf());
+        assert_eq!(
+            rel(xcframework_library(&dir, "ios", None, "arm64").unwrap()).as_deref(),
+            Some(Path::new("ios-arm64/libgodot.a"))
+        );
+        assert_eq!(
+            rel(xcframework_library(&dir, "ios", Some("simulator"), "x86_64").unwrap()).as_deref(),
+            Some(Path::new("ios-arm64_x86_64-simulator/libgodot.a"))
+        );
+        assert_eq!(
+            xcframework_library(&dir, "ios", None, "x86_64").unwrap(),
+            None
+        );
+        assert_eq!(
+            xcframework_library(&dir, "xros", None, "arm64").unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod strings_tests {
+    use super::{compile_strings_file, decode_strings};
+
+    #[test]
+    fn decodes_utf8_and_utf16() {
+        assert_eq!(decode_strings(b"a = b;").as_deref(), Some("a = b;"));
+        assert_eq!(decode_strings(b"\xef\xbb\xbfa;").as_deref(), Some("a;"));
+        assert_eq!(
+            decode_strings(&[0xff, 0xfe, b'a', 0, b';', 0]).as_deref(),
+            Some("a;")
+        );
+        assert_eq!(
+            decode_strings(&[0xfe, 0xff, 0, b'a', 0, b';']).as_deref(),
+            Some("a;")
+        );
+        assert_eq!(decode_strings(&[0xff, 0xff]), None);
+    }
+
+    #[test]
+    fn compiles_to_a_binary_plist_by_default() {
+        let dir = std::env::temp_dir().join(format!("banane-strings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("InfoPlist.strings");
+        std::fs::write(
+            &src,
+            "/* Localized versions of Info.plist keys */\n\"CFBundleDisplayName\" = \"Hello\";\n",
+        )
+        .unwrap();
+        let out = dir.join("out.strings");
+        compile_strings_file(&src, &out, "").unwrap();
+        let v = plist::Value::from_file(&out).unwrap();
+        assert!(std::fs::read(&out).unwrap().starts_with(b"bplist00"));
+        assert_eq!(
+            v.as_dictionary()
+                .unwrap()
+                .get("CFBundleDisplayName")
+                .and_then(|v| v.as_string()),
+            Some("Hello")
+        );
+        compile_strings_file(&src, &out, "UTF-16").unwrap();
+        assert!(std::fs::read(&out)
+            .unwrap()
+            .starts_with(&[0xff, 0xfe, b'/', 0]));
+        std::fs::write(&src, "\"unterminated").unwrap();
+        assert!(compile_strings_file(&src, &out, "").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]

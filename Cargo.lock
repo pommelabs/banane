@@ -324,6 +324,7 @@ dependencies = [
  "image",
  "indexmap",
  "nib-archive",
+ "openstep-plist",
  "plist",
  "roxmltree",
  "serde_json",
