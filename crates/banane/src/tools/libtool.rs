@@ -24,6 +24,8 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         anyhow!("llvm-libtool-darwin was not found; install LLVM (it comes with lld and clang)")
     })?;
     let status = Command::new(&tool)
+        // Swift Build on Windows starts tools without a usable stdin.
+        .stdin(std::process::Stdio::null())
         .args(&args[1..])
         .status()
         .with_context(|| format!("running {}", tool.display()))?;

@@ -66,6 +66,8 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         }
     }
     let status = Command::new(&ld)
+        // Swift Build on Windows starts tools without a usable stdin.
+        .stdin(std::process::Stdio::null())
         .args(&out)
         .status()
         .with_context(|| format!("running {}", ld.display()))?;
@@ -142,6 +144,8 @@ fn compiler_rt(args: &[String]) -> Result<Option<PathBuf>> {
     let obj = tmp.join("os_version_check.o");
     std::fs::write(&src, COMPILER_RT_C)?;
     let status = Command::new(&tc.clang)
+        // Swift Build on Windows starts tools without a usable stdin.
+        .stdin(std::process::Stdio::null())
         .args(["-target", &target, "-O2", "-fPIC", "-c"])
         .arg(format!("-DBANANE_PLATFORM={number}"))
         .arg(&src)
@@ -156,6 +160,8 @@ fn compiler_rt(args: &[String]) -> Result<Option<PathBuf>> {
         .ok_or_else(|| anyhow!("building banane's compiler runtime needs llvm-libtool-darwin"))?;
     let staged = tmp.join("libbanane_rt.a");
     let status = Command::new(&libtool)
+        // Swift Build on Windows starts tools without a usable stdin.
+        .stdin(std::process::Stdio::null())
         .arg("-static")
         .arg("-o")
         .arg(&staged)
@@ -217,6 +223,8 @@ fn relocatable(args: &[String]) -> Result<u8> {
         .ok_or_else(|| anyhow!("ld -r needs llvm-libtool-darwin, which was not found"))?;
     let _ = std::fs::remove_file(&output);
     let status = Command::new(&libtool)
+        // Swift Build on Windows starts tools without a usable stdin.
+        .stdin(std::process::Stdio::null())
         .arg("-static")
         .arg("-o")
         .arg(&output)

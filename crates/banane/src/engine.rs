@@ -79,6 +79,21 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
                 .display()
                 .to_string(),
         ),
+        // By path: Swift Build looks bare names up without `.exe` on Windows.
+        (
+            "ASSETCATALOG_EXEC".into(),
+            dev.join("usr/bin")
+                .join(exe("actool"))
+                .display()
+                .to_string(),
+        ),
+        (
+            "IBC_EXEC".into(),
+            dev.join("usr/bin")
+                .join(exe("ibtool"))
+                .display()
+                .to_string(),
+        ),
         ("LM_SKIP_METADATA_EXTRACTION".into(), "YES".into()),
         ("DONT_RUN_SWIFT_STDLIB_TOOL".into(), "YES".into()),
         (
