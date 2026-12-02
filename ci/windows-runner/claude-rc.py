@@ -133,7 +133,7 @@ def serve():
 
     while True:
         log.write(f"\n[claude-rc {time.strftime('%Y-%m-%dT%H:%M:%S')} starting remote-control in {os.getcwd()}]\n")
-        proc = spawn(["remote-control", "--name", "banane-win"])
+        proc = spawn(["remote-control", "--name", "banane-win", "--spawn", "worktree"])
         status = pump(proc, log, answer)
         log.write(f"\n[claude-rc remote-control exited {status}; restarting in 60s]\n")
         time.sleep(60)
