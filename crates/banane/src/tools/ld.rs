@@ -218,20 +218,17 @@ fn relocatable(args: &[String]) -> Result<u8> {
         i += 1;
     }
     let output = output.ok_or_else(|| anyhow!("ld -r: no -o"))?;
-    let libtool = crate::tools::libtool::find()
-        .ok_or_else(|| anyhow!("ld -r needs llvm-libtool-darwin, which was not found"))?;
-    let _ = std::fs::remove_file(&output);
-    let status = Command::new(&libtool)
-        // Swift Build on Windows starts tools without a usable stdin.
-        .stdin(std::process::Stdio::null())
-        .arg("-static")
-        .arg("-o")
-        .arg(&output)
-        .args(&inputs)
-        .status()
-        .with_context(|| format!("running {}", libtool.display()))?;
-    if !status.success() {
-        bail!("ld -r: llvm-libtool-darwin failed");
+    // libtool falls back to llvm-ar where llvm-libtool-darwin is missing
+    // (LLVM for Windows).
+    let mut largs = vec![
+        "libtool".to_string(),
+        "-static".into(),
+        "-o".into(),
+        output.clone(),
+    ];
+    largs.extend(inputs.iter().map(|p| p.to_string_lossy().into_owned()));
+    if crate::tools::libtool::main(largs)? != 0 {
+        bail!("ld -r: libtool failed");
     }
     if let Some(d) = dep_info {
         let info = crate::tools::dependency_info(

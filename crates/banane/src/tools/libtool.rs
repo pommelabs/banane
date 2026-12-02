@@ -82,18 +82,15 @@ fn static_with_llvm_ar(args: &[String]) -> Result<u8> {
         .with_context(|| format!("running {}", ar.display()))?;
     if status.success() {
         if let Some(path) = dep_info {
-            // Swift Build reads this back, so it must exist. ld64's format:
-            // records of an opcode byte and a NUL-terminated string.
-            let mut d = vec![0x00];
-            d.extend_from_slice(b"banane-libtool\0");
-            for i in &inputs {
-                d.push(0x10);
-                d.extend_from_slice(i.as_bytes());
-                d.push(0);
-            }
-            d.push(0x40);
-            d.extend_from_slice(out.as_bytes());
-            d.push(0);
+            // Swift Build reads this back, so it must exist.
+            let d = crate::tools::dependency_info(
+                concat!("banane-libtool-", env!("CARGO_PKG_VERSION")),
+                &inputs
+                    .iter()
+                    .map(std::path::PathBuf::from)
+                    .collect::<Vec<_>>(),
+                &[std::path::PathBuf::from(&out)],
+            );
             std::fs::write(&path, d).with_context(|| format!("writing {path}"))?;
         }
     }
