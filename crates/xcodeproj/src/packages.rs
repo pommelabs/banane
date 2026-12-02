@@ -39,8 +39,8 @@ pub struct PackageRef {
 /// SwiftPM's identity for a package URL or path.
 pub fn identity(location: &str) -> String {
     let last = location
-        .trim_end_matches('/')
-        .rsplit(['/', ':'])
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\', ':'])
         .next()
         .unwrap_or(location);
     last.strip_suffix(".git").unwrap_or(last).to_lowercase()
@@ -149,5 +149,9 @@ mod tests {
         );
         assert_eq!(identity("git@github.com:Foo/Bar"), "bar");
         assert_eq!(identity("/src/MyPackage/"), "mypackage");
+        assert_eq!(
+            identity(r"D:\a\SourcePackages\checkouts\swift-collections"),
+            "swift-collections"
+        );
     }
 }
