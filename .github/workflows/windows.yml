@@ -177,6 +177,13 @@ jobs:
           # Ruby's FFI looks for "libcurl.dll"; MSYS2 names it libcurl-4.dll.
           /c/msys64/usr/bin/bash.exe -lc 'pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-curl'
           cp /c/msys64/ucrt64/bin/libcurl-4.dll /c/msys64/ucrt64/bin/libcurl.dll
+      - name: Give script phases a /bin/sh
+        run: |
+          # Swift Build runs script phases as `/bin/sh -c`, which Windows
+          # looks up as \bin\sh.exe on the build's drive. banane named sh
+          # passes them to Git's bash (crates/banane/src/tools/sh.rs).
+          mkdir -p /d/bin
+          cp target/release/banane.exe /d/bin/sh.exe
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"

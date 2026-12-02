@@ -76,7 +76,8 @@ pub const INTERNAL_TOOLS: &[(&str, ToolMain)] = &[
     ("libtool", libtool::main),
     ("ld64.lld", ld::main),
     ("cmd", cmd::main),
-    ("banane-sh", sh::main),
+    // Swift Build runs script phases as `/bin/sh -c`; see tools/sh.rs.
+    ("sh", sh::main),
     ("banane-preview-macros", preview_macros::main),
 ];
 

@@ -1,8 +1,7 @@
-//! `banane-sh`: the shell for Run Script phases on Windows, where a
-//! project's `/bin/sh` does not exist. Swift Build runs
-//! `<shellPath> -c <script file>`; a POSIX shell would read the Windows
-//! path's backslashes as escapes, so banane passes the script to Git for
-//! Windows' bash as a file, with forward slashes.
+//! `sh`: the shell for Run Script phases on Windows. Swift Build runs every
+//! script phase as `/bin/sh -c <script file>`, which Windows resolves to
+//! `\bin\sh.exe` on the current drive; a copy of banane there, named
+//! `sh.exe`, hands the script to Git for Windows' bash.
 
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
