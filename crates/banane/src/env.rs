@@ -30,6 +30,30 @@ fn config_path() -> PathBuf {
     home().join("config.json")
 }
 
+/// `std::fs::canonicalize`, but on Windows without the `\\?\` prefix it adds
+/// when it can be dropped. clang and lld append `/`-separated paths (such as
+/// `System/Library/Frameworks` under `-isysroot`), and Windows treats `/` in a
+/// `\\?\` path as part of a file name, so nothing under it would be found.
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_verbatim)
+}
+
+/// Turns `\\?\C:\dir` into `C:\dir` and `\\?\UNC\server\share` into
+/// `\\server\share`; leaves every other path, and every path off Windows, alone.
+pub fn strip_verbatim(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    let Some(s) = path.to_str() else { return path };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 pub fn load_config() -> Value {
     std::fs::read_to_string(config_path())
         .ok()
@@ -76,7 +100,8 @@ impl Sdk {
             .unwrap_or("iphoneos")
             .to_string();
         Ok(Sdk {
-            path: path.to_path_buf(),
+            // Configs written before canonicalize() existed hold \\?\ paths.
+            path: strip_verbatim(path.to_path_buf()),
             platform,
             version: s("Version"),
             canonical_name: s("CanonicalName"),
@@ -176,7 +201,7 @@ pub fn swift_version(swiftc: &Path) -> Result<String> {
 /// platform-neutral parts (clang's headers, the shims, compiler plugins) and
 /// that module map.
 pub fn swift_resource_dir(swiftc: &Path) -> Result<PathBuf> {
-    let swiftc = std::fs::canonicalize(swiftc).unwrap_or_else(|_| swiftc.to_path_buf());
+    let swiftc = canonicalize(swiftc).unwrap_or_else(|_| swiftc.to_path_buf());
     let lib = swiftc
         .parent()
         .and_then(Path::parent)
@@ -342,4 +367,22 @@ pub fn llvm_tool(name: &str) -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::strip_verbatim;
+    use std::path::PathBuf;
+
+    #[test]
+    fn strips_verbatim_prefixes() {
+        let s = |p: &str| strip_verbatim(PathBuf::from(p));
+        assert_eq!(s(r"\\?\D:\a\cerise\sdk"), PathBuf::from(r"D:\a\cerise\sdk"));
+        assert_eq!(
+            s(r"\\?\UNC\server\share\x"),
+            PathBuf::from(r"\\server\share\x")
+        );
+        assert_eq!(s(r"C:\plain"), PathBuf::from(r"C:\plain"));
+        assert_eq!(s(r"\\?\Volume{abc}\x"), PathBuf::from(r"\\?\Volume{abc}\x"));
+    }
 }
