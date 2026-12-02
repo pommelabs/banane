@@ -112,6 +112,26 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
     if let Some(swiftc) = &tc.swiftc {
         let rdir = env::swift_resource_dir(swiftc)?;
         o.push(("SWIFT_RESOURCE_DIR".into(), rdir.display().to_string()));
+        // Xcode's clang searches its toolchain's usr/include after the
+        // SDK's, which is where `#include <swift/bridging>` (Swift and C++
+        // interop annotations) comes from. The Swift toolchain has the same
+        // directory.
+        if let Some(inc) = swiftc
+            .parent()
+            .and_then(Path::parent)
+            .map(|usr| usr.join("include"))
+            .filter(|d| d.join("swift").join("bridging").is_file())
+        {
+            let inc = quote_setting(&inc.display().to_string());
+            o.push((
+                "OTHER_CFLAGS".into(),
+                format!("$(inherited) -idirafter {inc}"),
+            ));
+            // And for Swift's Clang importer, for C++ interop.
+            if let Some((_, flags)) = o.iter_mut().find(|(k, _)| k == "OTHER_SWIFT_FLAGS") {
+                flags.push_str(&format!(" -Xcc -idirafter -Xcc {inc}"));
+            }
+        }
     }
     // dSYMs need dsymutil; use it when the toolchain has one.
     if which_in(&tool_path(tc), &exe("dsymutil")).is_none() {

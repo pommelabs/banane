@@ -100,6 +100,28 @@ export HERMES_CLI_PATH="$PWD/node_modules/hermes-compiler/hermesc/linux64-bin/he
 React Native's Swift Package Manager setup (`npx react-native spm`) runs
 `plutil` and `otool`; `banane install-tools` provides both, along with `nm`,
 `strip`, `size`, `install_name_tool` and `lipo`, which run LLVM's tools.
+`install-tools` also provides `command`, which macOS has as a program and
+React Native's CocoaPods scripts run without a shell (`command -v ccache`).
+
+### CocoaPods, React Native and Expo on Linux
+
+Scripts that come with CocoaPods, React Native and Expo expect a Mac's
+`/bin/sh`, which is bash: CocoaPods' generated scripts use `set -o pipefail`,
+React Native's use `source`. On Debian and Ubuntu, where `/bin/sh` is dash,
+make it bash (`sudo ln -sf bash /bin/sh`); `banane doctor` warns when it
+isn't. They also need `rsync`.
+
+Expo's `pod install` checks its prebuilt modules with bsdtar's member
+globs. With GNU tar, export `TAR_OPTIONS=--wildcards` first, or every Expo
+module is built from source.
+
+Expo apps get through `pod install` and Expo's build phases, including the
+one that builds ExpoModulesJSI's xcframework with `xcodebuild -scheme
+ExpoModulesJSI` in its Swift package: banane builds a package's product the
+way Xcode does when there's no project in the directory. They don't build
+yet: cerise lacks the parts of UIKit that react-native-screens, reanimated
+and gesture-handler use, and the Swift modules (Combine, os, CryptoKit,
+WebKit) that Expo's own modules import.
 
 ## Use
 

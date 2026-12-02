@@ -81,15 +81,20 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         let f = crate::tools::lookup(tool).expect("listed tool");
         return f(sub);
     }
-    if tool == "clang" || tool == "clang++" || tool == "cc" || tool == "c++" {
-        if let Ok(sdk) = env::find_sdk(sdk_name.as_deref()) {
-            cmd.env("SDKROOT", &sdk.path);
-        }
-    }
     let mut rest: Vec<String> = args[i + 1..].to_vec();
     if tool == "clang" || tool == "clang++" || tool == "cc" || tool == "c++" {
+        let sdk = env::find_sdk(sdk_name.as_deref());
+        if let Ok(sdk) = &sdk {
+            cmd.env("SDKROOT", &sdk.path);
+        }
         let tc = env::toolchain()?;
         rest = apple_clang_args(rest, sdk_name.as_deref(), &tc.ld.0);
+        // cerise has no macOS SDK. Tools that link a macOS stub (Expo's
+        // create-stub-xcframework.sh makes an empty dylib that CocoaPods only
+        // inspects) get one without libSystem rather than a link error.
+        if sdk.is_err() && sdk_name.as_deref().is_some_and(|n| n.starts_with("macosx")) {
+            rest.insert(0, "-nostdlib".into());
+        }
     }
     let status = cmd.args(&rest).status()?;
     Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
@@ -162,10 +167,18 @@ fn apple_clang_args(
         .filter(|(_, a)| *a == "-arch")
         .filter_map(|(i, _)| args.get(i + 1).cloned())
         .collect();
-    let Some(arch) = archs.first().cloned() else {
-        return args;
+    // With no -arch, Apple's clang builds for the host, an arm64 Mac, or
+    // for arm64 when an SDK is named.
+    let arch = match (archs.first(), sdk_name) {
+        (Some(a), _) => a.clone(),
+        (None, Some(_)) => "arm64".to_string(),
+        (None, None) => return args,
     };
-    let mut os = "ios";
+    let mut os = if sdk_name.is_some_and(|n| n.starts_with("macosx")) {
+        "macos"
+    } else {
+        "ios"
+    };
     let mut version = String::new();
     let mut simulator = sdk_name.is_some_and(|n| n.contains("simulator"));
     let mut versioned = None;
@@ -253,5 +266,14 @@ mod tests {
             v("-target x -c a.c")
         );
         assert_eq!(apple_clang_args(v("--version"), None, ld), v("--version"));
+        // No -arch but an SDK: arm64 for that SDK's platform.
+        assert_eq!(
+            apple_clang_args(v("-x c - -dynamiclib -o stub"), Some("macosx"), ld),
+            v("--target=arm64-apple-macos -fuse-ld=lld --ld-path=/llvm/bin/ld64.lld -x c - -dynamiclib -o stub")
+        );
+        assert_eq!(
+            apple_clang_args(v("-c a.c"), Some("iphonesimulator"), ld),
+            v("--target=arm64-apple-ios-simulator -c a.c")
+        );
     }
 }

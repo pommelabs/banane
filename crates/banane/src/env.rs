@@ -2,6 +2,10 @@
 //!
 //! - `BANANE_HOME` (default `~/.banane`, or `%LOCALAPPDATA%\banane` on Windows)
 //!   holds `config.json`, which records installed SDKs and the active toolchain.
+//!   Without it, a tool run from `BANANE_HOME/bin` (`banane install-tools`)
+//!   or the developer directory finds the home it was installed in, so
+//!   scripts that clear the environment (`env -i PATH="$PATH" xcodebuild`,
+//!   as Expo's do) still reach the same SDKs and toolchain.
 //! - `DEVELOPER_DIR` is honoured for `xcode-select -p`, as on a Mac.
 //! - `SDKROOT` may be set to an SDK path or name and overrides the config.
 //! - `BANANE_TOOLCHAIN` may point at a toolchain directory (with `bin/clang`
@@ -15,6 +19,10 @@ pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("BANANE_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(h);
     }
+    static INVOKED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    if let Some(h) = INVOKED.get_or_init(invoked_home) {
+        return h.clone();
+    }
     if cfg!(windows) {
         if let Some(l) = std::env::var_os("LOCALAPPDATA") {
             return PathBuf::from(l).join("banane");
@@ -24,6 +32,27 @@ pub fn home() -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .unwrap_or_default();
     PathBuf::from(user).join(".banane")
+}
+
+/// The banane home a tool was run from: the nearest directory above the
+/// program, as invoked (not with links resolved), that has a `config.json`.
+fn invoked_home() -> Option<PathBuf> {
+    let argv0 = PathBuf::from(std::env::args_os().next()?);
+    let program = if argv0.components().count() > 1 {
+        argv0
+    } else {
+        let names = [argv0.clone(), argv0.with_extension("exe")];
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .flat_map(|d| names.iter().map(move |n| d.join(n)))
+            .find(|p| p.is_file())?
+    };
+    program
+        .parent()?
+        .ancestors()
+        .skip(1)
+        .take(3)
+        .find(|d| d.join("config.json").is_file())
+        .map(Path::to_path_buf)
 }
 
 fn config_path() -> PathBuf {
