@@ -56,6 +56,26 @@ pub fn resolve(
         std::fs::copy(resolved_file, &root_resolved)?;
     }
 
+    if !quiet {
+        println!("Resolve Package Graph\n");
+    }
+    let pif = package_graph_pif(&root, source_packages, tc)?;
+    // Like Xcode, record the resolved versions for the workspace.
+    if !resolved_file.exists() && root_resolved.is_file() {
+        if let Some(dir) = resolved_file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::copy(&root_resolved, resolved_file)?;
+    }
+
+    from_pif(pif, &root)
+}
+
+/// Resolves the package at `package` with the toolchain's `swift build`
+/// into `scratch` (checkouts and all) and returns the PIF SwiftPM writes for
+/// it and its dependencies, in the shape Xcode's own copy of SwiftPM's PIF
+/// builder gives: dynamic library products are frameworks.
+pub fn package_graph_pif(package: &Path, scratch: &Path, tc: &Toolchain) -> Result<Vec<Value>> {
     let swift_build = tc
         .swiftc
         .as_ref()
@@ -63,19 +83,17 @@ pub fn resolve(
         .map(|d| d.join(crate::engine::exe("swift-build")))
         .filter(|p| p.is_file())
         .ok_or_else(|| anyhow!("Swift packages need a Swift toolchain with swift-build (banane toolchain use-swift DIR)"))?;
-    let pif_path = source_packages.join("manifest.pif");
+    let pif_path = scratch.join("manifest.pif");
     let _ = std::fs::remove_file(&pif_path);
-    if !quiet {
-        println!("Resolve Package Graph\n");
-    }
     // SwiftPM writes the PIF while planning, before it looks for the
     // target. Naming a target that doesn't exist stops it there, so nothing
     // is built for the host.
     let out = Command::new(&swift_build)
         .arg("--package-path")
-        .arg(&root)
+        .arg(package)
         .arg("--scratch-path")
-        .arg(source_packages)
+        .arg(scratch)
+        .arg("--experimental-build-dylibs-as-frameworks")
         .args(["--target", "__banane_no_such_target__"])
         .output()
         .with_context(|| format!("running {}", swift_build.display()))?;
@@ -86,17 +104,46 @@ pub fn resolve(
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    // Like Xcode, record the resolved versions for the workspace.
-    if !resolved_file.exists() && root_resolved.is_file() {
-        if let Some(dir) = resolved_file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::copy(&root_resolved, resolved_file)?;
-    }
+    serde_json::from_slice(&std::fs::read(&pif_path)?)
+        .with_context(|| format!("reading {}", pif_path.display()))
+}
 
-    let pif: Vec<Value> = serde_json::from_slice(&std::fs::read(&pif_path)?)
-        .with_context(|| format!("reading {}", pif_path.display()))?;
-    from_pif(pif, &root)
+/// The GUID of the target `xcodebuild -scheme NAME` builds in a package
+/// opened on its own: Xcode makes a scheme for each library product, named
+/// after it, and one for each target.
+pub fn scheme_target(pif: &[Value], package: &Path, scheme: &str) -> Result<String> {
+    let package = crate::env::canonicalize(package).unwrap_or_else(|_| package.to_path_buf());
+    let mut ours: HashSet<String> = HashSet::new();
+    for o in pif {
+        let c = &o["contents"];
+        if o["type"] == "project" {
+            let dir = PathBuf::from(c["projectDirectory"].as_str().unwrap_or(""));
+            if crate::env::canonicalize(&dir).unwrap_or(dir) == package {
+                for t in c["targets"].as_array().into_iter().flatten() {
+                    ours.insert(t.as_str().unwrap_or("").to_string());
+                }
+            }
+        }
+    }
+    let targets: Vec<&Value> = pif
+        .iter()
+        .filter(|o| o["type"] == "target")
+        .filter(|o| ours.contains(o["signature"].as_str().unwrap_or("")))
+        .map(|o| &o["contents"])
+        .collect();
+    let product = format!("{scheme}-product");
+    targets
+        .iter()
+        .find(|c| c["name"] == product.as_str())
+        .or_else(|| targets.iter().find(|c| c["name"] == scheme))
+        .and_then(|c| c["guid"].as_str())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            anyhow!(
+                "the package at {} does not contain a scheme named {scheme}",
+                package.display()
+            )
+        })
 }
 
 /// Keeps the dependency packages' projects and targets, and maps their

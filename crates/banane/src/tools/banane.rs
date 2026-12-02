@@ -209,5 +209,17 @@ fn doctor() -> Result<u8> {
             println!("FAIL  SDK: {e}");
         }
     }
+    // On a Mac, /bin/sh is bash, and scripts that come with projects rely on
+    // it: CocoaPods' generated scripts use `set -o pipefail`, React Native's
+    // use `source`. Swift Build runs them as they are.
+    if cfg!(unix) && !cfg!(target_os = "macos") {
+        let sh = std::fs::canonicalize("/bin/sh").ok();
+        if sh.as_ref().is_some_and(|p| p.file_name().is_some_and(|n| n != "bash")) {
+            println!(
+                "warn  /bin/sh is {}, not bash as on a Mac; CocoaPods and React Native script phases need bash there",
+                sh.map(|p| p.display().to_string()).unwrap_or_default()
+            );
+        }
+    }
     Ok(if ok { 0 } else { 1 })
 }

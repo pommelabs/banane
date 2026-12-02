@@ -164,6 +164,14 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         return export_archive(&o);
     }
 
+    if o.project.is_none()
+        && o.workspace.is_none()
+        && xcodeproj::find_project_in(Path::new(".")).is_err()
+        && Path::new("Package.swift").is_file()
+    {
+        return build_package(&o);
+    }
+
     let project = open_project(&o)?;
     if let Some(out) = &o.dump_pif {
         // Swift Build runs `xcodebuild -dumpPIF PATH -project P` to read an
@@ -343,21 +351,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                         quiet: o.quiet,
                     },
                 )?;
-                for (rule, out) in &outcome.failed_output {
-                    let step = rule.split_whitespace().next().unwrap_or("");
-                    gaps.extend(match step {
-                        "CompileC" => {
-                            gaps_from_clang(out, TOOL, rule.split_whitespace().nth(2).unwrap_or(""))
-                        }
-                        "SwiftCompile"
-                        | "SwiftDriver"
-                        | "SwiftEmitModule"
-                        | "CompileSwift"
-                        | "CompileSwiftSources" => gaps_from_swiftc(out, TOOL),
-                        "Ld" => gaps_from_linker(out, TOOL),
-                        _ => Vec::new(),
-                    });
-                }
+                gaps.extend(engine_gaps(&outcome));
                 if !outcome.succeeded {
                     failed.extend(outcome.failed);
                     if failed.is_empty() {
@@ -517,6 +511,130 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         }
     }
     Ok(code)
+}
+
+/// Gaps from the output of the steps Swift Build reported as failed.
+fn engine_gaps(outcome: &crate::engine::Outcome) -> Vec<Gap> {
+    let mut gaps = Vec::new();
+    for (rule, out) in &outcome.failed_output {
+        let step = rule.split_whitespace().next().unwrap_or("");
+        gaps.extend(match step {
+            "CompileC" => gaps_from_clang(out, TOOL, rule.split_whitespace().nth(2).unwrap_or("")),
+            "SwiftCompile"
+            | "SwiftDriver"
+            | "SwiftEmitModule"
+            | "CompileSwift"
+            | "CompileSwiftSources" => gaps_from_swiftc(out, TOOL),
+            "Ld" => gaps_from_linker(out, TOOL),
+            _ => Vec::new(),
+        });
+    }
+    gaps
+}
+
+/// `xcodebuild build -scheme NAME` in a Swift package's directory, with no
+/// project: Xcode opens the package and builds the product or target the
+/// scheme is named after. Expo's ExpoModulesJSI builds its xcframework
+/// this way, from a CocoaPods script phase.
+fn build_package(o: &Opts) -> Result<u8> {
+    let dir = crate::engine::swift_build_dir().ok_or_else(|| {
+        anyhow!("building a Swift package needs Swift Build (banane toolchain use-swift-build DIR)")
+    })?;
+    let scheme = o
+        .scheme
+        .clone()
+        .ok_or_else(|| anyhow!("building a Swift package needs -scheme"))?;
+    let actions = if o.actions.is_empty() {
+        vec!["build".to_string()]
+    } else {
+        o.actions.clone()
+    };
+    if let Some(a) = actions.iter().find(|a| a.as_str() != "build") {
+        let g = Gap::new(
+            Kind::UnsupportedFeature,
+            TOOL,
+            "action",
+            "banane:xcodebuild",
+            &format!("package action {a}"),
+            &format!("xcodebuild action '{a}' is not supported for Swift packages yet"),
+        );
+        eprintln!("error: {}", g.message);
+        build_gaps::record(std::slice::from_ref(&g));
+        return Ok(65);
+    }
+    let package = abs(Path::new("."));
+    let configuration = o.configuration.clone().unwrap_or_else(|| "Debug".into());
+    let sdk_name = o.sdk.clone().or_else(|| {
+        o.destination_simulator
+            .map(|sim| if sim { "iphonesimulator" } else { "iphoneos" }.to_string())
+    });
+    let sdk = env::find_sdk(sdk_name.as_deref())?;
+    let derived = o
+        .derived_data
+        .clone()
+        .map(|d| abs(&d))
+        .unwrap_or_else(|| package.join(".build/banane-DerivedData"));
+    let setting = |k: &str, default: PathBuf| {
+        o.overrides
+            .iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| default.display().to_string())
+    };
+    let symroot = setting("SYMROOT", derived.join("Build/Products"));
+    let objroot = setting("OBJROOT", derived.join("Build/Intermediates.noindex"));
+    let tc = env::toolchain()?;
+    std::fs::create_dir_all(&derived)?;
+    if !o.quiet {
+        println!("Resolve Package Graph\n");
+    }
+    let pif = crate::spm::package_graph_pif(&package, &derived.join("SourcePackages"), &tc)?;
+    let guid = crate::spm::scheme_target(&pif, &package, &scheme)?;
+    if !o.quiet {
+        println!("=== BUILD SCHEME {scheme} OF PACKAGE WITH CONFIGURATION {configuration} ===\n");
+    }
+    let outcome = crate::engine::build(
+        &dir,
+        &tc,
+        &crate::engine::Request {
+            pif: &serde_json::Value::Array(pif),
+            targets: &[guid],
+            configuration: &configuration,
+            sdk: sdk_name.as_ref().map(|_| &sdk),
+            action: "build",
+            symroot: &symroot,
+            objroot: &objroot,
+            derived_data: &derived,
+            overrides: &o.overrides,
+            quiet: o.quiet,
+        },
+    )?;
+    let mut gaps = engine_gaps(&outcome);
+    let mut seen = std::collections::HashSet::new();
+    gaps.retain(|g| seen.insert(g.fingerprint.clone()));
+    if !gaps.is_empty() {
+        build_gaps::record(&gaps);
+    }
+    if outcome.succeeded {
+        println!("** BUILD SUCCEEDED **\n");
+        return Ok(0);
+    }
+    eprintln!("\n** BUILD FAILED **\n\nThe following build commands failed:");
+    for f in &outcome.failed {
+        eprintln!("\t{f}");
+    }
+    eprintln!("({} failures)", outcome.failed.len());
+    for g in &gaps {
+        eprintln!(
+            "banane: gap {} {} {} {}",
+            g.fingerprint,
+            g.kind.as_str(),
+            g.component,
+            g.subject
+        );
+    }
+    Ok(65)
 }
 
 fn open_project(o: &Opts) -> Result<Project> {
