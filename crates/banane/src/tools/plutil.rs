@@ -98,12 +98,21 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     Ok(status)
 }
 
+/// Writes `v` to `dest`, or to stdout when `dest` is `-`, as Apple's
+/// plutil does.
 fn write_format(v: &plist::Value, fmt: &str, dest: &Path) -> Result<()> {
+    let mut buf = Vec::new();
     match fmt {
-        "xml1" => v.to_file_xml(dest)?,
-        "binary1" => v.to_file_binary(dest)?,
-        "json" => std::fs::write(dest, serde_json::to_string(&to_json(v))?)?,
+        "xml1" => v.to_writer_xml(&mut buf)?,
+        "binary1" => v.to_writer_binary(&mut buf)?,
+        "json" => buf = serde_json::to_string(&to_json(v))?.into_bytes(),
         other => bail!("unknown format specifier: {other} (use xml1, binary1 or json)"),
+    }
+    if dest == Path::new("-") {
+        use std::io::Write;
+        std::io::stdout().write_all(&buf)?;
+    } else {
+        std::fs::write(dest, buf)?;
     }
     Ok(())
 }
