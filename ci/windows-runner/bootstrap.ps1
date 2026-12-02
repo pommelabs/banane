@@ -61,7 +61,6 @@ Set-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock 
 # Defender scanning every object file slows builds a lot; GitHub's images
 # turn it off entirely. Exclude only the build and toolchain folders.
 foreach ($d in 'C:\actions-runner', 'C:\dev', 'C:\rust', 'C:\msys64', 'C:\bin') {
-    New-Item -ItemType Directory -Force $d | Out-Null
     Add-MpPreference -ExclusionPath $d -ErrorAction SilentlyContinue
 }
 
@@ -131,7 +130,14 @@ Install-Choco python311 --params "/InstallDir:C:\Python311"
 # The workflow calls python3; Windows only has a Store stub by that name.
 Copy-Item -Force C:\Python311\python.exe C:\Python311\python3.exe
 Install-Choco nodejs-lts
-Install-Choco msys2 --params "/InstallDir:C:\msys64 /NoUpdate"
+# MSYS2's own self-extracting archive; its Chocolatey package skips
+# extracting into a folder that already exists.
+if (-not (Test-Path C:\msys64\usr\bin\bash.exe)) {
+    Get-File https://repo.msys2.org/distrib/msys2-x86_64-latest.sfx.exe "$dl\msys2.sfx.exe"
+    Invoke-Installer "$dl\msys2.sfx.exe" @('-y', '-oC:\')
+    # The first login shell sets up the keyring and home folders.
+    & C:\msys64\usr\bin\bash.exe -lc 'true'
+}
 Install-Choco ruby
 # CocoaPods needs libcurl from MSYS2's UCRT64 environment.
 & C:\msys64\usr\bin\bash.exe -lc 'pacman -S --noconfirm --needed mingw-w64-ucrt-x86_64-curl'
