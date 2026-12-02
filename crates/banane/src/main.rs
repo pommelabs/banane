@@ -54,13 +54,19 @@ fn run(tool: tools::ToolMain, args: Vec<String>) -> ExitCode {
     }
 }
 
-/// The tool name from argv[0]: file name without directory or `.exe`.
+/// The tool name from argv[0]: file name without directory or `.exe`
+/// (in any case: Windows can start a program as `rsync.EXE`).
 fn tool_name(argv0: &str) -> String {
     let file = Path::new(argv0)
         .file_name()
         .and_then(|f| f.to_str())
         .unwrap_or(argv0);
-    file.strip_suffix(".exe").unwrap_or(file).to_string()
+    match file.len().checked_sub(4) {
+        Some(i) if file.is_char_boundary(i) && file[i..].eq_ignore_ascii_case(".exe") => {
+            file[..i].to_string()
+        }
+        _ => file.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -69,5 +75,6 @@ mod tests {
     fn tool_name_strips_dirs_and_exe() {
         assert_eq!(super::tool_name("/opt/banane/bin/xcodebuild"), "xcodebuild");
         assert_eq!(super::tool_name("xcrun.exe"), "xcrun");
+        assert_eq!(super::tool_name("rsync.EXE"), "rsync");
     }
 }
