@@ -68,8 +68,18 @@ and runs it, with cerise as the SDK and banane's tools in place of Xcode's:
 
 ```sh
 banane toolchain use-swift /path/to/swift-6.4.3-RELEASE-ubuntu24.04   # swiftc, swift-build
-banane toolchain use-swift-build /path/to/swift-build/.build/release    # has swbuild
+scripts/build-swift-build.sh                                           # builds swbuild, then uses it
 ```
+
+`scripts/build-swift-build.sh` checks out Swift Build's pinned release into
+`~/.banane/swift-build`, applies banane's patches from
+`patches/swift-build`, builds `swbuild` with the toolchain's `swift` (10 to
+15 minutes the first time) and runs `banane toolchain use-swift-build` on
+the result. The patches make parts of Swift Build that only work on macOS
+work on Linux and Windows too, such as reading the Mach-O files in binary
+XCFrameworks. They are meant for upstream; a `swbuild` built some other way
+works with `banane toolchain use-swift-build <dir>` as before, without
+what the patches add.
 
 `BANANE_ENGINE=native` switches back to banane's built-in build steps.
 Swift packages are resolved with the toolchain's `swift build` into
