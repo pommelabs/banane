@@ -608,6 +608,18 @@ impl<'a> Pif<'a> {
                 deps.push(json!({"guid": guid, "platformFilters": []}));
             }
         }
+        // Xcode also builds a package product that a target only links (a
+        // Frameworks phase entry with no packageProductDependencies entry, as
+        // in VLC for iOS); Swift Build doesn't find that dependency itself.
+        for ph in &phases {
+            for bf in ph["buildFiles"].as_array().into_iter().flatten() {
+                if let Some(guid) = bf["targetReference"].as_str() {
+                    if guid.starts_with("PACKAGE-PRODUCT:") && seen.insert(guid.to_string()) {
+                        deps.push(json!({"guid": guid, "platformFilters": []}));
+                    }
+                }
+            }
+        }
         let list = t.get_str("buildConfigurationList").unwrap_or("");
         let configs = self.configurations(list)?;
         let mut c = json!({
