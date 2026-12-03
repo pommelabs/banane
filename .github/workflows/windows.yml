@@ -140,7 +140,7 @@ jobs:
           "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
           rev=$(python3 - "$RUNNER_TEMP/flutter/DEPS" <<'PY'
           import re, sys
-          print(re.search(r"'dart_revision':\s*'([0-9a-f]{40})'", open(sys.argv[1]).read()).group(1))
+          print(re.search(r"'dart_revision':\s*'([0-9a-f]{40})'", open(sys.argv[1], encoding="utf-8").read()).group(1))
           PY
           )
           echo "DART_REVISION=$rev" >> "$GITHUB_ENV"
@@ -279,7 +279,7 @@ jobs:
           "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
           rev=$(python3 - "$RUNNER_TEMP/flutter/DEPS" <<'PY'
           import re, sys
-          print(re.search(r"'dart_revision':\s*'([0-9a-f]{40})'", open(sys.argv[1]).read()).group(1))
+          print(re.search(r"'dart_revision':\s*'([0-9a-f]{40})'", open(sys.argv[1], encoding="utf-8").read()).group(1))
           PY
           )
           echo "DART_REVISION=$rev" >> "$GITHUB_ENV"
