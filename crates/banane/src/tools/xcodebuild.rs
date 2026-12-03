@@ -1508,6 +1508,7 @@ impl<'a> Builder<'a> {
                 "linked without libswiftCompatibility56 and friends, which Xcode adds for deployment targets before iOS 15.4; the app runs on newer iOS only",
             ));
         }
+        args.extend(swift_language_flags(|k| s.get(k), major));
         for d in split_list(&s.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS")) {
             if d != "$(inherited)" {
                 args.push(format!("-D{d}"));
@@ -2601,6 +2602,76 @@ fn decode_strings(bytes: &[u8]) -> Option<String> {
         [0xfe, 0xff, rest @ ..] => utf16(rest, false),
         [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
         _ => String::from_utf8(bytes.to_vec()).ok(),
+    }
+}
+
+/// The concurrency settings of Xcode's new-project template as swiftc
+/// flags, in the order Xcode 27.2 passes them: the default actor isolation,
+/// then the upcoming features that approachable concurrency and the
+/// per-feature settings turn on. `swift_major` is the language mode.
+fn swift_language_flags(get: impl Fn(&str) -> String, swift_major: &str) -> Vec<String> {
+    let mut flags = Vec::new();
+    if get("SWIFT_DEFAULT_ACTOR_ISOLATION") == "MainActor" {
+        flags.push("-default-isolation=MainActor".to_string());
+    }
+    let mut features: Vec<&str> = Vec::new();
+    if get("SWIFT_APPROACHABLE_CONCURRENCY") == "YES" {
+        // Swift 6 mode already has the first three.
+        if swift_major.parse::<u32>().unwrap_or(5) < 6 {
+            features.extend([
+                "DisableOutwardActorInference",
+                "InferSendableFromCaptures",
+                "GlobalActorIsolatedTypesUsability",
+            ]);
+        }
+    }
+    if get("SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY") == "YES" {
+        features.push("MemberImportVisibility");
+    }
+    if get("SWIFT_APPROACHABLE_CONCURRENCY") == "YES" {
+        features.extend([
+            "InferIsolatedConformances",
+            "NonisolatedNonsendingByDefault",
+        ]);
+    }
+    for f in features {
+        flags.extend(["-enable-upcoming-feature".to_string(), f.to_string()]);
+    }
+    flags
+}
+
+#[cfg(test)]
+mod swift_flags_tests {
+    use super::swift_language_flags;
+
+    #[test]
+    fn passes_the_template_concurrency_settings_as_xcode_does() {
+        let template = |k: &str| {
+            match k {
+                "SWIFT_DEFAULT_ACTOR_ISOLATION" => "MainActor",
+                "SWIFT_APPROACHABLE_CONCURRENCY" => "YES",
+                "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY" => "YES",
+                _ => "",
+            }
+            .to_string()
+        };
+        // apps/hello-swiftui's reference build in pommelabs/conformance.
+        assert_eq!(
+            swift_language_flags(template, "5").join(" "),
+            "-default-isolation=MainActor \
+             -enable-upcoming-feature DisableOutwardActorInference \
+             -enable-upcoming-feature InferSendableFromCaptures \
+             -enable-upcoming-feature GlobalActorIsolatedTypesUsability \
+             -enable-upcoming-feature MemberImportVisibility \
+             -enable-upcoming-feature InferIsolatedConformances \
+             -enable-upcoming-feature NonisolatedNonsendingByDefault"
+        );
+        assert_eq!(
+            swift_language_flags(template, "6").len(),
+            1 + 2 * 3,
+            "Swift 6 already has three of the features"
+        );
+        assert!(swift_language_flags(|_| String::new(), "5").is_empty());
     }
 }
 
