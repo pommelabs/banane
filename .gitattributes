@@ -1,0 +1,2 @@
+# Patches apply byte for byte; keep their line endings on Windows checkouts.
+/patches/** -text

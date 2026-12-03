@@ -7,6 +7,7 @@ pub mod cctools;
 pub mod cmd;
 pub mod codesign;
 pub mod command;
+pub mod copypng;
 pub mod ditto;
 pub mod ibtool;
 pub mod ld;
@@ -39,6 +40,7 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("lipo", cctools::main),
     ("command", command::main),
     ("ditto", ditto::main),
+    ("copypng", copypng::main),
 ];
 
 /// Tools installed on PATH only on Windows, where the system's own don't

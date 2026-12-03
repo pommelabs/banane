@@ -13,7 +13,7 @@ use openstep_plist::Value;
 use serde_json::{json, Map, Value as Json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn guid_prefix(p: &Project) -> String {
     hex(p.path.to_string_lossy().as_bytes())[..32].to_string()
@@ -91,6 +91,47 @@ pub fn canonicalize(p: &Path) -> std::io::Result<std::path::PathBuf> {
 }
 
 /// Swift Build needs absolute paths.
+/// The IANA name Swift Build uses for a project file's `fileEncoding` (an
+/// `NSStringEncoding`), for the encodings it can decode.
+fn text_encoding_name(ns: u64) -> Option<&'static str> {
+    Some(match ns {
+        4 => "utf-8",
+        10 => "utf-16",
+        0x9000_0100 => "utf-16be",
+        0x9400_0100 => "utf-16le",
+        0x8c00_0100 => "utf-32",
+        0x9800_0100 => "utf-32be",
+        0x9c00_0100 => "utf-32le",
+        _ => return None,
+    })
+}
+
+/// The encoding of a text file, from its byte order mark (UTF-8 without
+/// one), as Foundation detects it for a strings file. `None` when the file
+/// can't be read.
+fn sniff_text_encoding(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut n = 0;
+    while n < head.len() {
+        match f.read(&mut head[n..]).ok()? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    let head = &head[..n];
+    Some(
+        if head.starts_with(&[0xFF, 0xFE, 0, 0]) || head.starts_with(&[0, 0, 0xFE, 0xFF]) {
+            "utf-32"
+        } else if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+            "utf-16"
+        } else {
+            "utf-8"
+        },
+    )
+}
+
 pub fn abs_path(p: &Path) -> String {
     let p = if p.is_absolute() {
         p.to_path_buf()
@@ -266,7 +307,7 @@ impl<'a> Pif<'a> {
             "defaultConfigurationName": self.p.default_configuration()?,
             "developmentRegion": root.get_str("developmentRegion").unwrap_or("en"),
             "knownRegions": strs(root.get("knownRegions")),
-            "groupTree": self.reference(main_group, true)?,
+            "groupTree": self.reference(main_group, true, Some(&self.p.source_root()))?,
             "buildConfigurations": self.configurations(list)?,
             "targets": target_sigs,
         });
@@ -280,10 +321,21 @@ impl<'a> Pif<'a> {
         Ok(out)
     }
 
-    /// A group or file reference, recursively.
-    fn reference(&self, id: &str, is_main: bool) -> Result<Json> {
+    /// A group or file reference, recursively. `parent` is the folder of
+    /// the enclosing group, when it is on disk where the project is.
+    fn reference(&self, id: &str, is_main: bool, parent: Option<&Path>) -> Result<Json> {
         let o = self.obj(id)?;
         let isa = o.get_str("isa").unwrap_or("");
+        // Where the item is, for the file encodings Swift Build can't
+        // detect off macOS.
+        let rel = o.get_str("path").unwrap_or("");
+        let here: Option<PathBuf> = match o.get_str("sourceTree").unwrap_or("<group>") {
+            _ if is_main => parent.map(|p| p.join(rel)),
+            "<group>" => parent.map(|p| p.join(rel)),
+            "SOURCE_ROOT" => Some(self.p.source_root().join(rel)),
+            "<absolute>" => Some(PathBuf::from(rel)),
+            _ => None,
+        };
         let mut d = Map::new();
         d.insert("guid".into(), self.guid(id).into());
         d.insert(
@@ -322,7 +374,7 @@ impl<'a> Pif<'a> {
                     if co.get_str("isa") == Some("PBXReferenceProxy") {
                         bail!("references to other projects' products are not supported yet");
                     }
-                    children.push(self.reference(&c, false)?);
+                    children.push(self.reference(&c, false, here.as_deref())?);
                 }
                 if !children.is_empty() {
                     d.insert("children".into(), children.into());
@@ -339,6 +391,24 @@ impl<'a> Pif<'a> {
                     .or(o.get_str("explicitFileType"))
                     .unwrap_or_else(|| file_type_for(path));
                 d.insert("fileType".into(), ft.into());
+                let encoding = o
+                    .get("fileEncoding")
+                    .and_then(|v| v.as_str())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .and_then(text_encoding_name)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        // Swift Build detects a strings file's encoding with
+                        // Foundation's detection, which only macOS has.
+                        (ft == "text.plist.strings")
+                            .then_some(())
+                            .and(here.as_deref())
+                            .and_then(sniff_text_encoding)
+                            .map(str::to_string)
+                    });
+                if let Some(e) = encoding {
+                    d.insert("fileTextEncoding".into(), e.into());
+                }
             }
             other => bail!("unsupported project item {other} ({id})"),
         }
@@ -538,6 +608,18 @@ impl<'a> Pif<'a> {
                 deps.push(json!({"guid": guid, "platformFilters": []}));
             }
         }
+        // Xcode also builds a package product that a target only links (a
+        // Frameworks phase entry with no packageProductDependencies entry, as
+        // in VLC for iOS); Swift Build doesn't find that dependency itself.
+        for ph in &phases {
+            for bf in ph["buildFiles"].as_array().into_iter().flatten() {
+                if let Some(guid) = bf["targetReference"].as_str() {
+                    if guid.starts_with("PACKAGE-PRODUCT:") && seen.insert(guid.to_string()) {
+                        deps.push(json!({"guid": guid, "platformFilters": []}));
+                    }
+                }
+            }
+        }
         let list = t.get_str("buildConfigurationList").unwrap_or("");
         let configs = self.configurations(list)?;
         let mut c = json!({
@@ -597,6 +679,28 @@ impl<'a> Pif<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_file_encodings() {
+        assert_eq!(text_encoding_name(4), Some("utf-8"));
+        assert_eq!(text_encoding_name(10), Some("utf-16"));
+        assert_eq!(text_encoding_name(30), None);
+        let dir = std::env::temp_dir().join(format!("banane-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: [(&[u8], &str); 4] = [
+            (b"\"a\" = \"b\";", "utf-8"),
+            (b"\xEF\xBB\xBF\"a\" = \"b\";", "utf-8"),
+            (b"\xFF\xFE\"\0a\0", "utf-16"),
+            (b"\xFE\xFF\0\"\0a", "utf-16"),
+        ];
+        for (i, (bytes, want)) in cases.iter().enumerate() {
+            let f = dir.join(format!("{i}.strings"));
+            std::fs::write(&f, bytes).unwrap();
+            assert_eq!(sniff_text_encoding(&f), Some(*want), "case {i}");
+        }
+        assert_eq!(sniff_text_encoding(&dir.join("missing.strings")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     const PBXPROJ: &str = r#"// !$*UTF8*$!
 {
