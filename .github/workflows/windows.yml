@@ -73,6 +73,10 @@ jobs:
             if python3 -c "import json,sys; sys.exit('flutter' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Flutter"; continue
             fi
+            # Godot apps build in ci.yml's godot job; this job has no Godot.
+            if python3 -c "import json,sys; sys.exit('godot' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
+              echo "SKIP: $(basename "$app") requires Godot"; continue
+            fi
             # Only CocoaPods needs MSYS2's DLLs; keep them out of the other
             # apps' PATH so they cannot shadow the toolchain.
             if [ "$(basename "$app")" = hello-deps ]; then p="$PATH:/c/msys64/ucrt64/bin"; else p="$PATH"; fi
@@ -90,6 +94,10 @@ jobs:
             # Flutter apps build in the swift-build job.
             if python3 -c "import json,sys; sys.exit('flutter' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Flutter"; continue
+            fi
+            # Godot apps build in ci.yml's godot job; this job has no Godot.
+            if python3 -c "import json,sys; sys.exit('godot' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
+              echo "SKIP: $(basename "$app") requires Godot"; continue
             fi
             name=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['scheme'])" "$app/app.json")
             (cd "$app" && xcodebuild -scheme "$name" -destination 'generic/platform=iOS Simulator' \
