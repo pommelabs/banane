@@ -11,7 +11,7 @@
 use anyhow::{anyhow, Context, Result};
 use nib_archive::{geometry, Archive, ObjId, Value};
 use roxmltree::{Document, Node};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// The compiled storyboard: nib files by name, plus the bundle's Info.plist.
@@ -172,6 +172,16 @@ fn legacy_white(name: &str) -> Option<(f64, f64)> {
     })
 }
 
+/// System colours whose value in Xcode 27.2's output differs from the
+/// document's resources; the light-appearance sRGB values it writes.
+fn current_system_color(name: &str) -> Option<(f64, f64, f64, f64)> {
+    Some(match name {
+        "systemBlueColor" => (0.0, 136.0 / 255.0, 1.0, 1.0),
+        "secondarySystemFillColor" => (120.0 / 255.0, 120.0 / 255.0, 128.0 / 255.0, 0.16),
+        _ => return None,
+    })
+}
+
 fn round10(v: f64) -> f64 {
     (v * 1e10).round() / 1e10
 }
@@ -200,6 +210,14 @@ struct Builder<'r, 'a, 'i> {
     res: &'r Resources<'a, 'i>,
     /// IB object id to nib object.
     ids: HashMap<String, ObjId>,
+    /// The module that `customModuleProvider="target"` classes live in.
+    module: String,
+    /// IB ids of the views some constraint refers to. IB only keeps
+    /// `translatesAutoresizingMaskIntoConstraints = NO` on these; other
+    /// views are laid out from their frames.
+    constrained: HashSet<String>,
+    /// `UINibKeyValuePair`s UIKit applies after instantiating the objects.
+    kv: Vec<ObjId>,
 }
 
 impl Builder<'_, '_, '_> {
@@ -217,6 +235,13 @@ impl Builder<'_, '_, '_> {
         p
     }
 
+    /// A system colour IB adds itself, not one the document names.
+    fn system_color(&mut self, name: &str) -> Result<ObjId> {
+        let doc = format!("<color systemColor=\"{name}\"/>");
+        let doc = Document::parse(&doc)?;
+        self.color(doc.root_element())
+    }
+
     fn color(&mut self, c: Node) -> Result<ObjId> {
         let id = self.a.add("UIColor");
         let mut value = c;
@@ -224,6 +249,22 @@ impl Builder<'_, '_, '_> {
         if let Some(sys) = c.attribute("systemColor") {
             let s = self.a.string(sys);
             self.a.set(id, "UISystemColorName", Value::Object(s));
+            // IB writes its own current value for some system colours,
+            // whatever the document's resources say.
+            if let Some((r, g, b, a)) = current_system_color(sys) {
+                self.a.set(id, "UIColorComponentCount", Value::Int(4));
+                component(&mut self.a, id, "UIRed", r, false);
+                component(&mut self.a, id, "UIGreen", g, false);
+                component(&mut self.a, id, "UIBlue", b, false);
+                component(&mut self.a, id, "UIAlpha", a, true);
+                let mut s = format!("{} {} {}", short(r), short(g), short(b));
+                if a != 1.0 {
+                    s += &format!(" {}", short(a));
+                }
+                self.a.set(id, "NSRGB", Value::Data(s.into_bytes()));
+                self.a.set(id, "NSColorSpace", Value::Int(2));
+                return Ok(id);
+            }
             match self.res.system.get(sys) {
                 Some(v) => value = *v,
                 // Older storyboards (React Native's launch screen) carry no
@@ -251,6 +292,21 @@ impl Builder<'_, '_, '_> {
                     format!("named colour {name} has no value in the storyboard's resources"),
                 )
             })?;
+        }
+        // IB names a grey that is exactly one of UIColor's class colours.
+        if c.attribute("systemColor").is_none()
+            && c.attribute("name").is_none()
+            && c.attribute("customColorSpace") == Some("genericGamma22GrayColorSpace")
+        {
+            let (w, a) = (num(c, "white"), num(c, "alpha").unwrap_or(1.0));
+            // Seen for white; a 0.5 grey stays unnamed.
+            let named = ["whiteColor"]
+                .into_iter()
+                .find(|n| w.is_some() && legacy_white(n) == Some((w.unwrap(), a)));
+            if let Some(n) = named {
+                let s = self.a.string(n);
+                self.a.set(id, "UISystemColorName", Value::Object(s));
+            }
         }
         let alpha = fixed.map(|f| f.1).or(num(value, "alpha")).unwrap_or(1.0);
         if let Some(w) = fixed.map(|f| f.0).or(num(value, "white")) {
@@ -303,6 +359,9 @@ impl Builder<'_, '_, '_> {
     }
 
     fn font(&mut self, f: Node) -> Result<ObjId> {
+        if let Some(style) = f.attribute("style") {
+            return self.text_style_font(style);
+        }
         let size = num(f, "pointSize").unwrap_or(17.0);
         let bold = match f.attribute("type") {
             Some("system") => false,
@@ -323,6 +382,43 @@ impl Builder<'_, '_, '_> {
                 "system fonts with an explicit weight are not supported by banane yet",
             ));
         }
+        Ok(self.system_font(size, bold))
+    }
+
+    /// A Dynamic Type font. UIKit looks the font up by `UIIBTextStyle`
+    /// when the nib loads; the name, traits and size beside it are what IB
+    /// writes for the style.
+    fn text_style_font(&mut self, style: &str) -> Result<ObjId> {
+        let (name, traits, ns_size) = match style {
+            "UICTFontTextStyleHeadline" => (".SFUI-Semibold", 2, 14.0),
+            "UICTFontTextStyleCallout" => (".SFUI-Regular", 0, 13.0),
+            other => {
+                return Err(unsupported(
+                    format!("text style {other}"),
+                    format!("text style {other} is not supported by banane yet"),
+                ))
+            }
+        };
+        let id = self.a.add("UIFont");
+        let n = self.a.string(name);
+        self.a.set(id, "UIFontName", Value::Object(n));
+        let s = self.a.string(style);
+        self.a.set(id, "UIIBTextStyle", Value::Object(s));
+        self.a.set(id, "UIFontPointSize", Value::Double(0.0));
+        self.a.set(id, "UIFontTextStyleForScaling", Value::Nil);
+        self.a
+            .set(id, "UIFontPointSizeForScaling", Value::Double(0.0));
+        self.a
+            .set(id, "UIFontMaximumPointSizeAfterScaling", Value::Double(0.0));
+        self.a.set(id, "UIFontTraits", Value::Int(traits));
+        self.a.set(id, "UISystemFont", Value::Bool(true));
+        self.a.set(id, "NSName", Value::Object(n));
+        self.a.set(id, "NSSize", Value::Double(ns_size));
+        Ok(id)
+    }
+
+    /// The system font, regular or bold.
+    fn system_font(&mut self, size: f64, bold: bool) -> ObjId {
         let id = self.a.add("UIFont");
         let name = self
             .a
@@ -369,7 +465,7 @@ impl Builder<'_, '_, '_> {
         self.a.set(id, "UISystemFont", Value::Bool(true));
         self.a.set(id, "NSName", Value::Object(name));
         self.a.set(id, "NSSize", Value::Double(size));
-        Ok(id)
+        id
     }
 }
 
@@ -451,8 +547,43 @@ fn layout_attribute(s: &str) -> Result<i64> {
 /// A view in the hierarchy, compiled.
 struct ViewOut {
     id: ObjId,
-    /// The nib objects for this view and its subviews, in UINibObjectsKey order.
-    objects: Vec<ObjId>,
+    /// The objects IB lists under this view: layout guide placeholders,
+    /// constraints and subviews, each subview with its own items.
+    items: Vec<Item>,
+}
+
+enum Item {
+    Leaf(ObjId),
+    View(ViewOut),
+}
+
+impl Item {
+    fn id(&self) -> ObjId {
+        match self {
+            Item::Leaf(i) => *i,
+            Item::View(v) => v.id,
+        }
+    }
+}
+
+/// UINibObjectsKey order below the given views: IB lists the document
+/// tree breadth first.
+fn breadth_first(roots: &[&ViewOut]) -> Vec<ObjId> {
+    let mut out = Vec::new();
+    let mut level: Vec<&ViewOut> = roots.to_vec();
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for v in level {
+            for item in &v.items {
+                out.push(item.id());
+                if let Item::View(sub) = item {
+                    next.push(sub);
+                }
+            }
+        }
+        level = next;
+    }
+    out
 }
 
 struct ViewController {
@@ -514,6 +645,9 @@ impl ViewController {
             a: Builder::new_archive(),
             res,
             ids: HashMap::new(),
+            module: module.to_string(),
+            constrained: constrained_ids(view),
+            kv: Vec::new(),
         };
         let owner = b.proxy("IBFilesOwner");
         let responder = b.proxy("IBFirstResponder");
@@ -551,7 +685,7 @@ impl ViewController {
         top.extend(upstream);
         top.push(root.id);
         let mut objects = top.clone();
-        objects.extend(root.objects.iter().filter(|o| **o != root.id));
+        objects.extend(breadth_first(&[&root]));
         let mut connections = Vec::new();
         for (prop, dest) in &outlets {
             let d = *b.ids.get(dest).ok_or_else(|| {
@@ -563,7 +697,8 @@ impl ViewController {
             connections.push(outlet(&mut b.a, prop, upstream.unwrap(), d));
         }
         connections.push(outlet(&mut b.a, "view", owner, root.id));
-        finish(&mut b.a, &top, &objects, &connections);
+        let kv = std::mem::take(&mut b.kv);
+        finish(&mut b.a, &top, &objects, &connections, &kv);
         let view_nib = b.a.to_bytes();
 
         // The view controller nib.
@@ -572,6 +707,9 @@ impl ViewController {
             a: std::mem::take(&mut a),
             res,
             ids: HashMap::new(),
+            module: module.to_string(),
+            constrained: HashSet::new(),
+            kv: Vec::new(),
         };
         let owner = b.proxy("IBFilesOwner");
         let responder = b.proxy("IBFirstResponder");
@@ -605,7 +743,7 @@ impl ViewController {
         let top = vec![owner, responder, placeholder, swapper];
         let c1 = outlet(&mut b.a, "storyboard", swapper, placeholder);
         let c2 = outlet(&mut b.a, "sceneViewController", owner, swapper);
-        finish(&mut b.a, &top, &top, &[c1, c2]);
+        finish(&mut b.a, &top, &top, &[c1, c2], &[]);
         Ok(ViewController {
             nib_name,
             vc_nib: b.a.to_bytes(),
@@ -624,7 +762,7 @@ fn outlet(a: &mut Archive, label: &str, source: ObjId, dest: ObjId) -> ObjId {
     c
 }
 
-fn finish(a: &mut Archive, top: &[ObjId], objects: &[ObjId], connections: &[ObjId]) {
+fn finish(a: &mut Archive, top: &[ObjId], objects: &[ObjId], connections: &[ObjId], kv: &[ObjId]) {
     let t = a.array("NSArray", top);
     let o = a.array("NSArray", objects);
     let c = a.array("NSArray", connections);
@@ -637,10 +775,11 @@ fn finish(a: &mut Archive, top: &[ObjId], objects: &[ObjId], connections: &[ObjI
         "UINibVisibleWindowsKey",
         "UINibAccessibilityConfigurationsKey",
         "UINibTraitStorageListsKey",
-        "UINibKeyValuePairsKey",
     ] {
         a.set(root, k, Value::Object(empty));
     }
+    let kv = a.array("NSArray", kv);
+    a.set(root, "UINibKeyValuePairsKey", Value::Object(kv));
     a.set(root, "IBUINibLNEVersionKey", Value::Int(1));
 }
 
@@ -649,10 +788,36 @@ impl Builder<'_, '_, '_> {
     /// after the whole hierarchy so they can refer to any view.
     fn view(&mut self, n: Node, _parent: Option<ObjId>) -> Result<ViewOut> {
         let tag = n.tag_name().name();
+        let effect_content = tag == "view"
+            && n.attribute("key") == Some("contentView")
+            && n.parent_element()
+                .is_some_and(|p| p.has_tag_name("visualEffectView"));
+        // IB writes a collection view cell's content view as a plain view,
+        // without the attributes the document gives it.
+        let cell_content = tag == "view"
+            && n.attribute("key") == Some("contentView")
+            && n.parent_element()
+                .is_some_and(|p| p.has_tag_name("collectionViewCell"));
         let class = match tag {
+            "view" if effect_content => "_UIVisualEffectContentView",
             "view" => "UIView",
             "imageView" => "UIImageView",
+            "button" => "UIButton",
+            "textField" => "UITextField",
+            "segmentedControl" => "UISegmentedControl",
+            "progressView" => "UIProgressView",
+            "activityIndicatorView" => "UIActivityIndicatorView",
+            "switch" => "UISwitch",
+            "textView" => "UITextView",
             "label" => "UILabel",
+            "stackView" => "UIStackView",
+            "scrollView" => "UIScrollView",
+            "visualEffectView" => "UIVisualEffectView",
+            "tableViewCell" => "UITableViewCell",
+            "tableViewCellContentView" => "UITableViewCellContentView",
+            "collectionViewCell" => "UICollectionViewCell",
+            "tableView" => "UITableView",
+            "collectionView" => "UICollectionView",
             other => {
                 return Err(unsupported(
                     format!("view {other}"),
@@ -660,17 +825,22 @@ impl Builder<'_, '_, '_> {
                 ))
             }
         };
-        if n.attribute("customClass").is_some() {
-            return Err(unsupported(
-                "custom view class",
-                "views with a custom class are not supported by banane yet",
-            ));
-        }
-        let id = self.a.add(class);
+        // A custom class makes the view a UIClassSwapper: the view's own
+        // keys, then the class to instantiate and the class IB placed.
+        let custom = n
+            .attribute("customClass")
+            .map(|c| runtime_class_name(c, n, &self.module));
+        let id = self.a.add(if custom.is_some() {
+            "UIClassSwapper"
+        } else {
+            class
+        });
         if let Some(i) = n.attribute("id") {
             self.ids.insert(i.to_string(), id);
         }
-        let mut objects = vec![id];
+        let mut items = Vec::new();
+        // Objects IB lists after the subviews (a collection view's layout).
+        let mut extra = Vec::new();
         let (x, y, w, h) = match keyed(n, "rect", "frame") {
             Some(r) => (
                 num(r, "x").unwrap_or(0.0),
@@ -686,6 +856,23 @@ impl Builder<'_, '_, '_> {
 
         // Subviews first, so their objects follow this view's constraints.
         let mut sub_out = Vec::new();
+        let cell = matches!(tag, "tableViewCell" | "collectionViewCell");
+        if cell {
+            let content = child(n, "tableViewCellContentView")
+                .or_else(|| keyed(n, "view", "contentView"))
+                .filter(|c| c.attribute("key") == Some("contentView"))
+                .ok_or_else(|| {
+                    unsupported("cell without content view", "a cell without a content view")
+                })?;
+            let v = self.view(content, Some(id))?;
+            let mut ids = vec![v.id];
+            if tag == "tableViewCell" {
+                ids.push(self.separator(w, h));
+            }
+            let arr = self.a.array("NSMutableArray", &ids);
+            self.a.set(id, "UISubviews", Value::Object(arr));
+            sub_out.push(v);
+        }
         if let Some(subs) = child(n, "subviews") {
             let mut ids = Vec::new();
             for s in subs.children().filter(Node::is_element) {
@@ -701,8 +888,11 @@ impl Builder<'_, '_, '_> {
             self.a.set(id, "UIBackgroundColor", Value::Object(c));
         }
         self.a.set(id, "UIDeepDrawRect", Value::Bool(true));
-        if yes(n, "opaque") != Some(false) {
+        if yes(n, "opaque") != Some(false) || cell_content {
             self.a.set(id, "UIOpaque", Value::Bool(true));
+        }
+        if yes(n, "multipleTouchEnabled") == Some(true) && !cell_content {
+            self.a.set(id, "UIMultipleTouchEnabled", Value::Bool(true));
         }
         if yes(n, "userInteractionEnabled") == Some(false) {
             self.a
@@ -717,18 +907,27 @@ impl Builder<'_, '_, '_> {
         if yes(n, "autoresizesSubviews") != Some(false) {
             self.a.set(id, "UIAutoresizeSubviews", Value::Bool(true));
         }
-        self.a
-            .set(id, "UIAutoresizingMask", Value::Int(autoresizing(n)));
-        if let Some(m) = n.attribute("contentMode") {
+        let mask = autoresizing(n);
+        if mask != 0 && !cell_content {
+            self.a.set(id, "UIAutoresizingMask", Value::Int(mask));
+        }
+        if tag == "visualEffectView" || effect_content {
+            self.a
+                .set(id, "UIShouldNotAdaptToMaterials", Value::Bool(true));
+        }
+        if let Some(m) = n.attribute("contentMode").filter(|_| !cell_content) {
             let m = content_mode(m)?;
             if m != 0 {
                 self.a.set(id, "UIContentMode", Value::Int(m));
             }
         }
-        if yes(n, "clipsSubviews") == Some(true) {
+        if yes(n, "clipsSubviews") == Some(true) && !cell_content {
             self.a.set(id, "UIClipsToBounds", Value::Bool(true));
         }
-        if yes(n, "translatesAutoresizingMaskIntoConstraints") == Some(false) {
+        if yes(n, "translatesAutoresizingMaskIntoConstraints") == Some(false)
+            && n.attribute("id")
+                .is_some_and(|i| self.constrained.contains(i))
+        {
             self.a.set(
                 id,
                 "UIViewDoesNotTranslateAutoresizingMaskIntoConstraints",
@@ -737,7 +936,16 @@ impl Builder<'_, '_, '_> {
         }
         let hh = n.attribute("horizontalHuggingPriority").unwrap_or("250");
         let vh = n.attribute("verticalHuggingPriority").unwrap_or("250");
-        if hh != "250" || vh != "250" {
+        // IB writes the priorities when they differ from what the class
+        // sets for itself at runtime (observed from Xcode's output).
+        let class_hugging = match class {
+            "UIProgressView" => Some(("250", "750")),
+            "UIActivityIndicatorView" | "UISwitch" => Some(("750", "750")),
+            // Not 250/250, value not yet observed: always written.
+            "UISegmentedControl" => None,
+            _ => Some(("250", "250")),
+        };
+        if class_hugging != Some((hh, vh)) {
             let s = self.a.string(&format!("{{{hh}, {vh}}}"));
             self.a
                 .set(id, "UIViewContentHuggingPriority", Value::Object(s));
@@ -762,6 +970,11 @@ impl Builder<'_, '_, '_> {
         let mut constraint_ids = Vec::new();
         let safe_area = keyed(n, "viewLayoutGuide", "safeArea").and_then(|g| g.attribute("id"));
         let mut guide: Option<ObjId> = None;
+        let content_guide =
+            keyed(n, "viewLayoutGuide", "contentLayoutGuide").and_then(|g| g.attribute("id"));
+        let frame_guide =
+            keyed(n, "viewLayoutGuide", "frameLayoutGuide").and_then(|g| g.attribute("id"));
+        let mut scroll_guides: [Option<ObjId>; 2] = [None, None];
         if let Some(cs) = child(n, "constraints") {
             for c in cs.children().filter(|c| c.has_tag_name("constraint")) {
                 let mut item = |name: Option<&str>, b: &mut Builder| -> Result<ObjId> {
@@ -774,6 +987,14 @@ impl Builder<'_, '_, '_> {
                             guide = Some(b.safe_area_guide(id));
                         }
                         return Ok(guide.unwrap());
+                    }
+                    for (i, g) in [content_guide, frame_guide].into_iter().enumerate() {
+                        if Some(name) == g {
+                            if scroll_guides[i].is_none() {
+                                scroll_guides[i] = Some(b.scroll_guide(id, i == 0));
+                            }
+                            return Ok(scroll_guides[i].unwrap());
+                        }
                     }
                     b.ids.get(name).copied().ok_or_else(|| {
                         unsupported(
@@ -837,6 +1058,11 @@ impl Builder<'_, '_, '_> {
             let arr = self.a.array("NSMutableArray", &[g]);
             self.a.set(id, "UIViewLayoutGuides", Value::Object(arr));
         }
+        if tag == "stackView" {
+            // IB zeroes a stack view's layout margins.
+            self.a
+                .set(id, "UIViewLayoutMargins", geometry(&[0.0, 0.0, 0.0, 0.0]));
+        }
         if yes(n, "insetsLayoutMarginsFromSafeArea") == Some(false) {
             self.a
                 .set(id, "UIViewInsetsLayoutMarginsFromSafeArea", Value::Int(0));
@@ -847,6 +1073,56 @@ impl Builder<'_, '_, '_> {
             .set(id, "UIViewLargeContentStoredProperties", Value::Nil);
 
         match tag {
+            "button" => self.button(n, id)?,
+            "textField" => self.text_field(n, id)?,
+            "segmentedControl" => self.segmented_control(n, id)?,
+            "progressView" => self.progress_view(n, id)?,
+            "activityIndicatorView" => self.activity_indicator(n, id)?,
+            "switch" => self.switch(n, id, (x, y, w, h))?,
+            "textView" => self.text_view(n, id)?,
+            "stackView" => self.stack_view(n, id, &sub_out)?,
+            "scrollView" => self.scroll_view(n, id)?,
+            "tableView" => self.table_view(n, id)?,
+            "collectionView" => {
+                let layout = self.collection_view(n, id)?;
+                extra.push(Item::Leaf(layout));
+            }
+            "tableViewCell" | "collectionViewCell" => {
+                let s = self.a.string(n.attribute("reuseIdentifier").unwrap_or(""));
+                if n.attribute("reuseIdentifier").is_some() {
+                    self.a.set(id, "UIReuseIdentifier", Value::Object(s));
+                }
+                if tag == "tableViewCell" {
+                    let indent = num(n, "indentationWidth").unwrap_or(10.0);
+                    self.a
+                        .set(id, "UIIndentationWidth", Value::Float(indent as f32));
+                }
+                self.a.set(id, "UISystemBackgroundView", Value::Nil);
+                self.a.set(id, "UIContentConfigurationView", Value::Nil);
+                self.a
+                    .set(id, "UIContentView", Value::Object(sub_out[0].id));
+                if tag == "tableViewCell" {
+                    for k in ["UITextLabel", "UIDetailTextLabel", "UIImageView"] {
+                        self.a.set(id, k, Value::Nil);
+                    }
+                }
+            }
+            "visualEffectView" => {
+                let content = keyed(n, "view", "contentView").ok_or_else(|| {
+                    unsupported(
+                        "visual effect view without content",
+                        "a visual effect view without a content view",
+                    )
+                })?;
+                let effect = self.visual_effect(n)?;
+                self.a
+                    .set(id, "UIVisualEffectViewEffect", Value::Object(effect));
+                self.a.set(id, "UIVisualEffectViewGroupName", Value::Nil);
+                let v = self.view(content, Some(id))?;
+                self.a
+                    .set(id, "UIVisualEffectViewContentView", Value::Object(v.id));
+                sub_out.push(v);
+            }
             "imageView" => {
                 if let Some(name) = n.attribute("image") {
                     let p = self.a.add("UIImageNibPlaceholder");
@@ -879,8 +1155,16 @@ impl Builder<'_, '_, '_> {
                     let f = self.font(f)?;
                     self.a.set(id, "UIFont", Value::Object(f));
                 }
+                // `<nil key="textColor"/>` is the default: the dynamic
+                // label colour, which keeps following the trait collection.
+                let default_color = n
+                    .children()
+                    .any(|c| c.has_tag_name("nil") && c.attribute("key") == Some("textColor"));
                 if let Some(c) = keyed(n, "color", "textColor") {
                     let c = self.color(c)?;
+                    self.a.set(id, "UITextColor", Value::Object(c));
+                } else if default_color {
+                    let c = self.label_color();
                     self.a.set(id, "UITextColor", Value::Object(c));
                 }
                 self.a.set(id, "UIShadowOffset", geometry(&[0.0, -1.0]));
@@ -905,21 +1189,19 @@ impl Builder<'_, '_, '_> {
                         ))
                     }
                 };
-                if align != 0 {
-                    self.a.set(id, "UITextAlignment", Value::Int(align));
-                }
+                self.a.set(id, "UITextAlignment", Value::Int(align));
                 self.a.set(
                     id,
                     "UIDisableUpdateTextColorOnTraitCollectionChange",
-                    Value::Bool(true),
+                    Value::Bool(!default_color),
                 );
             }
             _ => {}
         }
 
-        // IB keeps the safe area guide in the objects list even when nothing
-        // uses it.
-        if safe_area.is_some() {
+        // IB keeps a placeholder for each layout guide the view declares
+        // (safe area, scroll content and frame) in the objects list.
+        for _ in n.children().filter(|c| c.has_tag_name("viewLayoutGuide")) {
             let g = self.a.add("UILayoutGuide");
             self.a.set(g, "UILayoutGuideOwningView", Value::Nil);
             let s = self.a.string("");
@@ -933,13 +1215,34 @@ impl Builder<'_, '_, '_> {
                 "UILayoutGuideAllowsNegativeDimensions",
                 Value::Bool(false),
             );
-            objects.push(g);
+            items.push(Item::Leaf(g));
         }
-        objects.extend(constraint_ids);
-        for s in sub_out {
-            objects.extend(s.objects);
+        if let Some(name) = custom {
+            let s = self.a.string(&name);
+            self.a.set(id, "UIClassName", Value::Object(s));
+            let o = self.a.string(class);
+            self.a.set(id, "UIOriginalClassName", Value::Object(o));
         }
-        Ok(ViewOut { id, objects })
+        // Then the constraints and the subviews. A table view cell lists
+        // its content view's subviews as its own, and a collection view
+        // cell lists them instead of the content view.
+        items.extend(constraint_ids.into_iter().map(Item::Leaf));
+        for mut s in sub_out {
+            match tag {
+                "tableViewCell" => {
+                    let (views, rest): (Vec<Item>, Vec<Item>) = std::mem::take(&mut s.items)
+                        .into_iter()
+                        .partition(|i| matches!(i, Item::View(_)));
+                    s.items = rest;
+                    items.push(Item::View(s));
+                    items.extend(views);
+                }
+                "collectionViewCell" => items.extend(s.items),
+                _ => items.push(Item::View(s)),
+            }
+        }
+        items.extend(extra);
+        Ok(ViewOut { id, items })
     }
 
     /// The safe area layout guide UIKit expects, with its system constraints.
@@ -982,6 +1285,1513 @@ impl Builder<'_, '_, '_> {
             .set(g, "UILayoutGuideSystemConstraints", Value::Object(arr));
         g
     }
+}
+
+impl Builder<'_, '_, '_> {
+    /// A scroll view's content or frame layout guide, with the system
+    /// constraints UIKit gives it.
+    fn scroll_guide(&mut self, view: ObjId, content: bool) -> ObjId {
+        let g = self.a.add(if content {
+            "_UIScrollViewLayoutGuide"
+        } else {
+            "UILayoutGuide"
+        });
+        let name = if content {
+            "UIScrollView-contentLayoutGuide"
+        } else {
+            "UIScrollView-frameLayoutGuide"
+        };
+        self.a
+            .set(g, "UILayoutGuideOwningView", Value::Object(view));
+        let s = self.a.string(name);
+        self.a.set(g, "UILayoutGuideIdentifier", Value::Object(s));
+        self.a
+            .set(g, "UILayoutGuideOwningViewIsLocked", Value::Bool(true));
+        self.a
+            .set(g, "UILayoutGuideShouldBeArchived", Value::Bool(false));
+        self.a.set(
+            g,
+            "UILayoutGuideAllowsNegativeDimensions",
+            Value::Bool(false),
+        );
+        let attrs: &[(i64, &str)] = if content {
+            &[(1, "minX"), (3, "minY")]
+        } else {
+            &[(1, "minX"), (3, "minY"), (7, "width"), (8, "height")]
+        };
+        let mut cs = Vec::new();
+        for (attr, suffix) in attrs {
+            let k = self.a.add("NSLayoutConstraint");
+            self.a.set(k, "NSFirstItem", Value::Object(g));
+            self.a.set(k, "NSFirstAttributeV2", Value::Int(*attr));
+            self.a.set(k, "NSFirstAttribute", Value::Int(*attr));
+            self.a.set(k, "NSSecondItem", Value::Object(view));
+            self.a.set(k, "NSSecondAttributeV2", Value::Int(*attr));
+            self.a.set(k, "NSSecondAttribute", Value::Int(*attr));
+            self.a.set(k, "NSShouldBeArchived", Value::Bool(false));
+            let s = self.a.string(&format!("{name}-{suffix}"));
+            self.a.set(k, "NSLayoutIdentifier", Value::Object(s));
+            cs.push(k);
+        }
+        let arr = self.a.array("NSArray", &cs);
+        self.a
+            .set(g, "UILayoutGuideSystemConstraints", Value::Object(arr));
+        g
+    }
+
+    /// UIStackView: its arranged subviews (all of its subviews in a xib)
+    /// and layout settings.
+    fn stack_view(&mut self, n: Node, id: ObjId, subs: &[ViewOut]) -> Result<()> {
+        for a in n.attributes() {
+            if let "baselineRelativeArrangement" | "layoutMarginsRelativeArrangement" = a.name() {
+                return Err(unsupported(
+                    format!("stack view {}", a.name()),
+                    format!(
+                        "stack view attribute {} is not supported by banane yet",
+                        a.name()
+                    ),
+                ));
+            }
+        }
+        let ids: Vec<ObjId> = subs.iter().map(|s| s.id).collect();
+        let arr = self.a.array("NSArray", &ids);
+        self.a
+            .set(id, "UIStackViewArrangedSubviews", Value::Object(arr));
+        let axis = lookup(
+            &[("horizontal", 0), ("vertical", 1)],
+            "stack view axis",
+            n.attribute("axis").unwrap_or("horizontal"),
+        )?;
+        let distribution = lookup(
+            &[
+                ("fill", 0),
+                ("fillEqually", 1),
+                ("fillProportionally", 2),
+                ("equalSpacing", 3),
+                ("equalCentering", 4),
+            ],
+            "stack view distribution",
+            n.attribute("distribution").unwrap_or("fill"),
+        )?;
+        let alignment = lookup(
+            &[
+                ("fill", 0),
+                ("leading", 1),
+                ("top", 1),
+                ("firstBaseline", 2),
+                ("center", 3),
+                ("trailing", 4),
+                ("bottom", 4),
+                ("lastBaseline", 5),
+            ],
+            "stack view alignment",
+            n.attribute("alignment").unwrap_or("fill"),
+        )?;
+        self.a.set(id, "UIStackViewAxis", Value::Int(axis));
+        self.a
+            .set(id, "UIStackViewDistribution", Value::Int(distribution));
+        self.a
+            .set(id, "UIStackViewAlignment", Value::Int(alignment));
+        self.a.set(
+            id,
+            "UIStackViewSpacing",
+            Value::Double(num(n, "spacing").unwrap_or(0.0)),
+        );
+        self.a
+            .set(id, "UIStackViewBaselineRelative", Value::Bool(false));
+        self.a
+            .set(id, "UIStackViewLayoutMarginsRelative", Value::Bool(false));
+        Ok(())
+    }
+
+    /// UIScrollView's keys. Attributes not yet observed in Xcode's
+    /// output are reported as unsupported.
+    fn scroll_view(&mut self, n: Node, id: ObjId) -> Result<()> {
+        for a in n.attributes() {
+            match a.name() {
+                "showsHorizontalScrollIndicator" | "alwaysBounceVertical" => {}
+                "showsVerticalScrollIndicator"
+                | "alwaysBounceHorizontal"
+                | "pagingEnabled"
+                | "keyboardDismissMode"
+                | "bounces"
+                | "directionalLockEnabled"
+                | "scrollEnabled"
+                | "bouncesZoom"
+                | "delaysContentTouches"
+                | "canCancelContentTouches"
+                | "minimumZoomScale"
+                | "maximumZoomScale"
+                | "indicatorStyle"
+                | "contentInsetAdjustmentBehavior" => {
+                    return Err(unsupported(
+                        format!("scroll view {}", a.name()),
+                        format!(
+                            "scroll view attribute {} is not supported by banane yet",
+                            a.name()
+                        ),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        self.a.set(
+            id,
+            "UIScrollViewIndicatorInsetAdjustmentBehavior",
+            Value::Int(1),
+        );
+        if yes(n, "showsHorizontalScrollIndicator") == Some(false) {
+            self.a
+                .set(id, "UIShowsHorizontalScrollIndicator", Value::Bool(false));
+        }
+        self.a.set(id, "UIBouncesZoom", Value::Bool(true));
+        if yes(n, "alwaysBounceVertical") == Some(true) {
+            self.a.set(id, "UIAlwaysBounceVertical", Value::Bool(true));
+        }
+        self.a.set(
+            id,
+            "UIScrollViewContentInsetAdjustmentBehavior",
+            Value::Int(0),
+        );
+        Ok(())
+    }
+
+    /// The separator IB places in a table view cell, along its bottom edge.
+    fn separator(&mut self, w: f64, h: f64) -> ObjId {
+        let id = self.a.add("_UITableViewCellSeparatorView");
+        let inset = 8.0;
+        self.a
+            .set(id, "UIBounds", geometry(&[0.0, 0.0, w - inset, 1.0]));
+        self.a
+            .set(id, "UICenter", geometry(&[(inset + w) / 2.0, h - 0.5]));
+        self.a.set(id, "UIDeepDrawRect", Value::Bool(true));
+        self.a.set(id, "UIOpaque", Value::Bool(true));
+        self.a.set(id, "UIAutoresizeSubviews", Value::Bool(true));
+        self.a
+            .set(id, "UIViewSemanticContentAttribute", Value::Int(0));
+        self.a
+            .set(id, "UIViewLargeContentStoredProperties", Value::Nil);
+        id
+    }
+
+    /// UITableView's keys. Only the inset grouped style has been observed
+    /// in Xcode's output so far.
+    fn table_view(&mut self, n: Node, id: ObjId) -> Result<()> {
+        if child(n, "prototypes").is_some() || child(n, "sections").is_some() {
+            return Err(unsupported(
+                "table view content",
+                "table views with prototype cells or static sections are not supported by banane yet",
+            ));
+        }
+        self.scroll_view(n, id)?;
+        let (style, ui_style) = match n.attribute("style").unwrap_or("plain") {
+            "insetGrouped" => (2, 1),
+            other => {
+                return Err(unsupported(
+                    format!("table view style {other}"),
+                    format!("table view style {other} is not supported by banane yet"),
+                ))
+            }
+        };
+        self.a.set(id, "UITableViewStyle", Value::Int(style));
+        self.a.set(id, "UIStyle", Value::Int(ui_style));
+        let sep = lookup(
+            &[("none", 0), ("default", 1), ("singleLine", 1)],
+            "table view separator style",
+            n.attribute("separatorStyle").unwrap_or("default"),
+        )?;
+        self.a.set(id, "UISeparatorStyle", Value::Int(sep));
+        self.a
+            .set(id, "UISeparatorStyleIOS5AndLater", Value::Int(sep));
+        self.a.set(id, "UIPrefetchingEnabled", Value::Bool(true));
+        for (attr, key) in [
+            ("rowHeight", "UIRowHeight"),
+            ("sectionHeaderHeight", "UISectionHeaderHeight"),
+            ("sectionFooterHeight", "UISectionFooterHeight"),
+            ("estimatedRowHeight", "UIEstimatedRowHeight"),
+            (
+                "estimatedSectionHeaderHeight",
+                "UIEstimatedSectionHeaderHeight",
+            ),
+            (
+                "estimatedSectionFooterHeight",
+                "UIEstimatedSectionFooterHeight",
+            ),
+        ] {
+            let v = num(n, attr).unwrap_or(-1.0);
+            self.a.set(id, key, Value::Float(v as f32));
+        }
+        self.a.set(id, "UIFillerRowHeight", Value::Double(0.0));
+        self.a
+            .set(id, "UISectionHeaderTopPadding", Value::Double(-1.0));
+        self.a
+            .set(id, "UIInsetsContentViewsToSafeArea", Value::Bool(true));
+        self.a.set(id, "UISeparatorInsetReference", Value::Int(0));
+        Ok(())
+    }
+
+    /// UICollectionView's keys; returns its flow layout, which IB lists
+    /// among the objects.
+    fn collection_view(&mut self, n: Node, id: ObjId) -> Result<ObjId> {
+        if n.attribute("dataMode").is_some_and(|m| m != "none") || child(n, "cells").is_some() {
+            return Err(unsupported(
+                "collection view prototypes",
+                "collection views with prototype cells are not supported by banane yet",
+            ));
+        }
+        self.scroll_view(n, id)?;
+        let Some(l) = keyed(n, "collectionViewFlowLayout", "collectionViewLayout") else {
+            return Err(unsupported(
+                "collection view layout",
+                "collection views without a flow layout are not supported by banane yet",
+            ));
+        };
+        for a in l.attributes() {
+            match (a.name(), a.value()) {
+                ("key" | "id", _) => {}
+                ("minimumLineSpacing" | "minimumInteritemSpacing", "10") => {}
+                (name, _) => {
+                    return Err(unsupported(
+                        format!("flow layout {name}"),
+                        format!("flow layout attribute {name} is not supported by banane yet"),
+                    ))
+                }
+            }
+        }
+        let layout = self.a.add("UICollectionViewFlowLayout");
+        for c in l.children().filter(Node::is_element) {
+            let key = c.attribute("key").unwrap_or("");
+            match (c.tag_name().name(), key) {
+                ("size", "itemSize") => {
+                    let (w, h) = (
+                        num(c, "width").unwrap_or(0.0),
+                        num(c, "height").unwrap_or(0.0),
+                    );
+                    self.a.set(layout, "UIItemSize", geometry(&[w, h]));
+                }
+                ("size", "headerReferenceSize" | "footerReferenceSize")
+                    if num(c, "width") == Some(0.0) && num(c, "height") == Some(0.0) => {}
+                ("inset", "sectionInset") => {
+                    let v = |k| num(c, k).unwrap_or(0.0);
+                    self.a.set(
+                        layout,
+                        "UISectionInset",
+                        geometry(&[v("minY"), v("minX"), v("maxY"), v("maxX")]),
+                    );
+                }
+                (tag, key) => {
+                    return Err(unsupported(
+                        format!("flow layout {tag} {key}"),
+                        format!("flow layout <{tag} key=\"{key}\"> is not supported by banane yet"),
+                    ))
+                }
+            }
+        }
+        self.a.set(id, "UICollectionLayout", Value::Object(layout));
+        self.a.set(
+            id,
+            "UIAllowsUserInitiatedMultipleSelection",
+            Value::Bool(true),
+        );
+        self.a
+            .set(id, "UICollectionViewPrefetchingEnabled", Value::Bool(true));
+        Ok(layout)
+    }
+
+    /// The effect of a visual effect view. Only blur styles observed in
+    /// Xcode's output are supported.
+    fn visual_effect(&mut self, n: Node) -> Result<ObjId> {
+        let Some(blur) = child(n, "blurEffect") else {
+            return Err(unsupported(
+                "visual effect",
+                "visual effects other than blurs are not supported by banane yet",
+            ));
+        };
+        let style = blur.attribute("style").unwrap_or("");
+        // (material style, automatic style, style)
+        let (material, automatic, legacy) = match style {
+            "systemMaterial" => (8, 4, 1),
+            other => {
+                return Err(unsupported(
+                    format!("blur style {other}"),
+                    format!("blur style {other} is not supported by banane yet"),
+                ))
+            }
+        };
+        let e = self.a.add("UIBlurEffect");
+        self.a
+            .set(e, "UIBlurEffectMaterialStyle", Value::Int(material));
+        self.a
+            .set(e, "UIBlurEffectAutomaticStyle", Value::Int(automatic));
+        self.a.set(e, "UIBlurEffectStyle", Value::Int(legacy));
+        Ok(e)
+    }
+}
+
+/// The IB ids of every view a constraint under `root` refers to. A
+/// constraint without a first item belongs to the view that holds it.
+fn constrained_ids(root: Node) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    // A stack view constrains its arranged subviews itself.
+    for s in root.descendants().filter(|n| n.has_tag_name("stackView")) {
+        if let Some(subs) = child(s, "subviews") {
+            for v in subs.children().filter(Node::is_element) {
+                if let Some(i) = v.attribute("id") {
+                    ids.insert(i.to_string());
+                }
+            }
+        }
+    }
+    for c in root.descendants().filter(|n| n.has_tag_name("constraint")) {
+        for attr in ["firstItem", "secondItem"] {
+            if let Some(i) = c.attribute(attr) {
+                ids.insert(i.to_string());
+            }
+        }
+        if c.attribute("firstItem").is_none() {
+            // <constraints> sits in the view that owns the constraint.
+            if let Some(owner) = c.parent().and_then(|p| p.parent()) {
+                if let Some(i) = owner.attribute("id") {
+                    ids.insert(i.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// The Objective-C runtime name of an element's custom class. A class in a
+/// Swift module gets its mangled runtime name (`_TtC6Module5Class`), as
+/// Swift registers it; a class without a module keeps its name.
+fn runtime_class_name(class: &str, n: Node, target_module: &str) -> String {
+    let module = match (
+        n.attribute("customModule"),
+        n.attribute("customModuleProvider"),
+    ) {
+        (Some(m), _) => m,
+        (None, Some("target")) if !target_module.is_empty() => target_module,
+        _ => return class.to_string(),
+    };
+    format!("_TtC{}{}{}{}", module.len(), module, class.len(), class)
+}
+
+impl Builder<'_, '_, '_> {
+    /// `UIColor.labelColor`, the colour of a label left at its default.
+    fn label_color(&mut self) -> ObjId {
+        let id = self.a.add("UIColor");
+        let s = self.a.string("labelColor");
+        self.a.set(id, "UISystemColorName", Value::Object(s));
+        self.a.set(id, "UIColorComponentCount", Value::Int(2));
+        self.a.set(id, "UIWhite", Value::Float(0.0));
+        self.a.set(id, "UIAlpha", Value::Float(1.0));
+        self.a.set(id, "NSWhite", Value::Data(b"0".to_vec()));
+        self.a.set(id, "NSColorSpace", Value::Int(4));
+        id
+    }
+}
+
+impl Builder<'_, '_, '_> {
+    /// UIButton's keys: per-state content, type, font, insets and
+    /// configuration, in the order IB writes them.
+    fn button(&mut self, n: Node, id: ObjId) -> Result<()> {
+        for (attr, default) in [
+            ("contentHorizontalAlignment", "center"),
+            ("contentVerticalAlignment", "center"),
+            ("lineBreakMode", "middleTruncation"),
+        ] {
+            if let Some(v) = n.attribute(attr) {
+                if v != default {
+                    return Err(unsupported(
+                        format!("button {attr} {v}"),
+                        format!("buttons with {attr} {v} are not supported by banane yet"),
+                    ));
+                }
+            }
+        }
+        let config = keyed(n, "buttonConfiguration", "configuration");
+        if config.is_none() {
+            let mut states: Vec<(i64, Node)> = Vec::new();
+            for s in n.children().filter(|c| c.has_tag_name("state")) {
+                let k = match s.attribute("key").unwrap_or("") {
+                    "normal" => 0,
+                    "highlighted" => 1,
+                    "disabled" => 2,
+                    "selected" => 4,
+                    other => {
+                        return Err(unsupported(
+                            format!("button state {other}"),
+                            format!("button state {other}"),
+                        ))
+                    }
+                };
+                states.push((k, s));
+            }
+            states.sort_by_key(|s| s.0);
+            let mut items = Vec::new();
+            for (k, s) in states {
+                let key = self.a.add("NSNumber");
+                self.a.set(key, "NS.intval", Value::Int(k));
+                let content = self.a.add("UIButtonContent");
+                if let Some(title) = s.attribute("title") {
+                    let t = self.a.string(title);
+                    self.a.set(content, "UITitle", Value::Object(t));
+                }
+                if let Some(image) = s.attribute("image") {
+                    let i = self.image(image, s.attribute("catalog"));
+                    self.a.set(content, "UIImage", Value::Object(i));
+                }
+                if let Some(c) = keyed(s, "color", "titleColor") {
+                    let c = self.color(c)?;
+                    self.a.set(content, "UITitleColor", Value::Object(c));
+                }
+                if s.children().any(|c| {
+                    c.is_element()
+                        && !(c.has_tag_name("color") && c.attribute("key") == Some("titleColor"))
+                }) {
+                    return Err(unsupported(
+                        "button state detail",
+                        "button states with attributed titles, background images or shadow colours are not supported by banane yet",
+                    ));
+                }
+                items.push(key);
+                items.push(content);
+            }
+            if !items.is_empty() {
+                let d = self.a.array("NSMutableDictionary", &items);
+                self.a.set(id, "UIButtonStatefulContent", Value::Object(d));
+            }
+        }
+        self.a
+            .set(id, "UIAdjustsImageWhenHighlighted", Value::Bool(true));
+        self.a
+            .set(id, "UIAdjustsImageWhenDisabled", Value::Bool(true));
+        match n.attribute("buttonType") {
+            None | Some("custom") => {}
+            Some("system") | Some("roundedRect") => self.a.set(id, "UIButtonType", Value::Int(1)),
+            Some(other) => {
+                return Err(unsupported(
+                    format!("button type {other}"),
+                    format!("button type {other}"),
+                ))
+            }
+        }
+        if config.is_none() {
+            // Without a font description IB stores the 18 point system font.
+            let f = match keyed(n, "fontDescription", "fontDescription") {
+                Some(f) => self.font(f)?,
+                None => self.system_font(18.0, false),
+            };
+            self.a.set(id, "UIFont", Value::Object(f));
+        }
+        for (key, nib_key) in [
+            ("contentEdgeInsets", "UIContentEdgeInsets"),
+            ("titleEdgeInsets", "UITitleEdgeInsets"),
+            ("imageEdgeInsets", "UIImageEdgeInsets"),
+        ] {
+            if let Some(i) = keyed(n, "inset", key) {
+                let v = [
+                    num(i, "minY").unwrap_or(0.0),
+                    num(i, "minX").unwrap_or(0.0),
+                    num(i, "maxY").unwrap_or(0.0),
+                    num(i, "maxX").unwrap_or(0.0),
+                ];
+                self.a.set(id, nib_key, geometry(&v));
+            }
+        }
+        match config {
+            None => self.a.set(id, "UIButtonConfiguration", Value::Nil),
+            Some(c) => {
+                let c = self.button_configuration(c)?;
+                self.a.set(id, "UIButtonConfiguration", Value::Object(c));
+            }
+        }
+        Ok(())
+    }
+
+    /// An image by name: a symbol when `catalog` is `system`, otherwise
+    /// one from the app's asset catalogs.
+    fn image(&mut self, name: &str, catalog: Option<&str>) -> ObjId {
+        let p = self.a.add("UIImageNibPlaceholder");
+        let s = self.a.string(name);
+        if catalog == Some("system") {
+            self.a.set(p, "UIImageWidth", Value::Float(0.0));
+            self.a.set(p, "UIImageHeight", Value::Float(0.0));
+            self.a.set(p, "UIResourceName", Value::Object(s));
+            self.a
+                .set(p, "UISystemSymbolResourceName", Value::Object(s));
+        } else {
+            self.a.set(p, "UIImageWidth", Value::Float(1.0));
+            self.a.set(p, "UIImageHeight", Value::Float(1.0));
+            self.a.set(p, "UIResourceName", Value::Object(s));
+            self.a.set(p, "UISystemSymbolResourceName", Value::Nil);
+        }
+        self.a.set(p, "UISymbolImageConfiguration", Value::Nil);
+        self.a.set(p, "UIResourceCatalogName", Value::Nil);
+        p
+    }
+
+    /// A UIButton.Configuration (iOS 15) from `<buttonConfiguration>`.
+    fn button_configuration(&mut self, c: Node) -> Result<ObjId> {
+        let style = match c.attribute("style").unwrap_or("plain") {
+            "plain" => 0,
+            "filled" => 3,
+            other => {
+                return Err(unsupported(
+                    format!("button configuration style {other}"),
+                    format!("button configuration style {other}"),
+                ))
+            }
+        };
+        if c.children().any(|e| e.is_element()) {
+            return Err(unsupported(
+                "button configuration detail",
+                "button configurations with fonts, colours or insets are not supported by banane yet",
+            ));
+        }
+        let clear = self.a.add("UIColor");
+        let s = self.a.string("clearColor");
+        self.a.set(clear, "UISystemColorName", Value::Object(s));
+        self.a.set(clear, "UIColorComponentCount", Value::Int(2));
+        self.a.set(clear, "UIWhite", Value::Float(0.0));
+        self.a.set(clear, "UIAlpha", Value::Float(0.0));
+        self.a.set(clear, "NSWhite", Value::Data(b"0 0".to_vec()));
+        self.a.set(clear, "NSColorSpace", Value::Int(4));
+        let fill = if style == 3 {
+            // The default tint colour.
+            let f = self.a.add("UIColor");
+            self.a.set(f, "UIColorComponentCount", Value::Int(4));
+            component(&mut self.a, f, "UIRed", 0.0, false);
+            self.a.set(f, "UIGreen", Value::Float(0.53333336));
+            self.a
+                .set(f, "UIGreen-Double", Value::Double(0.5333333333333333));
+            component(&mut self.a, f, "UIBlue", 1.0, false);
+            component(&mut self.a, f, "UIAlpha", 1.0, true);
+            self.a.set(f, "NSRGB", Value::Data(b"0 0.533 1".to_vec()));
+            self.a.set(f, "NSColorSpace", Value::Int(2));
+            f
+        } else {
+            clear
+        };
+        let insets = self.a.string("{0, 0, 0, 0}");
+        let bg = self.a.add("UIBackgroundConfiguration");
+        let flag = |a: &mut Archive, key: &str, v: Value, customized: Option<bool>| {
+            a.set(bg, key, v);
+            if let Some(c) = customized {
+                a.set(bg, &format!("hasCustomized-{key}"), Value::Bool(c));
+            }
+        };
+        flag(&mut self.a, "customView", Value::Nil, Some(false));
+        flag(
+            &mut self.a,
+            "cornerRadius",
+            Value::Double(17.0),
+            Some(false),
+        );
+        flag(&mut self.a, "maskedCorners", Value::Int(15), Some(false));
+        flag(
+            &mut self.a,
+            "backgroundColor",
+            Value::Object(fill),
+            Some(false),
+        );
+        flag(
+            &mut self.a,
+            "backgroundColorTransformerIdentifier",
+            Value::Int(0),
+            Some(false),
+        );
+        flag(&mut self.a, "visualEffect", Value::Nil, Some(false));
+        flag(
+            &mut self.a,
+            "visualEffectGroupName",
+            Value::Nil,
+            Some(false),
+        );
+        flag(
+            &mut self.a,
+            "visualEffectblurClippingMode",
+            Value::Int(0),
+            None,
+        );
+        flag(&mut self.a, "image", Value::Nil, Some(false));
+        flag(&mut self.a, "imageContentMode", Value::Int(0), Some(false));
+        flag(
+            &mut self.a,
+            "backgroundInsets",
+            Value::Object(insets),
+            Some(false),
+        );
+        flag(
+            &mut self.a,
+            "edgesAddingLayoutMarginsToBackgroundInsets",
+            Value::Int(0),
+            Some(false),
+        );
+        flag(&mut self.a, "strokeColor", Value::Object(clear), Some(true));
+        flag(
+            &mut self.a,
+            "strokeColorTransformerIdentifier",
+            Value::Int(0),
+            Some(false),
+        );
+        flag(&mut self.a, "strokeWidth", Value::Double(1.0), Some(true));
+        flag(&mut self.a, "strokeOutset", Value::Double(0.0), Some(false));
+        flag(&mut self.a, "strokeLocation", Value::Int(0), None);
+        flag(&mut self.a, "defaultStyle", Value::Int(0), None);
+        flag(&mut self.a, "defaultStyle_v2", Value::Int(0), None);
+
+        let k = self.a.add("UIButtonConfiguration");
+        let set = |a: &mut Archive, key: &str, v: Value| {
+            a.set(k, &format!("UIButtonConfiguration{key}"), v)
+        };
+        set(&mut self.a, "ButtonStyle", Value::Int(style));
+        set(&mut self.a, "Background", Value::Object(bg));
+        set(&mut self.a, "CornerStyle", Value::Int(0));
+        set(&mut self.a, "ButtonSize", Value::Int(0));
+        set(&mut self.a, "MacIdiomStyle", Value::Int(0));
+        set(&mut self.a, "BaseBackgroundColor", Value::Nil);
+        set(&mut self.a, "BaseForegroundColor", Value::Nil);
+        let image = match c.attribute("image") {
+            Some(i) => Value::Object(self.image(i, c.attribute("catalog"))),
+            None => Value::Nil,
+        };
+        set(&mut self.a, "Image", image);
+        set(
+            &mut self.a,
+            "PreferredSymbolConfigurationForImage",
+            Value::Nil,
+        );
+        set(&mut self.a, "SymbolContentTransition", Value::Nil);
+        set(&mut self.a, "ShowsActivityIndicator", Value::Bool(false));
+        let attrs = self.a.array("NSDictionary", &[]);
+        let title = self.a.add("NSAttributedString");
+        let ts = self.a.string(c.attribute("title").unwrap_or(""));
+        self.a.set(title, "NSString", Value::Object(ts));
+        self.a.set(title, "NSAttributes", Value::Object(attrs));
+        set(&mut self.a, "Title", Value::Object(title));
+        let subtitle = self.a.add("NSAttributedString");
+        let ss = self.a.string(c.attribute("subtitle").unwrap_or(""));
+        self.a.set(subtitle, "NSString", Value::Object(ss));
+        set(&mut self.a, "Subtitle", Value::Object(subtitle));
+        set(&mut self.a, "ImagePlacement", Value::Int(2));
+        set(&mut self.a, "ImagePadding", Value::Float(0.0));
+        set(&mut self.a, "TitlePadding", Value::Float(1.0));
+        set(&mut self.a, "TitleAlignment", Value::Int(0));
+        Ok(k)
+    }
+}
+
+/// The screen size in points of the document's `<device>`, for the devices
+/// IB offers, in its orientation.
+fn device_size(root: Node) -> Option<(f64, f64)> {
+    let d = child(root, "device")?;
+    let (w, h) = match d.attribute("id")? {
+        "retina3_5" => (320.0, 480.0),
+        "retina4_0" => (320.0, 568.0),
+        "retina4_7" => (375.0, 667.0),
+        "retina5_5" => (414.0, 736.0),
+        "retina5_9" => (375.0, 812.0),
+        "retina6_1" | "retina6_5" => (414.0, 896.0),
+        "retina6_0" => (390.0, 844.0),
+        "retina6_7" => (428.0, 926.0),
+        "retina6_12" => (393.0, 852.0),
+        "retina6_72" => (430.0, 932.0),
+        _ => return None,
+    };
+    Some(if d.attribute("orientation") == Some("landscape") {
+        (h, w)
+    } else {
+        (w, h)
+    })
+}
+
+/// `20.0` -> `20`, `20.5` -> `20.5`, as NSStringFromCGRect writes them.
+fn point(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+fn lookup(table: &[(&str, i64)], what: &str, v: &str) -> Result<i64> {
+    table
+        .iter()
+        .find(|(k, _)| *k == v)
+        .map(|(_, n)| *n)
+        .ok_or_else(|| {
+            unsupported(
+                format!("{what} {v}"),
+                format!("{what} {v} is not supported by banane yet"),
+            )
+        })
+}
+
+fn text_alignment(n: Node) -> Result<i64> {
+    lookup(
+        &[
+            ("left", 0),
+            ("center", 1),
+            ("right", 2),
+            ("justified", 3),
+            ("natural", 4),
+        ],
+        "text alignment",
+        n.attribute("textAlignment").unwrap_or("left"),
+    )
+}
+
+impl Builder<'_, '_, '_> {
+    /// The text input traits of a text field, in IB's key order. Traits
+    /// IB has not been observed writing are reported as unsupported.
+    fn text_input_traits(&mut self, n: Node, id: ObjId) -> Result<()> {
+        let Some(t) = keyed(n, "textInputTraits", "textInputTraits") else {
+            return Ok(());
+        };
+        for a in t.attributes() {
+            match a.name() {
+                "key"
+                | "autocapitalizationType"
+                | "autocorrectionType"
+                | "spellCheckingType"
+                | "keyboardType"
+                | "returnKeyType"
+                | "secureTextEntry"
+                | "textContentType" => {}
+                other => {
+                    return Err(unsupported(
+                        format!("text input trait {other}"),
+                        format!("text input trait {other} is not supported by banane yet"),
+                    ))
+                }
+            }
+        }
+        let int = |b: &mut Self, attr: &str, key: &str, table: &[(&str, i64)]| -> Result<()> {
+            if let Some(v) = t.attribute(attr) {
+                let v = lookup(table, attr, v)?;
+                if v != 0 {
+                    b.a.set(id, key, Value::Int(v));
+                }
+            }
+            Ok(())
+        };
+        int(
+            self,
+            "autocapitalizationType",
+            "UIAutocapitalizationType",
+            &[
+                ("none", 0),
+                ("words", 1),
+                ("sentences", 2),
+                ("allCharacters", 3),
+            ],
+        )?;
+        let yes_no = [("default", 0), ("no", 1), ("yes", 2)];
+        int(self, "autocorrectionType", "UIAutocorrectionType", &yes_no)?;
+        // Secure entry turns autocorrection off unless the document says.
+        if yes(t, "secureTextEntry") == Some(true) && t.attribute("autocorrectionType").is_none() {
+            self.a.set(id, "UIAutocorrectionType", Value::Int(1));
+        }
+        int(self, "spellCheckingType", "UISpellCheckingType", &yes_no)?;
+        int(
+            self,
+            "keyboardType",
+            "UIKeyboardType",
+            &[
+                ("default", 0),
+                ("alphabet", 1),
+                ("numbersAndPunctuation", 2),
+                ("URL", 3),
+                ("numberPad", 4),
+                ("phonePad", 5),
+                ("namePhonePad", 6),
+                ("emailAddress", 7),
+                ("decimalPad", 8),
+                ("twitter", 9),
+                ("webSearch", 10),
+                ("asciiCapableNumberPad", 11),
+            ],
+        )?;
+        int(
+            self,
+            "returnKeyType",
+            "UIReturnKeyType",
+            &[
+                ("default", 0),
+                ("go", 1),
+                ("google", 2),
+                ("join", 3),
+                ("next", 4),
+                ("route", 5),
+                ("search", 6),
+                ("send", 7),
+                ("yahoo", 8),
+                ("done", 9),
+                ("emergencyCall", 10),
+                ("continue", 11),
+            ],
+        )?;
+        let secure = yes(t, "secureTextEntry") == Some(true);
+        if secure {
+            self.a.set(id, "UISecureTextEntry", Value::Bool(true));
+        }
+        if let Some(c) = t.attribute("textContentType") {
+            let s = self.a.string(c);
+            self.a.set(id, "UITextContentType", Value::Object(s));
+        }
+        if secure {
+            self.a.set(id, "UITextInlinePredictionType", Value::Int(1));
+        }
+        Ok(())
+    }
+
+    fn text_field(&mut self, n: Node, id: ObjId) -> Result<()> {
+        for a in n.attributes() {
+            if let (
+                "clearsOnBeginEditing"
+                | "background"
+                | "disabledBackground"
+                | "adjustsFontForContentSizeCategory",
+                _,
+            ) = (a.name(), ())
+            {
+                return Err(unsupported(
+                    format!("text field {}", a.name()),
+                    format!(
+                        "text field attribute {} is not supported by banane yet",
+                        a.name()
+                    ),
+                ));
+            }
+        }
+        let h = lookup(
+            &[
+                ("center", 0),
+                ("left", 1),
+                ("right", 2),
+                ("fill", 3),
+                ("leading", 4),
+                ("trailing", 5),
+            ],
+            "content horizontal alignment",
+            n.attribute("contentHorizontalAlignment")
+                .unwrap_or("center"),
+        )?;
+        if h != 0 {
+            self.a
+                .set(id, "UIContentHorizontalAlignment", Value::Int(h));
+        }
+        if n.attribute("contentVerticalAlignment").unwrap_or("center") != "center" {
+            return Err(unsupported(
+                "text field vertical alignment",
+                "text field vertical alignment",
+            ));
+        }
+        let f = match keyed(n, "fontDescription", "fontDescription") {
+            Some(f) => self.font(f)?,
+            None => self.system_font(14.0, false),
+        };
+        self.a.set(id, "UIFont", Value::Object(f));
+        if let Some(p) = n.attribute("placeholder") {
+            let s = self.a.string(p);
+            self.a.set(id, "UIPlaceholder", Value::Object(s));
+        }
+        let align = text_alignment(n)?;
+        if align != 0 {
+            self.a.set(id, "UITextAlignment", Value::Int(align));
+        }
+        if let Some(text) = n.attribute("text") {
+            let s = self.a.string(text);
+            self.a.set(id, "UIText", Value::Object(s));
+        }
+        let c = match keyed(n, "color", "textColor") {
+            Some(c) => self.color(c)?,
+            None => self.label_color(),
+        };
+        self.a.set(id, "UITextColor", Value::Object(c));
+        let border = lookup(
+            &[("none", 0), ("line", 1), ("bezel", 2), ("roundedRect", 3)],
+            "border style",
+            n.attribute("borderStyle").unwrap_or("none"),
+        )?;
+        if border != 0 {
+            self.a.set(id, "UIBorderStyle", Value::Int(border));
+        }
+        if yes(n, "adjustsFontSizeToFit") != Some(false) {
+            self.a.set(id, "UIAdjustsFontSizeToFit", Value::Bool(true));
+        }
+        self.a.set(
+            id,
+            "UIMinimumFontSize",
+            Value::Float(num(n, "minimumFontSize").unwrap_or(17.0) as f32),
+        );
+        let clear = lookup(
+            &[
+                ("never", 0),
+                ("whileEditing", 1),
+                ("unlessEditing", 2),
+                ("always", 3),
+            ],
+            "clear button mode",
+            n.attribute("clearButtonMode").unwrap_or("never"),
+        )?;
+        if clear != 0 {
+            self.a.set(id, "UIClearButtonMode", Value::Int(clear));
+        }
+        self.a.set(id, "UIClearButtonOffset", geometry(&[3.0, 1.0]));
+        self.text_input_traits(n, id)?;
+        self.a.set(
+            id,
+            "UIDisableTextColorUpdateOnTraitCollectionChange",
+            Value::Bool(true),
+        );
+        if border == 3 {
+            self.a.set(
+                id,
+                "UIRoundedRectBackgroundCornerRadius",
+                Value::Double(0.0),
+            );
+        }
+        Ok(())
+    }
+
+    fn segmented_control(&mut self, n: Node, id: ObjId) -> Result<()> {
+        if n.attribute("segmentControlStyle").unwrap_or("plain") != "plain" {
+            return Err(unsupported(
+                "segmented control style",
+                "segmented control styles other than plain",
+            ));
+        }
+        let titles: Vec<&str> = child(n, "segments")
+            .map(|s| {
+                s.children()
+                    .filter(|c| c.has_tag_name("segment"))
+                    .map(|c| c.attribute("title").unwrap_or(""))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if child(n, "segments").is_some_and(|s| {
+            s.children().any(|c| {
+                c.has_tag_name("segment")
+                    && (c.attribute("image").is_some() || c.attribute("enabled").is_some())
+            })
+        }) {
+            return Err(unsupported(
+                "segment image",
+                "segments with images or disabled segments are not supported by banane yet",
+            ));
+        }
+        let count = titles.len();
+        let mut segs = Vec::new();
+        for (i, title) in titles.iter().enumerate() {
+            let s = self.a.add("UISegment");
+            self.a.set(s, "UIBounds", geometry(&[0.0, 0.0, 0.0, 32.0]));
+            self.a.set(s, "UICenter", geometry(&[0.0, 16.0]));
+            self.a.set(s, "UIDeepDrawRect", Value::Bool(true));
+            self.a.set(s, "UIAutoresizeSubviews", Value::Bool(true));
+            self.a
+                .set(s, "UIViewSemanticContentAttribute", Value::Int(0));
+            self.a
+                .set(s, "UIViewLargeContentStoredProperties", Value::Nil);
+            let t = self.a.string(title);
+            self.a.set(s, "UISegmentInfo", Value::Object(t));
+            self.a.set(s, "UISegmentStyle", Value::Int(5));
+            // Position: first (0, not written), last 1, alone 2, middle 3.
+            let pos = match (i, count) {
+                (_, 1) => 2,
+                (0, _) => 0,
+                (i, c) if i == c - 1 => 1,
+                _ => 3,
+            };
+            if pos != 0 {
+                self.a.set(s, "UISegmentPosition", Value::Int(pos));
+            }
+            segs.push(s);
+        }
+        // Subviews: the first segment, the last, then the ones between.
+        let mut sub = Vec::new();
+        if let Some(f) = segs.first() {
+            sub.push(*f);
+        }
+        if segs.len() > 1 {
+            sub.push(*segs.last().unwrap());
+            sub.extend(&segs[1..segs.len() - 1]);
+        }
+        let arr = self.a.array("NSMutableArray", &sub);
+        // UISubviews comes first among the view's keys.
+        let obj = &mut self.a.objects[id.0 as usize];
+        let at = obj
+            .values
+            .iter()
+            .position(|(k, _)| k == "UICenter")
+            .map_or(0, |p| p + 1);
+        obj.values
+            .insert(at, ("UISubviews".into(), Value::Object(arr)));
+        let v = lookup(
+            &[("center", 0), ("top", 1), ("bottom", 2), ("fill", 3)],
+            "content vertical alignment",
+            n.attribute("contentVerticalAlignment").unwrap_or("center"),
+        )?;
+        if v != 0 {
+            self.a.set(id, "UIContentVerticalAlignment", Value::Int(v));
+            self.a.set(id, "UIContentVerticalAlignment2", Value::Int(v));
+        }
+        let h = lookup(
+            &[
+                ("center", 0),
+                ("left", 1),
+                ("right", 2),
+                ("fill", 3),
+                ("leading", 4),
+                ("trailing", 5),
+            ],
+            "content horizontal alignment",
+            n.attribute("contentHorizontalAlignment")
+                .unwrap_or("center"),
+        )?;
+        if h != 0 {
+            self.a
+                .set(id, "UIContentHorizontalAlignment", Value::Int(h));
+        }
+        self.a
+            .set(id, "UIPointerInteractionEnabled", Value::Bool(true));
+        let all = self.a.array("NSMutableArray", &segs);
+        self.a.set(id, "UISegments", Value::Object(all));
+        if let Some(i) = n
+            .attribute("selectedSegmentIndex")
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            if i >= 0 {
+                self.a.set(id, "UISelectedSegmentIndex", Value::Int(i));
+            }
+        }
+        if keyed(n, "color", "selectedSegmentTintColor").is_some() {
+            return Err(unsupported(
+                "segment tint",
+                "segmented control tint colours are not supported by banane yet",
+            ));
+        }
+        Ok(())
+    }
+
+    fn progress_view(&mut self, n: Node, id: ObjId) -> Result<()> {
+        if n.attribute("progressViewStyle")
+            .is_some_and(|s| s != "default")
+        {
+            return Err(unsupported(
+                "progress view style",
+                "progress view styles other than default",
+            ));
+        }
+        self.a.set(
+            id,
+            "UIProgress",
+            Value::Float(num(n, "progress").unwrap_or(0.0) as f32),
+        );
+        if let Some(c) = keyed(n, "color", "progressTintColor") {
+            let c = self.color(c)?;
+            self.a
+                .set(id, "UIProgressProgressTintColor", Value::Object(c));
+        }
+        if let Some(c) = keyed(n, "color", "trackTintColor") {
+            let c = self.color(c)?;
+            self.a.set(id, "UIProgressTrackTintColor", Value::Object(c));
+        }
+        Ok(())
+    }
+
+    fn activity_indicator(&mut self, n: Node, id: ObjId) -> Result<()> {
+        let (modern, legacy) = match n.attribute("style").unwrap_or("medium") {
+            "medium" => (100, 1),
+            "large" => (101, 0),
+            other => {
+                return Err(unsupported(
+                    format!("activity indicator style {other}"),
+                    format!("activity indicator style {other} is not supported by banane yet"),
+                ))
+            }
+        };
+        self.a.set(
+            id,
+            "UIActivityIndicatorViewStyle-Modern",
+            Value::Int(modern),
+        );
+        self.a
+            .set(id, "UIActivityIndicatorViewStyle", Value::Int(legacy));
+        if yes(n, "animating") == Some(true) {
+            self.a.set(id, "UIAnimating", Value::Bool(true));
+        }
+        if yes(n, "hidesWhenStopped") == Some(false) {
+            return Err(unsupported(
+                "activity indicator hidesWhenStopped",
+                "activity indicators that stay visible when stopped",
+            ));
+        }
+        match keyed(n, "color", "color") {
+            Some(c) => {
+                let c = self.color(c)?;
+                self.a.set(id, "UIColor", Value::Object(c));
+                self.a.set(id, "UITintColor", Value::Object(c));
+                self.a.set(
+                    id,
+                    "UIDisableUpdateColorOnTraitCollectionChange",
+                    Value::Bool(true),
+                );
+            }
+            None => {
+                self.a.set(id, "UIColor", Value::Nil);
+                let c = self.a.add("UIColor");
+                let s = self.a.string("secondaryLabelColor");
+                self.a.set(c, "UISystemColorName", Value::Object(s));
+                self.a.set(c, "UIColorComponentCount", Value::Int(4));
+                for k in ["UIRed", "UIGreen"] {
+                    self.a.set(c, k, Value::Float(0.23529412));
+                    self.a
+                        .set(c, &format!("{k}-Double"), Value::Double(0.2352941176));
+                }
+                self.a.set(c, "UIBlue", Value::Float(0.2627451));
+                self.a.set(c, "UIBlue-Double", Value::Double(0.262745098));
+                self.a.set(c, "UIAlpha", Value::Float(0.6));
+                self.a.set(c, "UIAlpha-Double", Value::Double(0.6));
+                self.a
+                    .set(c, "NSRGB", Value::Data(b"0.235 0.235 0.263 0.6".to_vec()));
+                self.a.set(c, "NSColorSpace", Value::Int(2));
+                self.a.set(id, "UITintColor", Value::Object(c));
+            }
+        }
+        Ok(())
+    }
+
+    fn switch(&mut self, n: Node, id: ObjId, frame: (f64, f64, f64, f64)) -> Result<()> {
+        if n.children().any(|c| c.has_tag_name("color")) {
+            return Err(unsupported(
+                "switch colours",
+                "switches with tint colours are not supported by banane yet",
+            ));
+        }
+        self.a.set(id, "UISwitchEnabled", Value::Bool(true));
+        if yes(n, "on") == Some(true) {
+            self.a.set(id, "UISwitchOn", Value::Bool(true));
+        }
+        // A switch picks its own size when created, so IB restores the
+        // frame from the document afterwards.
+        let (x, y, w, h) = frame;
+        let rect = format!(
+            "{{{{{}, {}}}, {{{}, {}}}}}",
+            point(x),
+            point(y),
+            point(w),
+            point(h)
+        );
+        let v = self.a.add("NSValue");
+        self.a.set(v, "NS.special", Value::Int(3));
+        let r = self.a.string(&rect);
+        self.a.set(v, "NS.rectval", Value::Object(r));
+        let pair = self.a.add("UINibKeyValuePair");
+        self.a.set(pair, "UIObject", Value::Object(id));
+        self.a.set(pair, "UIValue", Value::Object(v));
+        let k = self.a.string("frame");
+        self.a.set(pair, "UIKeyPath", Value::Object(k));
+        self.kv.push(pair);
+        Ok(())
+    }
+
+    /// UITextView: the scroll view keys, then the text, its attributed
+    /// form and the find-highlight attributes.
+    fn text_view(&mut self, n: Node, id: ObjId) -> Result<()> {
+        if child(n, "attributedString").is_some() || n.attribute("dataDetectorTypes").is_some() {
+            return Err(unsupported(
+                "text view attributed text",
+                "text views with attributed text or data detectors are not supported by banane yet",
+            ));
+        }
+        self.a.set(
+            id,
+            "UIScrollViewIndicatorInsetAdjustmentBehavior",
+            Value::Int(1),
+        );
+        self.a.set(id, "UIBouncesZoom", Value::Bool(true));
+        self.a.set(
+            id,
+            "UIScrollViewContentInsetAdjustmentBehavior",
+            Value::Int(0),
+        );
+        let text = n.attribute("text").unwrap_or("");
+        let font = match keyed(n, "fontDescription", "fontDescription") {
+            Some(f) => self.font(f)?,
+            None => {
+                return Err(unsupported(
+                    "text view without font",
+                    "text views without a font are not supported by banane yet",
+                ))
+            }
+        };
+        let color = match keyed(n, "color", "textColor") {
+            Some(c) => self.color(c)?,
+            None => self.label_color(),
+        };
+        let align = text_alignment(n)?;
+        let s = self.a.string(text);
+        self.a.set(id, "UIText", Value::Object(s));
+        let style = self.a.add("NSMutableParagraphStyle");
+        self.a.set(style, "NSAlignment", Value::Int(align));
+        self.a.set(style, "NSTabStops", Value::Nil);
+        let kc = self.a.string("NSColor");
+        let kf = self.a.string("NSFont");
+        let kp = self.a.string("NSParagraphStyle");
+        let attrs = self
+            .a
+            .array("NSDictionary", &[kc, color, kf, font, kp, style]);
+        let at = self.a.add("NSAttributedString");
+        self.a.set(at, "NSString", Value::Object(s));
+        self.a.set(at, "NSAttributes", Value::Object(attrs));
+        self.a.set(id, "UIAttributedText", Value::Object(at));
+        self.a.set(id, "UIFont", Value::Object(font));
+        self.a.set(id, "UITextColor", Value::Object(color));
+        self.a.set(id, "UITextAlignment", Value::Int(align));
+        if yes(n, "editable") == Some(false) {
+            self.a.set(id, "UIEditable", Value::Bool(false));
+        }
+        // The find-highlight colours: systemBlue and secondarySystemFill.
+        let blue = self.system_color("systemBlueColor")?;
+        let fill = self.system_color("secondarySystemFillColor")?;
+        let ko = self.a.string("NSTextHighlightOutlineColor");
+        let hl = self.a.array("NSDictionary", &[kc, blue, ko, fill]);
+        self.a
+            .set(id, "UITextHighlightAttributes", Value::Object(hl));
+        self.a
+            .set(id, "UITextAllowsNumberPadPopover", Value::Bool(true));
+        Ok(())
+    }
+}
+
+/// A connection in a xib, before its ends are resolved.
+struct Conn {
+    kind: ConnKind,
+    label: String,
+    source: String,
+    destination: String,
+}
+
+enum ConnKind {
+    Outlet,
+    /// The collection class (`NSArray` or `NSMutableArray`).
+    Collection(String),
+    /// The UIControlEvents mask.
+    Event(i64),
+}
+
+fn event_mask(s: &str) -> Result<i64> {
+    Ok(match s {
+        "touchDown" => 1 << 0,
+        "touchDownRepeat" => 1 << 1,
+        "touchDragInside" => 1 << 2,
+        "touchDragOutside" => 1 << 3,
+        "touchDragEnter" => 1 << 4,
+        "touchDragExit" => 1 << 5,
+        "touchUpInside" => 1 << 6,
+        "touchUpOutside" => 1 << 7,
+        "touchCancel" => 1 << 8,
+        "valueChanged" => 1 << 12,
+        "primaryActionTriggered" => 1 << 13,
+        "menuActionTriggered" => 1 << 14,
+        "editingDidBegin" => 1 << 16,
+        "editingChanged" => 1 << 17,
+        "editingDidEnd" => 1 << 18,
+        "editingDidEndOnExit" => 1 << 19,
+        other => {
+            return Err(unsupported(
+                format!("control event {other}"),
+                format!("control event {other}"),
+            ))
+        }
+    })
+}
+
+/// Every connection in the document, with its source element's id.
+fn connections(objects: Node) -> Result<Vec<Conn>> {
+    let mut out = Vec::new();
+    for list in objects
+        .descendants()
+        .filter(|n| n.has_tag_name("connections"))
+    {
+        let Some(source) = list.parent().and_then(|p| p.attribute("id")) else {
+            continue;
+        };
+        for c in list.children().filter(Node::is_element) {
+            let destination = c.attribute("destination").unwrap_or("").to_string();
+            let (kind, label) = match c.tag_name().name() {
+                "outlet" => (ConnKind::Outlet, c.attribute("property")),
+                "outletCollection" => (
+                    ConnKind::Collection(
+                        c.attribute("collectionClass")
+                            .unwrap_or("NSArray")
+                            .to_string(),
+                    ),
+                    c.attribute("property"),
+                ),
+                "action" => (
+                    ConnKind::Event(event_mask(c.attribute("eventType").unwrap_or(""))?),
+                    c.attribute("selector"),
+                ),
+                other => {
+                    return Err(unsupported(
+                        format!("connection {other}"),
+                        format!("<{other}> connections are not supported by banane yet"),
+                    ))
+                }
+            };
+            out.push(Conn {
+                kind,
+                label: label.unwrap_or("").to_string(),
+                source: source.to_string(),
+                destination,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Writes `<output>`, the `.nib` file compiled from the `.xib` at `input`.
+pub fn compile_xib_file(input: &Path, output: &Path, module: &str) -> Result<()> {
+    let text =
+        std::fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?;
+    let nib =
+        compile_xib(&text, module).with_context(|| format!("compiling {}", input.display()))?;
+    if output.is_dir() {
+        std::fs::remove_dir_all(output)?;
+    }
+    if let Some(p) = output.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(output, nib)?;
+    Ok(())
+}
+
+/// Compiles a `.xib` into one nib. The top-level objects are the
+/// placeholders (as proxies) and the document's objects, in order.
+pub fn compile_xib(xml: &str, module: &str) -> Result<Vec<u8>> {
+    let doc = Document::parse(xml).context("parsing xib XML")?;
+    let root = doc.root_element();
+    if root.attribute("type") != Some("com.apple.InterfaceBuilder3.CocoaTouch.XIB") {
+        return Err(unsupported(
+            "interface builder document type",
+            format!(
+                "not an iOS xib (type {:?})",
+                root.attribute("type").unwrap_or("")
+            ),
+        ));
+    }
+    let objects = child(root, "objects").context("xib without objects")?;
+    let resources = Resources::read(root);
+    let mut b = Builder {
+        a: Builder::new_archive(),
+        res: &resources,
+        ids: HashMap::new(),
+        module: module.to_string(),
+        constrained: constrained_ids(objects),
+        kv: Vec::new(),
+    };
+    let mut top = Vec::new();
+    let mut all = Vec::new();
+    let mut views = Vec::new();
+    for o in objects.children().filter(Node::is_element) {
+        match o.tag_name().name() {
+            "placeholder" => {
+                let name = o.attribute("placeholderIdentifier").unwrap_or("");
+                let p = b.proxy(name);
+                if let Some(i) = o.attribute("id") {
+                    b.ids.insert(i.to_string(), p);
+                }
+                top.push(p);
+                all.push(p);
+            }
+            _ => {
+                let v = b.view(o, None)?;
+                if o.has_tag_name("view") && child(o, "freeformSimulatedSizeMetrics").is_none() {
+                    // IB sizes a top-level view to the document's device.
+                    if let Some((w, h)) = device_size(root) {
+                        b.a.replace(v.id, "UIBounds", geometry(&[0.0, 0.0, w, h]));
+                        b.a.replace(v.id, "UICenter", geometry(&[w / 2.0, h / 2.0]));
+                    }
+                }
+                top.push(v.id);
+                views.push(v);
+            }
+        }
+    }
+    // Objects: the proxies, the top-level views, then each view's subtree.
+    for v in &views {
+        all.push(v.id);
+    }
+    all.extend(breadth_first(&views.iter().collect::<Vec<_>>()));
+    // IB orders connections: outlet collections, outlets, then actions,
+    // each by label.
+    let mut conns = connections(objects)?;
+    conns.sort_by(|x, y| {
+        let rank = |k: &ConnKind| match k {
+            ConnKind::Collection(_) => 0,
+            ConnKind::Outlet => 1,
+            ConnKind::Event(_) => 2,
+        };
+        (rank(&x.kind), &x.label).cmp(&(rank(&y.kind), &y.label))
+    });
+    let resolve = |b: &Builder, id: &str| -> Result<ObjId> {
+        b.ids.get(id).copied().ok_or_else(|| {
+            unsupported(
+                "connection to unknown object",
+                format!("connection end {id} is not an object banane compiled"),
+            )
+        })
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < conns.len() {
+        let c = &conns[i];
+        let source = resolve(&b, &c.source)?;
+        let destination = resolve(&b, &c.destination)?;
+        match &c.kind {
+            ConnKind::Outlet => out.push(outlet(&mut b.a, &c.label, source, destination)),
+            ConnKind::Collection(class) => {
+                // One connection per property, holding every destination.
+                let mut dests = vec![destination];
+                let mut j = i + 1;
+                while j < conns.len()
+                    && matches!(conns[j].kind, ConnKind::Collection(_))
+                    && conns[j].label == c.label
+                    && conns[j].source == c.source
+                {
+                    dests.push(resolve(&b, &conns[j].destination)?);
+                    j += 1;
+                }
+                let k = b.a.add("UIRuntimeOutletCollectionConnection");
+                let l = b.a.string(&c.label);
+                b.a.set(k, "UILabel", Value::Object(l));
+                b.a.set(k, "UISource", Value::Object(source));
+                let arr = b.a.array("NSMutableArray", &dests);
+                b.a.set(k, "UIDestination", Value::Object(arr));
+                let cn = b.a.string(class);
+                b.a.set(k, "runtimeCollectionClassName", Value::Object(cn));
+                b.a.set(k, "addsContentToExistingCollection", Value::Bool(false));
+                out.push(k);
+                i = j;
+                continue;
+            }
+            ConnKind::Event(mask) => {
+                let k = b.a.add("UIRuntimeEventConnection");
+                let l = b.a.string(&c.label);
+                b.a.set(k, "UILabel", Value::Object(l));
+                b.a.set(k, "UISource", Value::Object(source));
+                b.a.set(k, "UIDestination", Value::Object(destination));
+                b.a.set(k, "UIEventMask", Value::Int(*mask));
+                out.push(k);
+            }
+        }
+        i += 1;
+    }
+    let kv = std::mem::take(&mut b.kv);
+    finish(&mut b.a, &top, &all, &out, &kv);
+    Ok(b.a.to_bytes())
 }
 
 /// Returns the unsupported-feature detail if `e` (or its cause) is one.
@@ -1070,9 +2880,50 @@ mod tests {
     #[test]
     fn reports_unsupported_views() {
         let xml = STORYBOARD
-            .replace("<label ", "<button ")
-            .replace("</label>", "</button>");
+            .replace("<label ", "<pickerView ")
+            .replace("</label>", "</pickerView>");
         let e = compile(&xml, "App").err().unwrap();
-        assert_eq!(as_unsupported(&e).unwrap().0, "view button");
+        assert_eq!(as_unsupported(&e).unwrap().0, "view pickerView");
+    }
+
+    const XIB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0">
+  <objects>
+    <placeholder placeholderIdentifier="IBFilesOwner" id="-1"/>
+    <placeholder placeholderIdentifier="IBFirstResponder" id="-2"/>
+    <tableViewCell indentationWidth="10" reuseIdentifier="Cell" id="cell" customClass="Cell" customModuleProvider="target">
+      <rect key="frame" x="0.0" y="0.0" width="320" height="44"/>
+      <tableViewCellContentView key="contentView" id="content">
+        <rect key="frame" x="0.0" y="0.0" width="320" height="44"/>
+        <autoresizingMask key="autoresizingMask"/>
+        <subviews>
+          <switch on="YES" id="sw"><rect key="frame" x="10" y="6" width="51" height="31"/></switch>
+        </subviews>
+      </tableViewCellContentView>
+      <connections><outlet property="toggle" destination="sw" id="o1"/></connections>
+    </tableViewCell>
+  </objects>
+</document>"#;
+
+    #[test]
+    fn compiles_a_xib_cell() {
+        let a = Archive::parse(&compile_xib(XIB, "App").unwrap()).unwrap();
+        let cell = a
+            .objects
+            .iter()
+            .find(|o| o.get("UIOriginalClassName").is_some())
+            .unwrap();
+        assert_eq!(cell.class, "UIClassSwapper");
+        assert!(cell.get("UIContentView").is_some());
+        assert_eq!(class_count(&a, "_UITableViewCellSeparatorView"), 1);
+        assert_eq!(class_count(&a, "UIRuntimeOutletConnection"), 1);
+        // A switch's frame comes back as a key-value pair.
+        assert_eq!(class_count(&a, "UINibKeyValuePair"), 1);
+        let content = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UITableViewCellContentView")
+            .unwrap();
+        assert!(content.get("UIAutoresizingMask").is_none());
     }
 }
