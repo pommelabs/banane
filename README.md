@@ -111,7 +111,9 @@ React Native's Swift Package Manager setup (`npx react-native spm`) runs
 `plutil` and `otool`; `banane install-tools` provides both, along with `nm`,
 `strip`, `size`, `install_name_tool` and `lipo`, which run LLVM's tools.
 `install-tools` also provides `command`, which macOS has as a program and
-React Native's CocoaPods scripts run without a shell (`command -v ccache`).
+React Native's CocoaPods scripts run without a shell (`command -v ccache`),
+and `ditto`, which the pods of Expo's Swift modules run to copy their
+generated `-Swift.h` header and module map.
 
 ### CocoaPods, React Native and Expo on Linux
 
@@ -125,13 +127,22 @@ Expo's `pod install` checks its prebuilt modules with bsdtar's member
 globs. With GNU tar, export `TAR_OPTIONS=--wildcards` first, or every Expo
 module is built from source.
 
-Expo apps get through `pod install` and Expo's build phases, including the
-one that builds ExpoModulesJSI's xcframework with `xcodebuild -scheme
+Expo apps build, as a release `.ipa` and for the simulator, including
+the phase that builds ExpoModulesJSI's xcframework with `xcodebuild -scheme
 ExpoModulesJSI` in its Swift package: banane builds a package's product the
-way Xcode does when there's no project in the directory. They don't build
-yet: cerise lacks the parts of UIKit that react-native-screens, reanimated
-and gesture-handler use, and the Swift modules (Combine, os, CryptoKit,
-WebKit) that Expo's own modules import.
+way Xcode does when there's no project in the directory. conformance's
+`hello-expo` (Expo Router) is the check. Two things need setting up off a
+Mac:
+
+- The Pods xcconfig points `HERMES_CLI_PATH` at the macOS hermesc, and a
+  build setting wins over the environment, so put the export above in
+  `ios/.xcode.env.local`, which the bundle phase sources last.
+- expo-modules-autolinking only scans for `@ExpoModule` classes on macOS,
+  though the scanner it uses also ships for Linux and Windows, and the
+  "[Expo] Configure project" phase then fails for expo-modules-core. Make
+  that one command see macOS with a Node preload, as conformance's
+  `scripts/expo-scan-modules-off-macos.cjs` does (`NODE_OPTIONS="--require
+  .../expo-scan-modules-off-macos.cjs"`).
 
 ## Use
 

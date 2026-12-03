@@ -4,7 +4,8 @@
 //! Swift Build links each Swift package target into one relocatable object
 //! (`ld -r`), which the app then links. ld64.lld has no `-r`, so banane
 //! packs the objects into a static archive under the `.o` name instead, and
-//! when an app's link gets such an archive, passes it with `-force_load`.
+//! when an app's link gets such an archive (or, for a simulator, a universal
+//! file of them), passes it with `-force_load`.
 //! That keeps every object in the link, as a relocatable object would.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -262,13 +263,46 @@ fn read_filelist(list: &Path, dir: Option<&Path>) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// Whether `p` is a static archive, or a universal file of archives: for a
+/// simulator, Swift Build `lipo`s the per-arch objects of a package target
+/// (banane's archives) into one file.
 fn is_archive(p: &Path) -> bool {
-    use std::io::Read;
-    let mut magic = [0u8; 8];
-    std::fs::File::open(p)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"!<arch>\n"
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(p) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    if &head == b"!<arch>\n" {
+        return true;
+    }
+    // fat_header (big-endian): magic, nfat_arch, then fat_arch entries of
+    // cputype, cpusubtype, offset, size, align (offset and size are 64-bit
+    // in fat_arch_64). Checks the first slice.
+    let magic = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    let offset = match magic {
+        0xcafe_babe => {
+            let mut e = [0u8; 20];
+            if f.read_exact(&mut e).is_err() {
+                return false;
+            }
+            u32::from_be_bytes([e[8], e[9], e[10], e[11]]) as u64
+        }
+        0xcafe_babf => {
+            let mut e = [0u8; 32];
+            if f.read_exact(&mut e).is_err() {
+                return false;
+            }
+            u64::from_be_bytes([e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]])
+        }
+        _ => return false,
+    };
+    let mut slice = [0u8; 8];
+    f.seek(SeekFrom::Start(offset)).is_ok()
+        && f.read_exact(&mut slice).is_ok()
+        && &slice == b"!<arch>\n"
 }
 
 /// The real ld64.lld: from `BANANE_REAL_LD`, which the engine sets, else
@@ -290,4 +324,39 @@ fn real_linker() -> Result<(PathBuf, Vec<String>)> {
         bail!("BANANE_REAL_LD is not set, and the ld64.lld on PATH is banane itself");
     }
     Ok(tc.ld)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fat(slice: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend(0xcafe_babe_u32.to_be_bytes());
+        v.extend(1u32.to_be_bytes());
+        v.extend(0x0100_000c_u32.to_be_bytes()); // arm64
+        v.extend(0u32.to_be_bytes());
+        v.extend(64u32.to_be_bytes()); // offset
+        v.extend((slice.len() as u32).to_be_bytes());
+        v.extend(6u32.to_be_bytes());
+        v.resize(64, 0);
+        v.extend(slice);
+        v
+    }
+
+    #[test]
+    fn recognizes_archives_and_universal_archives() {
+        let d = std::env::temp_dir().join(format!("banane-ld-archive-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ar = d.join("a.o");
+        std::fs::write(&ar, b"!<arch>\n").unwrap();
+        let universal = d.join("u.o");
+        std::fs::write(&universal, fat(b"!<arch>\n")).unwrap();
+        let object = d.join("o.o");
+        std::fs::write(&object, fat(&[0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0])).unwrap();
+        assert!(is_archive(&ar));
+        assert!(is_archive(&universal));
+        assert!(!is_archive(&object));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
