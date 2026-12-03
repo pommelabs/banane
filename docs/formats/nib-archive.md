@@ -1,9 +1,11 @@
 # NIBArchive (compiled nibs)
 
-Notes on the compiled nib format used inside `.storyboardc` bundles, for
+Notes on the compiled nib format used inside `.storyboardc` bundles and in
+`.nib` files compiled from xibs, for
 `crates/nib-archive` and banane's `ibtool`. They come from public
 descriptions of the format and from observing Xcode's output for our own
-storyboards (conformance `corpus/ibtool/` and `apps/hello-assets/reference/`).
+storyboards and xibs (conformance `corpus/ibtool/` and
+`apps/hello-assets/reference/`).
 No Apple code or SDK files were used.
 
 ## File
@@ -50,3 +52,38 @@ Constraints use `NSFirstItem`, `NSFirstAttribute(V2)`, `NSRelation`,
 `UILayoutGuide` (`UIViewSafeAreaLayoutGuide`) to its view, with four system
 constraints. See `crates/banane/src/ibtool.rs` for the full key list per
 class.
+
+## Xibs
+
+A xib compiles to one nib. Its top-level objects are the placeholders
+(`UIProxyObject`s; the files owner's class is not recorded) and the
+top-level views, in document order. `UINibObjectsKey` lists the top-level
+objects, then the rest of the document tree breadth first: under each view,
+its layout guide placeholders, its constraints, its subviews, and objects
+such as a collection view's layout. A table view cell lists its content
+view and then the content view's subviews; a collection view cell lists only
+the content view's subviews.
+
+- A top-level `<view>` without `freeformSimulatedSizeMetrics` takes the
+  document device's size.
+- A custom class becomes a `UIClassSwapper` with `UIClassName` (the Swift
+  runtime name, `_TtC<len><module><len><class>`, for module classes) and
+  `UIOriginalClassName`.
+- Connections: outlet collections, then outlets, then actions
+  (`UIRuntimeEventConnection` with `UIEventMask`), each sorted by label. An
+  outlet collection is one connection whose destination is an array.
+- `UIViewDoesNotTranslateAutoresizingMaskIntoConstraints` is written only
+  for views a constraint refers to, and for a stack view's arranged subviews.
+- Content hugging is written when it differs from the class's own default
+  (250/250 for most views, 250/750 for progress views, 750/750 for activity
+  indicators and switches).
+- A switch's frame is also restored through a `UINibKeyValuePair` (key path
+  `frame`, an `NSValue` rect) in `UINibKeyValuePairsKey`.
+- Xcode 27.2 writes its own values for `systemBlueColor` and
+  `secondarySystemFillColor`, whatever the document's resources say, and
+  names a custom grey of exactly 1.0 `whiteColor`.
+- Fonts with a text style carry `UIIBTextStyle`, point size 0 and no
+  descriptor.
+
+Element support is limited to what the corpus has observed; anything else is
+reported as a gap rather than guessed.

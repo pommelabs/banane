@@ -96,6 +96,15 @@ impl Archive {
         self.objects[id.0 as usize].values.push((key.into(), value));
     }
 
+    /// Sets `key`, replacing its value if the object already has it.
+    pub fn replace(&mut self, id: ObjId, key: &str, value: Value) {
+        let values = &mut self.objects[id.0 as usize].values;
+        match values.iter_mut().find(|(k, _)| k == key) {
+            Some(v) => v.1 = value,
+            None => values.push((key.into(), value)),
+        }
+    }
+
     pub fn object(&self, id: ObjId) -> &Object {
         &self.objects[id.0 as usize]
     }

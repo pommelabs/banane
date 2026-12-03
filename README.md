@@ -13,7 +13,10 @@ Milestone 1: a plain Objective-C UIKit app builds, archives and exports to a
 signed `.ipa`. Simulator builds (`-sdk iphonesimulator`, arm64 or x86_64)
 work. Asset catalogs (images, colours, app icons) compile to `Assets.car`, and
 storyboards built from views, image views and labels with Auto Layout compile
-to nibs, which covers typical launch screens.
+to nibs, which covers typical launch screens. Xibs with buttons, text
+fields and views, segmented controls, switches, progress and activity
+indicators, stack, scroll and blur views, table and collection views and
+their cells compile too, for the attributes conformance's corpus covers.
 
 Milestone 2 has started: Xcode's SwiftUI app template (conformance's
 `hello-swiftui`) builds with either engine against cerise's SwiftUI SDK.
@@ -30,7 +33,7 @@ With [Swift Build](https://github.com/swiftlang/swift-build) set up (below),
 banane builds the way Xcode does: Swift apps, CocoaPods workspaces and Swift
 package dependencies work, for devices and the simulator.
 
-Not yet supported (reported as gaps): xibs, other storyboard elements
+Not yet supported (reported as gaps): other xib and storyboard elements
 (buttons, stack views, navigation controllers, segues and so on), dark-mode
 and other appearance variants in asset catalogs, vector (PDF/SVG) images,
 string catalogs (`.xcstrings`; `.strings` and `.stringsdict` files work), and

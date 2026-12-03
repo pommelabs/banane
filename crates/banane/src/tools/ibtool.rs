@@ -1,6 +1,7 @@
-//! `ibtool`: compiles storyboards into `.storyboardc` bundles.
+//! `ibtool`: compiles storyboards into `.storyboardc` bundles and xibs into
+//! `.nib` files.
 
-use crate::ibtool::{as_unsupported, compile_storyboard};
+use crate::ibtool::{as_unsupported, compile_storyboard, compile_xib_file};
 use anyhow::{bail, Context, Result};
 use build_gaps::{Gap, Kind};
 use std::path::PathBuf;
@@ -68,25 +69,27 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     let [input] = inputs.as_slice() else {
         bail!("usage: ibtool --compile <out.storyboardc> <in.storyboard> (or --compilation-directory <dir>)");
     };
+    let is_xib = input.extension().and_then(|e| e.to_str()) == Some("xib");
     let out = match (output, compilation_dir) {
         (Some(o), _) => o,
         (None, Some(d)) => d.join(format!(
-            "{}.storyboardc",
-            input.file_stem().and_then(|s| s.to_str()).unwrap_or("Main")
+            "{}.{}",
+            input.file_stem().and_then(|s| s.to_str()).unwrap_or("Main"),
+            if is_xib { "nib" } else { "storyboardc" }
         )),
         _ => bail!("ibtool needs --compile or --compilation-directory"),
     };
-    if input.extension().and_then(|e| e.to_str()) != Some("storyboard") {
+    if !is_xib && input.extension().and_then(|e| e.to_str()) != Some("storyboard") {
         let g = Gap::new(
             Kind::UnsupportedFeature,
             "ibtool",
             "compile-interface",
             "banane:ibtool",
-            "interface builder .xib",
+            "interface builder document",
             &format!("compiling {}", input.display()),
         );
         eprintln!(
-            "error: {}: only storyboards are supported by banane yet",
+            "error: {}: only storyboards and xibs are supported by banane yet",
             input.display()
         );
         build_gaps::record(&[g]);
@@ -95,7 +98,12 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     if let Some(p) = partial {
         plist::Value::Dictionary(plist::Dictionary::new()).to_file_xml(p)?;
     }
-    match compile_storyboard(input, &out, &module) {
+    let result = if is_xib {
+        compile_xib_file(input, &out, &module)
+    } else {
+        compile_storyboard(input, &out, &module)
+    };
+    match result {
         Ok(()) => {
             println!("/* com.apple.ibtool.document.notices */");
             Ok(0)
