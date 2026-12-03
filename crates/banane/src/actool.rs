@@ -15,6 +15,7 @@ pub struct Options {
     pub deployment_target: String,
     pub app_icon: Option<String>,
     pub accent_color: Option<String>,
+    pub widget_background_color: Option<String>,
     /// `iphone`, `ipad`.
     pub target_devices: Vec<String>,
 }
@@ -87,6 +88,12 @@ pub fn compile(o: &Options) -> Result<Output> {
         if colors_found.contains(name) {
             out.info_plist
                 .insert("NSAccentColorName".into(), name.clone().into());
+        }
+    }
+    if let Some(name) = &o.widget_background_color {
+        if colors_found.contains(name) {
+            out.info_plist
+                .insert("NSWidgetBackgroundColorName".into(), name.clone().into());
         }
     }
     if !car.is_empty() {
@@ -494,13 +501,109 @@ fn walk(
 }
 
 fn load_image(path: &Path) -> Result<Image> {
-    let img = image::open(path)
+    let bytes = std::fs::read(path).with_context(|| format!("reading image {}", path.display()))?;
+    // Xcode reads any format ImageIO does, whatever the extension; VLC
+    // ships a Photoshop file named .png.
+    if bytes.starts_with(b"8BPS") {
+        return psd(&bytes).with_context(|| format!("reading image {}", path.display()));
+    }
+    let img = image::load_from_memory(&bytes)
         .with_context(|| format!("reading image {}", path.display()))?
         .into_rgba8();
     Ok(Image {
         width: img.width(),
         height: img.height(),
         rgba: img.into_raw(),
+    })
+}
+
+/// The merged (flattened) image of an 8-bit RGB Photoshop file, from
+/// Adobe's published file format specification: a 26-byte header, three
+/// length-prefixed sections, then the image data, one plane per channel,
+/// raw or PackBits-compressed.
+fn psd(b: &[u8]) -> Result<Image> {
+    let be16 = |i: usize| -> Result<usize> {
+        b.get(i..i + 2)
+            .map(|x| u16::from_be_bytes([x[0], x[1]]) as usize)
+            .ok_or_else(|| anyhow!("truncated Photoshop file"))
+    };
+    let be32 = |i: usize| -> Result<usize> {
+        b.get(i..i + 4)
+            .map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]) as usize)
+            .ok_or_else(|| anyhow!("truncated Photoshop file"))
+    };
+    let (channels, height, width, depth, mode) =
+        (be16(12)?, be32(14)?, be32(18)?, be16(22)?, be16(24)?);
+    if be16(4)? != 1 || depth != 8 || mode != 3 || channels < 3 {
+        return Err(anyhow!(
+            "only 8-bit RGB Photoshop files are supported (depth {depth}, mode {mode})"
+        ));
+    }
+    let mut i = 26;
+    for _ in 0..3 {
+        i += 4 + be32(i)?;
+    }
+    let compression = be16(i)?;
+    i += 2;
+    let plane = width * height;
+    let mut planes = vec![0u8; plane * channels];
+    match compression {
+        0 => {
+            let data = b
+                .get(i..i + planes.len())
+                .ok_or_else(|| anyhow!("truncated Photoshop file"))?;
+            planes.copy_from_slice(data);
+        }
+        1 => {
+            let rows = height * channels;
+            let mut src = i + 2 * rows;
+            for r in 0..rows {
+                let end = src + be16(i + 2 * r)?;
+                let row = &mut planes[r * width..(r + 1) * width];
+                let mut o = 0;
+                while src < end && o < width {
+                    let n = *b
+                        .get(src)
+                        .ok_or_else(|| anyhow!("truncated Photoshop file"))?
+                        as i8;
+                    src += 1;
+                    if n >= 0 {
+                        let len = (n as usize + 1).min(width - o);
+                        let data = b
+                            .get(src..src + len)
+                            .ok_or_else(|| anyhow!("truncated Photoshop file"))?;
+                        row[o..o + len].copy_from_slice(data);
+                        src += n as usize + 1;
+                        o += len;
+                    } else if n != -128 {
+                        let len = ((1 - n as isize) as usize).min(width - o);
+                        let v = *b
+                            .get(src)
+                            .ok_or_else(|| anyhow!("truncated Photoshop file"))?;
+                        row[o..o + len].fill(v);
+                        src += 1;
+                        o += len;
+                    }
+                }
+                src = end;
+            }
+        }
+        c => return Err(anyhow!("Photoshop compression {c} is not supported")),
+    }
+    let mut rgba = Vec::with_capacity(plane * 4);
+    for p in 0..plane {
+        for c in 0..4 {
+            rgba.push(if c < channels {
+                planes[c * plane + p]
+            } else {
+                255
+            });
+        }
+    }
+    Ok(Image {
+        width: width as u32,
+        height: height as u32,
+        rgba,
     })
 }
 
@@ -887,6 +990,7 @@ mod tests {
             deployment_target: "15.0".into(),
             app_icon: None,
             accent_color: Some("Accent".into()),
+            widget_background_color: None,
             target_devices: vec!["iphone".into()],
         })
         .unwrap();

@@ -13,6 +13,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--minimum-deployment-target",
     "--app-icon",
     "--accent-color",
+    "--widget-background-color",
     "--target-device",
     "--output-partial-info-plist",
     "--output-format",
@@ -47,6 +48,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         deployment_target: "15.0".into(),
         app_icon: None,
         accent_color: None,
+        widget_background_color: None,
         target_devices: Vec::new(),
     };
     let mut partial: Option<PathBuf> = None;
@@ -88,6 +90,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 "--minimum-deployment-target" => o.deployment_target = v,
                 "--app-icon" => o.app_icon = Some(v),
                 "--accent-color" => o.accent_color = Some(v),
+                "--widget-background-color" => o.widget_background_color = Some(v),
                 "--target-device" => o.target_devices.push(v),
                 "--output-partial-info-plist" => partial = Some(v.into()),
                 "--export-dependency-info" => deps = Some(v.into()),
