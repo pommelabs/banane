@@ -41,6 +41,9 @@ struct Opts {
     version: bool,
     quiet: bool,
     json: bool,
+    /// `-IDEBuildingContinueBuildingAfterErrors=YES`: keep building
+    /// independent steps after one fails, as Xcode's setting does.
+    continue_after_errors: bool,
     overrides: Vec<(String, String)>,
     actions: Vec<String>,
 }
@@ -88,6 +91,16 @@ fn parse_args(args: &[String]) -> Result<Opts> {
             "-showsdks" => o.show_sdks = true,
             "-version" => o.version = true,
             "-quiet" => o.quiet = true,
+            // Xcode reads its user defaults from the command line too; this
+            // is the one that changes a build.
+            _ if a.starts_with("-IDEBuildingContinueBuildingAfterErrors") => {
+                let v = match a.split_once('=') {
+                    Some((_, v)) => v.to_string(),
+                    None => next(&mut i)?,
+                };
+                o.continue_after_errors =
+                    matches!(v.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "1");
+            }
             "-json" => o.json = true,
             "-resultBundlePath"
             | "-xcconfig"
@@ -349,6 +362,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                         derived_data: &derived,
                         overrides: &o.overrides,
                         quiet: o.quiet,
+                        continue_after_errors: o.continue_after_errors,
                     },
                 )?;
                 gaps.extend(engine_gaps(&outcome));
@@ -608,6 +622,7 @@ fn build_package(o: &Opts) -> Result<u8> {
             derived_data: &derived,
             overrides: &o.overrides,
             quiet: o.quiet,
+            continue_after_errors: o.continue_after_errors,
         },
     )?;
     let mut gaps = engine_gaps(&outcome);
@@ -2719,5 +2734,35 @@ mod sh_tests {
             sh_to_bash("ls /bin/shells /x/bin/sh", b),
             "ls /bin/shells /x/bin/sh"
         );
+    }
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::parse_args;
+
+    fn parse(extra: &[&str]) -> super::Opts {
+        let mut args = vec!["xcodebuild".to_string()];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        parse_args(&args).unwrap()
+    }
+
+    #[test]
+    fn continue_building_after_errors_as_xcode_takes_it() {
+        assert!(!parse(&["build"]).continue_after_errors);
+        assert!(
+            parse(&["-IDEBuildingContinueBuildingAfterErrors=YES", "build"]).continue_after_errors
+        );
+        assert!(
+            parse(&["-IDEBuildingContinueBuildingAfterErrors", "YES", "build"])
+                .continue_after_errors
+        );
+        assert!(
+            !parse(&["-IDEBuildingContinueBuildingAfterErrors=NO", "build"]).continue_after_errors
+        );
+        // Not mistaken for a build setting.
+        assert!(parse(&["-IDEBuildingContinueBuildingAfterErrors=YES"])
+            .overrides
+            .is_empty());
     }
 }
