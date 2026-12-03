@@ -16,6 +16,7 @@
 use crate::env::{self, Sdk, Toolchain};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -221,10 +222,21 @@ fn developer_dir() -> PathBuf {
     env::home().join("developer")
 }
 
+/// Points `dest` at `src`. Builds run banane again inside their own steps
+/// (a nested `xcodebuild`, the linker, `xcrun`), and those steps lay out the
+/// developer directory again while the outer build's compiles read through
+/// it. So a link that is already right is left alone, and a changed one is
+/// replaced with a rename, which never leaves `dest` missing.
 #[cfg(unix)]
 fn symlink(src: &Path, dest: &Path) -> Result<()> {
-    let _ = std::fs::remove_file(dest);
-    std::os::unix::fs::symlink(src, dest)
+    if std::fs::read_link(dest).is_ok_and(|target| target == src) {
+        return Ok(());
+    }
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("link");
+    let tmp = dest.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(src, &tmp)
+        .and_then(|()| std::fs::rename(&tmp, dest))
         .with_context(|| format!("linking {} to {}", dest.display(), src.display()))
 }
 
@@ -271,15 +283,43 @@ fn prepare_developer_dir() -> Result<PathBuf> {
         symlink(&exe, &bin.join(self::exe(name)))?;
     }
 
+    // Updated in place rather than rebuilt (see `symlink`): only entries for
+    // SDKs that are no longer registered are removed.
     let platforms = dev.join("Platforms");
-    let _ = std::fs::remove_dir_all(&platforms);
+    let mut keep: HashSet<PathBuf> = HashSet::new();
     for sdk in env::installed_sdks() {
-        add_platform(&platforms, &sdk)?;
+        keep.extend(add_platform(&platforms, &sdk)?);
     }
+    remove_unkept(&platforms, &keep, 0);
     Ok(dev)
 }
 
-fn add_platform(platforms: &Path, sdk: &Sdk) -> Result<()> {
+/// Removes what's under `dir`, down to `Platforms/<P>.platform/Developer/SDKs/*`,
+/// that isn't in `keep` or on the way to something in it.
+fn remove_unkept(dir: &Path, keep: &HashSet<PathBuf>, depth: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.contains(&path) {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && keep.iter().any(|k| k.starts_with(&path)) {
+            if depth < 3 {
+                remove_unkept(&path, keep, depth + 1);
+            }
+        } else if is_dir {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Lays out one SDK's platform and returns the paths it uses.
+fn add_platform(platforms: &Path, sdk: &Sdk) -> Result<Vec<PathBuf>> {
     let sdk_dir = crate::env::canonicalize(&sdk.path).unwrap_or_else(|_| sdk.path.clone());
     let stem = sdk_dir
         .file_stem()
@@ -310,15 +350,21 @@ fn add_platform(platforms: &Path, sdk: &Sdk) -> Result<()> {
     let p = platforms.join(format!("{stem}.platform"));
     let sdks = p.join("Developer/SDKs");
     std::fs::create_dir_all(&sdks)?;
-    symlink(&info, &p.join("Info.plist"))?;
+    let mut links = vec![(info, p.join("Info.plist"))];
     // Xcode also has a versioned name for each SDK. Where symlinks become
     // copies (Windows), Swift Build would see the copy as a second SDK with
     // the same name and refuse both, so it gets only the plain one there.
     if cfg!(unix) {
-        symlink(&sdk_dir, &sdks.join(format!("{stem}{}.sdk", sdk.version)))?;
+        links.push((
+            sdk_dir.clone(),
+            sdks.join(format!("{stem}{}.sdk", sdk.version)),
+        ));
     }
-    symlink(&sdk_dir, &sdks.join(format!("{stem}.sdk")))?;
-    Ok(())
+    links.push((sdk_dir.clone(), sdks.join(format!("{stem}.sdk"))));
+    for (src, dest) in &links {
+        symlink(src, dest)?;
+    }
+    Ok(links.into_iter().map(|(_, dest)| dest).collect())
 }
 
 /// What to build.
@@ -586,5 +632,50 @@ impl EventLog {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("banane-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn symlink_replaces_a_changed_link_and_keeps_a_right_one() {
+        let dir = scratch("symlink");
+        let (a, b, link) = (dir.join("a"), dir.join("b"), dir.join("link"));
+        symlink(&a, &link).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), a);
+        let before = std::fs::symlink_metadata(&link).unwrap().ino();
+        symlink(&a, &link).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&link).unwrap().ino(), before);
+        symlink(&b, &link).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), b);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remove_unkept_leaves_the_kept_paths_and_their_parents() {
+        let dir = scratch("unkept");
+        let sdks = dir.join("iPhoneOS.platform/Developer/SDKs");
+        std::fs::create_dir_all(&sdks).unwrap();
+        for name in ["iPhoneOS.sdk", "iPhoneOS26.0.sdk"] {
+            symlink(&dir, &sdks.join(name)).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("Gone.platform/Developer")).unwrap();
+        let keep: HashSet<PathBuf> = [sdks.join("iPhoneOS.sdk")].into_iter().collect();
+        remove_unkept(&dir, &keep, 0);
+        assert!(std::fs::symlink_metadata(sdks.join("iPhoneOS.sdk")).is_ok());
+        assert!(std::fs::symlink_metadata(sdks.join("iPhoneOS26.0.sdk")).is_err());
+        assert!(!dir.join("Gone.platform").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
