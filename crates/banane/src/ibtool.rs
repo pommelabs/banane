@@ -3422,6 +3422,6 @@ mod tests {
             assert!((got - want).abs() < 2e-4, "{got} vs {want}");
         }
         // Calibrated white is gamma 1.8.
-        assert!((srgb_encode(0.33333333333333331f64.powf(1.8)) - 0.40781933).abs() < 1e-6);
+        assert!((srgb_encode((1.0f64 / 3.0).powf(1.8)) - 0.40781933).abs() < 1e-6);
     }
 }
