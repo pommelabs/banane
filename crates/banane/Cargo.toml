@@ -13,6 +13,8 @@ assets-car = { path = "../assets-car" }
 apple-codesign = { version = "0.29", default-features = false }
 build-gaps = { path = "../build-gaps" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+hayro = { version = "0.9", default-features = false }
+resvg = { version = "0.50", default-features = false }
 indexmap.workspace = true
 nib-archive = { path = "../nib-archive" }
 openstep-plist = { path = "../openstep-plist" }

@@ -476,6 +476,9 @@ fn walk(
                 }
             }
             "appiconset" => icons.push((name, icon_set(&p)?)),
+            // visionOS app icons; banane builds for iOS, where they don't
+            // apply.
+            "solidimagestack" => {}
             "" => {
                 let c = contents(&p)?;
                 let ns = c["properties"]["provides-namespace"]
@@ -514,6 +517,70 @@ fn load_image(path: &Path) -> Result<Image> {
         width: img.width(),
         height: img.height(),
         rgba: img.into_raw(),
+    })
+}
+
+/// Premultiplied RGBA to straight RGBA.
+fn unpremultiply(mut rgba: Vec<u8>) -> Vec<u8> {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    rgba
+}
+
+/// The first page of a PDF, rendered with hayro at `scale` pixels per point.
+fn render_pdf(data: &[u8], scale: f32) -> Result<Image> {
+    use hayro::hayro_interpret::InterpreterSettings;
+    use hayro::hayro_syntax::Pdf;
+    let pdf = Pdf::new(data.to_vec()).map_err(|e| anyhow!("not a readable PDF: {e:?}"))?;
+    let page = pdf
+        .pages()
+        .first()
+        .ok_or_else(|| anyhow!("the PDF has no pages"))?;
+    let cache = hayro::RenderCache::new();
+    let pixmap = hayro::render(
+        page,
+        &cache,
+        &InterpreterSettings::default(),
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            ..Default::default()
+        },
+    );
+    Ok(Image {
+        width: pixmap.width() as u32,
+        height: pixmap.height() as u32,
+        rgba: unpremultiply(pixmap.data_as_u8_slice().to_vec()),
+    })
+}
+
+/// An SVG rendered with resvg at `scale` pixels per point.
+fn render_svg(data: &[u8], scale: f32) -> Result<Image> {
+    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default())
+        .map_err(|e| anyhow!("not a readable SVG: {e}"))?;
+    let size = tree.size();
+    let (w, h) = (
+        (size.width() * scale).round().max(1.0) as u32,
+        (size.height() * scale).round().max(1.0) as u32,
+    );
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(w, h).ok_or_else(|| anyhow!("SVG size {w}x{h}"))?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    Ok(Image {
+        width: w,
+        height: h,
+        rgba: unpremultiply(pixmap.take()),
     })
 }
 
@@ -628,6 +695,32 @@ fn image_set(dir: &Path, name: &str, car: &mut CarBuilder, out: &mut Output) -> 
             continue;
         }
         let lower = file.to_ascii_lowercase();
+        if lower.ends_with(".pdf") || lower.ends_with(".svg") {
+            // Vector images are rasterised at each scale the idiom uses.
+            // Xcode does the same; with preserves-vector-representation it
+            // also keeps the vector data, which banane doesn't yet.
+            let scales: &[u16] = match idiom {
+                Idiom::Phone => &[2, 3],
+                Idiom::Pad => &[1, 2],
+                _ => &[1, 2, 3],
+            };
+            let data = std::fs::read(dir.join(file))?;
+            for &scale in scales {
+                let image = if lower.ends_with(".pdf") {
+                    render_pdf(&data, scale as f32)
+                } else {
+                    render_svg(&data, scale as f32)
+                }
+                .with_context(|| format!("rendering {}", dir.join(file).display()))?;
+                variants.push(ImageVariant {
+                    scale,
+                    idiom,
+                    file_name: file.to_string(),
+                    image,
+                });
+            }
+            continue;
+        }
         if !(lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
             out.unsupported.push((
                 "image format".into(),
@@ -883,6 +976,15 @@ fn app_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_vector_images() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="20"><rect width="10" height="20" fill="#ff0000"/></svg>"##;
+        let img = render_svg(svg, 2.0).unwrap();
+        assert_eq!((img.width, img.height), (20, 40));
+        assert_eq!(&img.rgba[..4], &[255, 0, 0, 255]);
+        assert_eq!(unpremultiply(vec![64, 0, 0, 128]), vec![128, 0, 0, 128]);
+    }
 
     #[test]
     fn asset_symbols() {
