@@ -384,6 +384,8 @@ pub struct Request<'a> {
     /// Settings from the command line.
     pub overrides: &'a [(String, String)],
     pub quiet: bool,
+    /// Keep building steps that don't depend on a failed one.
+    pub continue_after_errors: bool,
 }
 
 /// The result of a build.
@@ -433,7 +435,7 @@ fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)
     let request = json!({
         "buildCommand": {"command": "build", "skipDependencies": false, "style": "buildOnly"},
         "configuredTargets": r.targets.iter().map(|g| json!({"guid": g})).collect::<Vec<_>>(),
-        "continueBuildingAfterErrors": false,
+        "continueBuildingAfterErrors": r.continue_after_errors,
         "dependencyScope": "workspace",
         "enableIndexBuildArena": false,
         "hideShellScriptEnvironment": true,
