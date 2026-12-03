@@ -15,6 +15,7 @@ build-gaps = { path = "../build-gaps" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 indexmap.workspace = true
 nib-archive = { path = "../nib-archive" }
+openstep-plist = { path = "../openstep-plist" }
 plist.workspace = true
 roxmltree = "0.20"
 serde_json.workspace = true

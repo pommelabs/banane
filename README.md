@@ -32,9 +32,11 @@ package dependencies work, for devices and the simulator.
 
 Not yet supported (reported as gaps): xibs, other storyboard elements
 (buttons, stack views, navigation controllers, segues and so on), dark-mode
-and other appearance variants in asset catalogs, vector (PDF/SVG) images, and
-localized strings (localized storyboards work). Without Swift Build, banane's
-built-in steps also lack Swift packages and multi-project workspaces.
+and other appearance variants in asset catalogs, vector (PDF/SVG) images,
+string catalogs (`.xcstrings`; `.strings` and `.stringsdict` files work), and
+XCFrameworks that hold frameworks rather than static libraries. Without Swift
+Build, banane's built-in steps also lack Swift packages and multi-project
+workspaces.
 
 ## Install
 
@@ -50,6 +52,14 @@ banane doctor
 banane needs `clang` and `ld64.lld` (from LLVM's lld) on `PATH`, or a
 toolchain directory set with `banane toolchain use DIR`. A pinned toolchain
 download is planned.
+
+Apps also link a small runtime banane builds on first use (into
+`~/.banane/rt`, with the toolchain's clang and `llvm-ar`): the helpers that
+Xcode's toolchain links implicitly and LLVM and Swift for Linux don't have
+for iOS, namely clang's `__isPlatformVersionAtLeast` for `@available` checks
+and the force-load symbols of Swift's back-deployment libraries
+(`libswiftCompatibility56.a` and so on), which prebuilt Swift code such as
+Godot's engine references.
 
 ### Swift Build
 
