@@ -1203,10 +1203,11 @@ impl Builder<'_, '_, '_> {
         let frame_guide =
             keyed(n, "viewLayoutGuide", "frameLayoutGuide").and_then(|g| g.attribute("id"));
         let mut scroll_guides: [Option<ObjId>; 2] = [None, None];
-        // Xcode 27.2 drops the constraints a collection view cell holds
-        // itself (observed in conformance's Lists.xib).
-        if let Some(cs) = child(n, "constraints").filter(|_| tag != "collectionViewCell") {
-            for c in cs.children().filter(|c| c.has_tag_name("constraint")) {
+        if let Some(cs) = child(n, "constraints") {
+            for c in cs
+                .children()
+                .filter(|c| c.has_tag_name("constraint") && !dropped_cell_constraint(*c))
+            {
                 let mut item = |name: Option<&str>, b: &mut Builder| -> Result<ObjId> {
                     let name = match name {
                         None => return Ok(id),
@@ -1239,6 +1240,10 @@ impl Builder<'_, '_, '_> {
                     None => None,
                 };
                 let k = self.a.add("NSLayoutConstraint");
+                // Outlets can point at constraints.
+                if let Some(i) = c.attribute("id") {
+                    self.ids.insert(i.to_string(), k);
+                }
                 let fa = layout_attribute(c.attribute("firstAttribute").unwrap_or(""))?;
                 self.a.set(k, "NSFirstItem", Value::Object(first));
                 self.a.set(k, "NSFirstAttributeV2", Value::Int(fa));
@@ -1280,9 +1285,11 @@ impl Builder<'_, '_, '_> {
                 }
                 constraint_ids.push(k);
             }
-            let arr = self.a.array("NSMutableArray", &constraint_ids);
-            self.a
-                .set(id, "UIViewAutolayoutConstraints", Value::Object(arr));
+            if !constraint_ids.is_empty() {
+                let arr = self.a.array("NSMutableArray", &constraint_ids);
+                self.a
+                    .set(id, "UIViewAutolayoutConstraints", Value::Object(arr));
+            }
         }
         if let Some(g) = guide {
             let arr = self.a.array("NSMutableArray", &[g]);
@@ -2011,6 +2018,22 @@ impl Builder<'_, '_, '_> {
     }
 }
 
+/// Xcode 27.2 drops a constraint that a collection view cell holds and that
+/// refers to the cell itself (observed in conformance's Lists.xib).
+fn dropped_cell_constraint(c: Node) -> bool {
+    let Some(cell) = c
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|o| o.has_tag_name("collectionViewCell"))
+    else {
+        return false;
+    };
+    let cell_id = cell.attribute("id");
+    c.attribute("firstItem").is_none()
+        || c.attribute("firstItem") == cell_id
+        || c.attribute("secondItem") == cell_id
+}
+
 /// The IB ids of every view a constraint under `root` refers to. A
 /// constraint without a first item belongs to the view that holds it.
 fn constrained_ids(root: Node) -> HashSet<String> {
@@ -2025,13 +2048,10 @@ fn constrained_ids(root: Node) -> HashSet<String> {
             }
         }
     }
-    for c in root.descendants().filter(|n| {
-        n.has_tag_name("constraint")
-            && !n
-                .parent()
-                .and_then(|p| p.parent())
-                .is_some_and(|o| o.has_tag_name("collectionViewCell"))
-    }) {
+    for c in root
+        .descendants()
+        .filter(|n| n.has_tag_name("constraint") && !dropped_cell_constraint(*n))
+    {
         for attr in ["firstItem", "secondItem"] {
             if let Some(i) = c.attribute(attr) {
                 ids.insert(i.to_string());
