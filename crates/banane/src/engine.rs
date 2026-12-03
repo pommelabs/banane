@@ -56,6 +56,10 @@ pub fn exe(name: &str) -> String {
 ///   extraction, and copying Swift libraries into the app (apps for iOS
 ///   12.2 and later use the OS's).
 /// - banane signs the product afterwards, as its own steps do.
+/// - Swift code that uses C++ types in a library-evolution module's public
+///   API builds, as with Xcode's Swift 6.3: Swift 6.4 rejects it unless
+///   AssumeResilientCxxTypes is on (expo-modules-jsi extends a C++ error
+///   type with public members).
 fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> {
     let mut o = vec![
         ("ALTERNATE_LINKER".into(), "lld".into()),
@@ -99,7 +103,9 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
         (
             "OTHER_SWIFT_FLAGS".into(),
             format!(
-                "$(inherited) -runtime-compatibility-version none -load-plugin-executable {}",
+                "$(inherited) -runtime-compatibility-version none \
+                 -enable-experimental-feature AssumeResilientCxxTypes \
+                 -load-plugin-executable {}",
                 quote_setting(&format!(
                     "{}#{PREVIEW_MODULE}",
                     dev.join("usr/bin")
