@@ -367,13 +367,39 @@ pub fn toolchain() -> Result<Toolchain> {
         None
     };
     let clang = find(&["clang"]).ok_or_else(|| anyhow!("clang was not found{}", where_(&dir)))?;
-    let ld = if let Some(p) = find(&["ld64.lld"]) {
+    // The linker skips Swift toolchains: their lld is built without Apple
+    // platforms. They come first on the PATH a build phase sees, so a
+    // banane run inside a build (expo-modules-jsi's build phase runs
+    // xcodebuild under `env -i`) would otherwise pick theirs. It also skips
+    // banane's own ld64.lld, which that PATH has too and which would run
+    // itself.
+    let me = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let not_me = |p: &Path| me.is_none() || std::fs::canonicalize(p).ok() != me;
+    let ld_search: Vec<&PathBuf> = search
+        .iter()
+        .filter(|d| !(d.join("swift-frontend").is_file() || d.join("swift-frontend.exe").is_file()))
+        .collect();
+    let find_ld = |names: &[&str]| -> Option<PathBuf> {
+        for d in &ld_search {
+            for n in names {
+                for cand in [d.join(n), d.join(format!("{n}.exe"))] {
+                    if cand.is_file() && not_me(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let ld = if let Some(p) = find_ld(&["ld64.lld"]) {
         (p, vec![])
-    } else if let Some(p) = find(&["lld"]) {
+    } else if let Some(p) = find_ld(&["lld"]) {
         (p, vec!["-flavor".into(), "darwin".into()])
     } else {
         // Distribution packages often version the name, e.g. ld64.lld-18.
-        let versioned = search.iter().find_map(|d| {
+        let versioned = ld_search.iter().find_map(|d| {
             std::fs::read_dir(d)
                 .ok()?
                 .flatten()
@@ -382,6 +408,7 @@ pub fn toolchain() -> Result<Toolchain> {
                     p.file_name()
                         .and_then(|f| f.to_str())
                         .is_some_and(|f| f.starts_with("ld64.lld"))
+                        && not_me(p)
                 })
         });
         match versioned {
