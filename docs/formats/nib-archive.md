@@ -83,7 +83,19 @@ the content view's subviews.
   `secondarySystemFillColor`, whatever the document's resources say, and
   names a custom grey of exactly 1.0 `whiteColor`.
 - Fonts with a text style carry `UIIBTextStyle`, point size 0 and no
-  descriptor.
+  descriptor (the large title style comes out as an empty font). System
+  fonts with a weight carry a `CT...Usage` name in their descriptor; named
+  fonts carry `NSFontNameAttribute` and are not system fonts.
+- Colours in other spaces are converted to extended sRGB and written as
+  floats only: Display P3 (banane uses the published primaries and comes
+  within 2e-4 of Xcode), calibrated white (gamma 1.8), calibrated RGB
+  (approximated as gamma 1.8). `NSRGB`/`NSWhite` strings use three
+  significant digits. `systemOrangeColor` is another colour Xcode writes
+  with its own value.
+- A collection view cell's own constraints are dropped; its content view is
+  written as a plain view.
+- Table views write no vertical scroll indicator key, and "no separator"
+  only as `UISeparatorStyleIOS9AndLater`.
 
 Element support is limited to what the corpus has observed; anything else is
 reported as a gap rather than guessed.

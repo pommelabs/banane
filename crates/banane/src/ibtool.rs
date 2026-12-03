@@ -178,6 +178,7 @@ fn current_system_color(name: &str) -> Option<(f64, f64, f64, f64)> {
     Some(match name {
         "systemBlueColor" => (0.0, 136.0 / 255.0, 1.0, 1.0),
         "secondarySystemFillColor" => (120.0 / 255.0, 120.0 / 255.0, 128.0 / 255.0, 0.16),
+        "systemOrangeColor" => (1.0, 141.0 / 255.0, 40.0 / 255.0, 1.0),
         _ => return None,
     })
 }
@@ -186,15 +187,107 @@ fn round10(v: f64) -> f64 {
     (v * 1e10).round() / 1e10
 }
 
-/// `0.2352941` -> `0.235`, `1.0` -> `1`.
+/// Three significant digits, like printf's `%.3g`: `0.2352941` ->
+/// `0.235`, `1.0` -> `1`, `0.000123871` -> `0.000124`.
 fn short(v: f64) -> String {
-    let s = format!("{:.3}", v);
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() || s == "-0" {
+    if v == 0.0 || !v.is_finite() {
+        return "0".into();
+    }
+    let mag = v.abs().log10().floor() as i32;
+    let decimals = (2 - mag).max(0) as usize;
+    let s = format!("{:.*}", decimals, v);
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &s
+    };
+    if s == "-0" {
         "0".into()
     } else {
         s.into()
     }
+}
+
+/// The sRGB transfer function, extended to negative values and values
+/// above 1 by symmetry.
+fn srgb_encode(c: f64) -> f64 {
+    let a = c.abs();
+    let e = if a <= 0.0031308 {
+        a * 12.92
+    } else {
+        1.055 * a.powf(1.0 / 2.4) - 0.055
+    };
+    e.copysign(c)
+}
+
+fn srgb_decode(c: f64) -> f64 {
+    let a = c.abs();
+    let l = if a <= 0.04045 {
+        a / 12.92
+    } else {
+        ((a + 0.055) / 1.055).powf(2.4)
+    };
+    l.copysign(c)
+}
+
+/// RGB to XYZ for the given primaries and white point (CIE xy).
+fn rgb_to_xyz(p: [(f64, f64); 3], w: (f64, f64)) -> [[f64; 3]; 3] {
+    let col = |(x, y): (f64, f64)| [x / y, 1.0, (1.0 - x - y) / y];
+    let m = [col(p[0]), col(p[1]), col(p[2])];
+    let wv = col(w);
+    // Solve m^T s = w for the channel scales (Cramer's rule).
+    let det3 = |a: [[f64; 3]; 3]| {
+        a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+            - a[1][0] * (a[0][1] * a[2][2] - a[0][2] * a[2][1])
+            + a[2][0] * (a[0][1] * a[1][2] - a[0][2] * a[1][1])
+    };
+    let d = det3(m);
+    let mut s = [0.0; 3];
+    for (i, si) in s.iter_mut().enumerate() {
+        let mut mi = m;
+        mi[i] = wv;
+        *si = det3(mi) / d;
+    }
+    let mut out = [[0.0; 3]; 3];
+    for (r, row) in out.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = m[c][r] * s[c];
+        }
+    }
+    out
+}
+
+fn invert3(a: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    let mut o = [[0.0; 3]; 3];
+    for (r, row) in o.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            let (r1, r2) = ((c + 1) % 3, (c + 2) % 3);
+            let (c1, c2) = ((r + 1) % 3, (r + 2) % 3);
+            *v = (a[r1][c1] * a[r2][c2] - a[r1][c2] * a[r2][c1]) / det;
+        }
+    }
+    o
+}
+
+/// Display P3 to extended sRGB, from the published primaries (DCI-P3 with
+/// a D65 white point and the sRGB transfer function). Within 2e-4 of
+/// Xcode's own conversion.
+fn p3_to_srgb(c: [f64; 3]) -> [f64; 3] {
+    let d65 = (0.3127, 0.3290);
+    let p3 = rgb_to_xyz([(0.680, 0.320), (0.265, 0.690), (0.150, 0.060)], d65);
+    let srgb = invert3(rgb_to_xyz([(0.64, 0.33), (0.30, 0.60), (0.15, 0.06)], d65));
+    let lin = c.map(srgb_decode);
+    let xyz: Vec<f64> = (0..3)
+        .map(|r| (0..3).map(|k| p3[r][k] * lin[k]).sum())
+        .collect();
+    let mut out = [0.0; 3];
+    for (r, o) in out.iter_mut().enumerate() {
+        *o = srgb_encode((0..3).map(|k| srgb[r][k] * xyz[k]).sum());
+    }
+    out
 }
 
 /// Writes a component as a float, plus a `-Double` twin when a float loses precision.
@@ -296,11 +389,12 @@ impl Builder<'_, '_, '_> {
         // IB names a grey that is exactly one of UIColor's class colours.
         if c.attribute("systemColor").is_none()
             && c.attribute("name").is_none()
-            && c.attribute("customColorSpace") == Some("genericGamma22GrayColorSpace")
+            && (c.attribute("customColorSpace") == Some("genericGamma22GrayColorSpace")
+                || c.attribute("colorSpace") == Some("calibratedWhite"))
         {
             let (w, a) = (num(c, "white"), num(c, "alpha").unwrap_or(1.0));
-            // Seen for white; a 0.5 grey stays unnamed.
-            let named = ["whiteColor"]
+            // Seen for white and clear; a 0.5 grey stays unnamed.
+            let named = ["whiteColor", "clearColor"]
                 .into_iter()
                 .find(|n| w.is_some() && legacy_white(n) == Some((w.unwrap(), a)));
             if let Some(n) = named {
@@ -309,9 +403,30 @@ impl Builder<'_, '_, '_> {
             }
         }
         let alpha = fixed.map(|f| f.1).or(num(value, "alpha")).unwrap_or(1.0);
+        let space = match value.attribute("colorSpace") {
+            Some("custom") | None => value.attribute("customColorSpace").unwrap_or("sRGB"),
+            Some(other) => other,
+        };
         if let Some(w) = fixed.map(|f| f.0).or(num(value, "white")) {
             self.a.set(id, "UIColorComponentCount", Value::Int(2));
-            component(&mut self.a, id, "UIWhite", w, false);
+            let w = match space {
+                // IB converts calibrated (gamma 1.8) grey to its own grey.
+                "calibratedWhite" => {
+                    let w = srgb_encode(w.powf(1.8)) as f32;
+                    self.a.set(id, "UIWhite", Value::Float(w));
+                    w as f64
+                }
+                "genericGamma22GrayColorSpace" | "deviceWhite" | "sRGB" => {
+                    component(&mut self.a, id, "UIWhite", w, false);
+                    w
+                }
+                other => {
+                    return Err(unsupported(
+                        format!("color space {other}"),
+                        format!("colour space {other} is not supported by banane yet"),
+                    ))
+                }
+            };
             component(&mut self.a, id, "UIAlpha", alpha, true);
             let mut s = short(w);
             if alpha != 1.0 {
@@ -322,19 +437,37 @@ impl Builder<'_, '_, '_> {
         } else if let (Some(r), Some(g), Some(b)) =
             (num(value, "red"), num(value, "green"), num(value, "blue"))
         {
-            match value.attribute("customColorSpace").unwrap_or("sRGB") {
-                "sRGB" | "calibratedRGB" | "deviceRGB" => {}
+            // IB converts other colour spaces to extended sRGB, written
+            // as floats only.
+            let converted = match space {
+                "sRGB" | "deviceRGB" => None,
+                "displayP3" => Some(p3_to_srgb([r, g, b])),
+                // Calibrated RGB: gamma 1.8 with sRGB primaries. Xcode
+                // also changes primaries; this approximates it.
+                "calibratedRGB" => Some([r, g, b].map(|c| srgb_encode(c.powf(1.8)))),
                 other => {
                     return Err(unsupported(
                         format!("color space {other}"),
                         format!("colour space {other} is not supported by banane yet"),
                     ))
                 }
-            }
+            };
             self.a.set(id, "UIColorComponentCount", Value::Int(4));
-            component(&mut self.a, id, "UIRed", r, false);
-            component(&mut self.a, id, "UIGreen", g, false);
-            component(&mut self.a, id, "UIBlue", b, false);
+            let (r, g, b) = match converted {
+                Some([r, g, b]) => {
+                    let f = [r as f32, g as f32, b as f32];
+                    self.a.set(id, "UIRed", Value::Float(f[0]));
+                    self.a.set(id, "UIGreen", Value::Float(f[1]));
+                    self.a.set(id, "UIBlue", Value::Float(f[2]));
+                    (f[0] as f64, f[1] as f64, f[2] as f64)
+                }
+                None => {
+                    component(&mut self.a, id, "UIRed", r, false);
+                    component(&mut self.a, id, "UIGreen", g, false);
+                    component(&mut self.a, id, "UIBlue", b, false);
+                    (r, g, b)
+                }
+            };
             component(&mut self.a, id, "UIAlpha", alpha, true);
             let mut s = format!("{} {} {}", short(r), short(g), short(b));
             if alpha != 1.0 {
@@ -363,26 +496,64 @@ impl Builder<'_, '_, '_> {
             return self.text_style_font(style);
         }
         let size = num(f, "pointSize").unwrap_or(17.0);
-        let bold = match f.attribute("type") {
-            Some("system") => false,
-            Some("boldSystem") => true,
-            other => {
+        if let Some(name) = f.attribute("name") {
+            // A named font: looked up by PostScript name.
+            return Ok(self.named_font(name, size));
+        }
+        let ty = f.attribute("type").unwrap_or("custom");
+        let weight = f.attribute("weight");
+        // (name, usage, traits)
+        let (name, usage, traits) = match (ty, weight) {
+            ("system", None | Some("regular")) => (".SFUI-Regular", "CTFontRegularUsage", 0),
+            ("boldSystem", None) => return Ok(self.system_font(size, true)),
+            ("italicSystem", None) => (".SFUI-RegularItalic", "CTFontObliqueUsage", 1),
+            ("system", Some("ultraLight")) => (".SFUI-Ultralight", "CTFontUltraLightUsage", 16),
+            ("system", Some("thin")) => (".SFUI-Thin", "CTFontThinUsage", 4),
+            ("system", Some("light")) => (".SFUI-Light", "CTFontLightUsage", 8),
+            ("system", Some("medium")) => (".SFUI-Medium", "CTFontMediumUsage", 0),
+            ("system", Some("semibold")) => (".SFUI-Semibold", "CTFontDemiUsage", 2),
+            ("system", Some("heavy")) => (".SFUI-Heavy", "CTFontHeavyUsage", 2),
+            ("system", Some("black")) => (".SFUI-Black", "CTFontBlackUsage", 2),
+            _ => {
+                let what = match weight {
+                    Some(w) => format!("{ty} {w}"),
+                    None => ty.to_string(),
+                };
                 return Err(unsupported(
-                    format!("font type {}", other.unwrap_or("custom")),
-                    format!(
-                    "fonts other than the system font (type {}) are not supported by banane yet",
-                    other.unwrap_or("custom")
-                ),
-                ))
+                    format!("font {what}"),
+                    format!("font {what} is not supported by banane yet"),
+                ));
             }
         };
-        if f.attribute("weight").is_some() {
-            return Err(unsupported(
-                "system font weight",
-                "system fonts with an explicit weight are not supported by banane yet",
-            ));
+        let usage_key = self.a.string("NSCTFontUIUsageAttribute");
+        let usage = self.a.string(usage);
+        let mut entries = Vec::new();
+        if traits == 1 {
+            // Italic carries its symbolic trait as well.
+            let tk = self.a.string("NSCTFontTraitsAttribute");
+            let sk = self.a.string("NSCTFontSymbolicTrait");
+            let sv = self.a.add("NSNumber");
+            self.a.set(sv, "NS.intval", Value::Int(1));
+            let td = self.a.array("NSDictionary", &[sk, sv]);
+            entries.extend([tk, td]);
         }
-        Ok(self.system_font(size, bold))
+        entries.extend([usage_key, usage]);
+        Ok(self.ui_font(
+            name,
+            "NSDictionary",
+            entries,
+            size,
+            traits,
+            true,
+            2147517444,
+        ))
+    }
+
+    /// A font named by its PostScript name.
+    fn named_font(&mut self, name: &str, size: f64) -> ObjId {
+        let k = self.a.string("NSFontNameAttribute");
+        let v = self.a.string(name);
+        self.ui_font(name, "NSDictionary", vec![k, v], size, 0, false, 2147483648)
     }
 
     /// A Dynamic Type font. UIKit looks the font up by `UIIBTextStyle`
@@ -390,8 +561,37 @@ impl Builder<'_, '_, '_> {
     /// writes for the style.
     fn text_style_font(&mut self, style: &str) -> Result<ObjId> {
         let (name, traits, ns_size) = match style {
-            "UICTFontTextStyleHeadline" => (".SFUI-Semibold", 2, 14.0),
+            "UICTFontTextStyleBody" => (".SFUI-Regular", 0, 14.0),
             "UICTFontTextStyleCallout" => (".SFUI-Regular", 0, 13.0),
+            "UICTFontTextStyleCaption1" => (".SFUI-Regular", 0, 11.0),
+            "UICTFontTextStyleCaption2" => (".SFUI-Regular", 0, 11.0),
+            "UICTFontTextStyleFootnote" => (".SFUI-Regular", 0, 12.0),
+            "UICTFontTextStyleHeadline" => (".SFUI-Semibold", 2, 14.0),
+            "UICTFontTextStyleSubhead" => (".SFUI-Regular", 0, 12.0),
+            "UICTFontTextStyleTitle1" => (".SFUI-Regular", 0, 25.0),
+            "UICTFontTextStyleTitle2" => (".SFUI-Regular", 0, 19.0),
+            "UICTFontTextStyleTitle3" => (".SFUI-Regular", 0, 17.0),
+            "UICTFontTextStyleLargeTitle" => {
+                // Xcode 27.2 writes an empty font for the large title
+                // style; banane does the same.
+                let id = self.a.add("UIFont");
+                self.a.set(id, "UIFontName", Value::Nil);
+                let desc = self.a.add("UIFontDescriptor");
+                self.a.set(desc, "UIFontDescriptorAttributes", Value::Nil);
+                self.a.set(desc, "UIFontDescriptorOptions", Value::Int(0));
+                self.a.set(id, "UIFontDescriptor", Value::Object(desc));
+                self.a.set(id, "UIFontPointSize", Value::Double(0.0));
+                self.a.set(id, "UIFontTextStyleForScaling", Value::Nil);
+                self.a
+                    .set(id, "UIFontPointSizeForScaling", Value::Double(0.0));
+                self.a
+                    .set(id, "UIFontMaximumPointSizeAfterScaling", Value::Double(0.0));
+                self.a.set(id, "UIFontTraits", Value::Int(0));
+                self.a.set(id, "UISystemFont", Value::Bool(false));
+                self.a.set(id, "NSName", Value::Nil);
+                self.a.set(id, "NSSize", Value::Double(0.0));
+                return Ok(id);
+            }
             other => {
                 return Err(unsupported(
                     format!("text style {other}"),
@@ -419,39 +619,59 @@ impl Builder<'_, '_, '_> {
 
     /// The system font, regular or bold.
     fn system_font(&mut self, size: f64, bold: bool) -> ObjId {
-        let id = self.a.add("UIFont");
-        let name = self
-            .a
-            .string(if bold { ".SFUI-Bold" } else { ".SFUI-Regular" });
-        let desc = self.a.add("UIFontDescriptor");
         let usage_key = self.a.string("NSCTFontUIUsageAttribute");
-        let size_key = self.a.string("NSFontSizeAttribute");
-        let size_val = self.a.add("NSNumber");
-        self.a.set(size_val, "NS.dblval", Value::Double(size));
-        let attrs = if bold {
+        if bold {
             let usage = self.a.string("CTFontEmphasizedUsage");
             let override_key = self.a.string("NSCTFontUIUsageOverrideAttribute");
             let override_val = self.a.string("CTFontBoldUsage");
-            self.a.array(
+            self.ui_font(
+                ".SFUI-Bold",
                 "NSMutableDictionary",
-                &[
-                    usage_key,
-                    usage,
-                    override_key,
-                    override_val,
-                    size_key,
-                    size_val,
-                ],
+                vec![usage_key, usage, override_key, override_val],
+                size,
+                2,
+                true,
+                2147517444,
             )
         } else {
             let usage = self.a.string("CTFontRegularUsage");
-            self.a
-                .array("NSDictionary", &[usage_key, usage, size_key, size_val])
-        };
+            self.ui_font(
+                ".SFUI-Regular",
+                "NSDictionary",
+                vec![usage_key, usage],
+                size,
+                0,
+                true,
+                2147517444,
+            )
+        }
+    }
+
+    /// A UIFont with a descriptor: `entries` are the descriptor's
+    /// attributes before the size, as alternating keys and values.
+    #[allow(clippy::too_many_arguments)]
+    fn ui_font(
+        &mut self,
+        name: &str,
+        dict_class: &str,
+        mut entries: Vec<ObjId>,
+        size: f64,
+        traits: i64,
+        system: bool,
+        options: i64,
+    ) -> ObjId {
+        let id = self.a.add("UIFont");
+        let name = self.a.string(name);
+        let desc = self.a.add("UIFontDescriptor");
+        let size_key = self.a.string("NSFontSizeAttribute");
+        let size_val = self.a.add("NSNumber");
+        self.a.set(size_val, "NS.dblval", Value::Double(size));
+        entries.extend([size_key, size_val]);
+        let attrs = self.a.array(dict_class, &entries);
         self.a
             .set(desc, "UIFontDescriptorAttributes", Value::Object(attrs));
         self.a
-            .set(desc, "UIFontDescriptorOptions", Value::Int(2147517444));
+            .set(desc, "UIFontDescriptorOptions", Value::Int(options));
         self.a.set(id, "UIFontName", Value::Object(name));
         self.a.set(id, "UIFontDescriptor", Value::Object(desc));
         self.a.set(id, "UIFontPointSize", Value::Double(size));
@@ -460,9 +680,8 @@ impl Builder<'_, '_, '_> {
             .set(id, "UIFontPointSizeForScaling", Value::Double(0.0));
         self.a
             .set(id, "UIFontMaximumPointSizeAfterScaling", Value::Double(0.0));
-        self.a
-            .set(id, "UIFontTraits", Value::Int(if bold { 2 } else { 0 }));
-        self.a.set(id, "UISystemFont", Value::Bool(true));
+        self.a.set(id, "UIFontTraits", Value::Int(traits));
+        self.a.set(id, "UISystemFont", Value::Bool(system));
         self.a.set(id, "NSName", Value::Object(name));
         self.a.set(id, "NSSize", Value::Double(size));
         id
@@ -891,15 +1110,20 @@ impl Builder<'_, '_, '_> {
         if yes(n, "opaque") != Some(false) || cell_content {
             self.a.set(id, "UIOpaque", Value::Bool(true));
         }
+        if yes(n, "hidden") == Some(true) {
+            self.a.set(id, "UIHidden", Value::Bool(true));
+        }
+        if let Some(tag) = n.attribute("tag").and_then(|t| t.parse::<i64>().ok()) {
+            if tag != 0 {
+                self.a.set(id, "UITag", Value::Int(tag));
+            }
+        }
         if yes(n, "multipleTouchEnabled") == Some(true) && !cell_content {
             self.a.set(id, "UIMultipleTouchEnabled", Value::Bool(true));
         }
         if yes(n, "userInteractionEnabled") == Some(false) {
             self.a
                 .set(id, "UIUserInteractionDisabled", Value::Bool(true));
-        }
-        if yes(n, "hidden") == Some(true) {
-            self.a.set(id, "UIHidden", Value::Bool(true));
         }
         if let Some(alpha) = num(n, "alpha") {
             self.a.set(id, "UIAlpha", Value::Double(alpha));
@@ -920,6 +1144,10 @@ impl Builder<'_, '_, '_> {
             if m != 0 {
                 self.a.set(id, "UIContentMode", Value::Int(m));
             }
+        }
+        if yes(n, "clearsContextBeforeDrawing") == Some(false) {
+            self.a
+                .set(id, "UIClearsContextBeforeDrawing", Value::Bool(false));
         }
         if yes(n, "clipsSubviews") == Some(true) && !cell_content {
             self.a.set(id, "UIClipsToBounds", Value::Bool(true));
@@ -976,7 +1204,10 @@ impl Builder<'_, '_, '_> {
             keyed(n, "viewLayoutGuide", "frameLayoutGuide").and_then(|g| g.attribute("id"));
         let mut scroll_guides: [Option<ObjId>; 2] = [None, None];
         if let Some(cs) = child(n, "constraints") {
-            for c in cs.children().filter(|c| c.has_tag_name("constraint")) {
+            for c in cs
+                .children()
+                .filter(|c| c.has_tag_name("constraint") && !dropped_cell_constraint(*c))
+            {
                 let mut item = |name: Option<&str>, b: &mut Builder| -> Result<ObjId> {
                     let name = match name {
                         None => return Ok(id),
@@ -1009,6 +1240,10 @@ impl Builder<'_, '_, '_> {
                     None => None,
                 };
                 let k = self.a.add("NSLayoutConstraint");
+                // Outlets can point at constraints.
+                if let Some(i) = c.attribute("id") {
+                    self.ids.insert(i.to_string(), k);
+                }
                 let fa = layout_attribute(c.attribute("firstAttribute").unwrap_or(""))?;
                 self.a.set(k, "NSFirstItem", Value::Object(first));
                 self.a.set(k, "NSFirstAttributeV2", Value::Int(fa));
@@ -1050,13 +1285,19 @@ impl Builder<'_, '_, '_> {
                 }
                 constraint_ids.push(k);
             }
-            let arr = self.a.array("NSMutableArray", &constraint_ids);
-            self.a
-                .set(id, "UIViewAutolayoutConstraints", Value::Object(arr));
+            if !constraint_ids.is_empty() {
+                let arr = self.a.array("NSMutableArray", &constraint_ids);
+                self.a
+                    .set(id, "UIViewAutolayoutConstraints", Value::Object(arr));
+            }
         }
         if let Some(g) = guide {
             let arr = self.a.array("NSMutableArray", &[g]);
             self.a.set(id, "UIViewLayoutGuides", Value::Object(arr));
+        }
+        if let Some(c) = keyed(n, "color", "tintColor") {
+            let c = self.color(c)?;
+            self.a.set(id, "UITintColor", Value::Object(c));
         }
         if tag == "stackView" {
             // IB zeroes a stack view's layout margins.
@@ -1093,9 +1334,21 @@ impl Builder<'_, '_, '_> {
                     self.a.set(id, "UIReuseIdentifier", Value::Object(s));
                 }
                 if tag == "tableViewCell" {
+                    let selection = lookup(
+                        &[("none", 0), ("blue", 1), ("gray", 2), ("default", 3)],
+                        "selection style",
+                        n.attribute("selectionStyle").unwrap_or("default"),
+                    )?;
+                    if selection != 3 {
+                        self.a.set(id, "UISelectionStyle", Value::Int(selection));
+                    }
                     let indent = num(n, "indentationWidth").unwrap_or(10.0);
                     self.a
                         .set(id, "UIIndentationWidth", Value::Float(indent as f32));
+                    if keyed(n, "color", "backgroundColor").is_some() {
+                        self.a
+                            .set(id, "UITableCellBackgroundColorSet", Value::Bool(true));
+                    }
                 }
                 self.a.set(id, "UISystemBackgroundView", Value::Nil);
                 self.a.set(id, "UIContentConfigurationView", Value::Nil);
@@ -1151,6 +1404,10 @@ impl Builder<'_, '_, '_> {
                     let s = self.a.string(t);
                     self.a.set(id, "UIText", Value::Object(s));
                 }
+                if yes(n, "adjustsFontForContentSizeCategory") == Some(true) {
+                    self.a
+                        .set(id, "UIAdjustsFontForContentSizeCategory", Value::Bool(true));
+                }
                 if let Some(f) = keyed(n, "fontDescription", "fontDescription") {
                     let f = self.font(f)?;
                     self.a.set(id, "UIFont", Value::Object(f));
@@ -1167,7 +1424,19 @@ impl Builder<'_, '_, '_> {
                     let c = self.label_color();
                     self.a.set(id, "UITextColor", Value::Object(c));
                 }
-                self.a.set(id, "UIShadowOffset", geometry(&[0.0, -1.0]));
+                if let Some(c) = keyed(n, "color", "shadowColor") {
+                    let c = self.color(c)?;
+                    self.a.set(id, "UIShadowColor", Value::Object(c));
+                }
+                let offset = keyed(n, "size", "shadowOffset")
+                    .map(|o| {
+                        [
+                            num(o, "width").unwrap_or(0.0),
+                            num(o, "height").unwrap_or(0.0),
+                        ]
+                    })
+                    .unwrap_or([0.0, -1.0]);
+                self.a.set(id, "UIShadowOffset", geometry(&offset));
                 if let Some(lines) = n
                     .attribute("numberOfLines")
                     .and_then(|v| v.parse::<i64>().ok())
@@ -1189,7 +1458,51 @@ impl Builder<'_, '_, '_> {
                         ))
                     }
                 };
+                let baseline = lookup(
+                    &[("alignBaselines", 0), ("alignCenters", 1), ("none", 2)],
+                    "baseline adjustment",
+                    n.attribute("baselineAdjustment")
+                        .unwrap_or("alignBaselines"),
+                )?;
+                if baseline != 0 {
+                    self.a.set(id, "UIBaselineAdjustment", Value::Int(baseline));
+                }
+                let line_break = lookup(
+                    &[
+                        ("wordWrap", 0),
+                        ("characterWrap", 1),
+                        ("clip", 2),
+                        ("headTruncation", 3),
+                        ("tailTruncation", 4),
+                        ("middleTruncation", 5),
+                    ],
+                    "line break mode",
+                    n.attribute("lineBreakMode").unwrap_or("tailTruncation"),
+                )?;
+                if line_break != 4 {
+                    self.a.set(id, "UILineBreakMode", Value::Int(line_break));
+                }
+                let scale = num(n, "minimumScaleFactor");
+                if yes(n, "adjustsFontSizeToFit") == Some(true) {
+                    self.a.set(id, "UIAdjustsFontSizeToFit", Value::Bool(true));
+                    // IB derives a minimum size from the scale factor and
+                    // the font's point size.
+                    let size = keyed(n, "fontDescription", "fontDescription")
+                        .and_then(|f| num(f, "pointSize"))
+                        .unwrap_or(17.0);
+                    let min = scale.map(|s| s * size).unwrap_or(0.0);
+                    self.a
+                        .set(id, "UIMinimumFontSize", Value::Float(min as f32));
+                }
                 self.a.set(id, "UITextAlignment", Value::Int(align));
+                if let Some(s) = scale {
+                    self.a
+                        .set(id, "UIMinimumScaleFactor", Value::Float(s as f32));
+                }
+                if let Some(w) = num(n, "preferredMaxLayoutWidth") {
+                    self.a
+                        .set(id, "UIPreferredMaxLayoutWidth", Value::Float(w as f32));
+                }
                 self.a.set(
                     id,
                     "UIDisableUpdateTextColorOnTraitCollectionChange",
@@ -1409,15 +1722,16 @@ impl Builder<'_, '_, '_> {
     fn scroll_view(&mut self, n: Node, id: ObjId) -> Result<()> {
         for a in n.attributes() {
             match a.name() {
-                "showsHorizontalScrollIndicator" | "alwaysBounceVertical" => {}
-                "showsVerticalScrollIndicator"
+                "showsHorizontalScrollIndicator"
+                | "alwaysBounceVertical"
+                | "showsVerticalScrollIndicator"
                 | "alwaysBounceHorizontal"
                 | "pagingEnabled"
                 | "keyboardDismissMode"
-                | "bounces"
+                | "bouncesZoom" => {}
+                "bounces"
                 | "directionalLockEnabled"
                 | "scrollEnabled"
-                | "bouncesZoom"
                 | "delaysContentTouches"
                 | "canCancelContentTouches"
                 | "minimumZoomScale"
@@ -1444,9 +1758,33 @@ impl Builder<'_, '_, '_> {
             self.a
                 .set(id, "UIShowsHorizontalScrollIndicator", Value::Bool(false));
         }
-        self.a.set(id, "UIBouncesZoom", Value::Bool(true));
+        // Observed: table views leave the vertical indicator key out.
+        if yes(n, "showsVerticalScrollIndicator") == Some(false) && !n.has_tag_name("tableView") {
+            self.a
+                .set(id, "UIShowsVerticalScrollIndicator", Value::Bool(false));
+        }
+        if yes(n, "pagingEnabled") == Some(true) {
+            self.a.set(id, "UIPagingEnabled", Value::Bool(true));
+        }
+        let bounces_zoom = yes(n, "bouncesZoom") != Some(false);
+        let keyboard = lookup(
+            &[("none", 0), ("onDrag", 1), ("interactive", 2)],
+            "keyboard dismiss mode",
+            n.attribute("keyboardDismissMode").unwrap_or("none"),
+        )?;
+        if bounces_zoom {
+            self.a.set(id, "UIBouncesZoom", Value::Bool(true));
+        }
+        if yes(n, "alwaysBounceHorizontal") == Some(true) {
+            self.a
+                .set(id, "UIAlwaysBounceHorizontal", Value::Bool(true));
+        }
         if yes(n, "alwaysBounceVertical") == Some(true) {
             self.a.set(id, "UIAlwaysBounceVertical", Value::Bool(true));
+        }
+        if keyboard != 0 {
+            self.a
+                .set(id, "UIKeyboardDismissMode", Value::Int(keyboard));
         }
         self.a.set(
             id,
@@ -1485,6 +1823,8 @@ impl Builder<'_, '_, '_> {
         }
         self.scroll_view(n, id)?;
         let (style, ui_style) = match n.attribute("style").unwrap_or("plain") {
+            "plain" => (0, 0),
+            "grouped" => (1, 1),
             "insetGrouped" => (2, 1),
             other => {
                 return Err(unsupported(
@@ -1500,9 +1840,15 @@ impl Builder<'_, '_, '_> {
             "table view separator style",
             n.attribute("separatorStyle").unwrap_or("default"),
         )?;
-        self.a.set(id, "UISeparatorStyle", Value::Int(sep));
-        self.a
-            .set(id, "UISeparatorStyleIOS5AndLater", Value::Int(sep));
+        if sep == 0 {
+            // Xcode writes no separator only under the iOS 9 key.
+            self.a
+                .set(id, "UISeparatorStyleIOS9AndLater", Value::Int(0));
+        } else {
+            self.a.set(id, "UISeparatorStyle", Value::Int(sep));
+            self.a
+                .set(id, "UISeparatorStyleIOS5AndLater", Value::Int(sep));
+        }
         self.a.set(id, "UIPrefetchingEnabled", Value::Bool(true));
         for (attr, key) in [
             ("rowHeight", "UIRowHeight"),
@@ -1518,7 +1864,13 @@ impl Builder<'_, '_, '_> {
                 "UIEstimatedSectionFooterHeight",
             ),
         ] {
-            let v = num(n, attr).unwrap_or(-1.0);
+            // Absent estimates are 0; absent heights are automatic.
+            let default = if attr.starts_with("estimated") {
+                0.0
+            } else {
+                -1.0
+            };
+            let v = num(n, attr).unwrap_or(default);
             self.a.set(id, key, Value::Float(v as f32));
         }
         self.a.set(id, "UIFillerRowHeight", Value::Double(0.0));
@@ -1526,6 +1878,10 @@ impl Builder<'_, '_, '_> {
             .set(id, "UISectionHeaderTopPadding", Value::Double(-1.0));
         self.a
             .set(id, "UIInsetsContentViewsToSafeArea", Value::Bool(true));
+        if let Some(c) = keyed(n, "color", "separatorColor") {
+            let c = self.color(c)?;
+            self.a.set(id, "UISeparatorColor", Value::Object(c));
+        }
         self.a.set(id, "UISeparatorInsetReference", Value::Int(0));
         Ok(())
     }
@@ -1549,7 +1905,7 @@ impl Builder<'_, '_, '_> {
         for a in l.attributes() {
             match (a.name(), a.value()) {
                 ("key" | "id", _) => {}
-                ("minimumLineSpacing" | "minimumInteritemSpacing", "10") => {}
+                ("minimumLineSpacing" | "minimumInteritemSpacing" | "scrollDirection", _) => {}
                 (name, _) => {
                     return Err(unsupported(
                         format!("flow layout {name}"),
@@ -1558,7 +1914,26 @@ impl Builder<'_, '_, '_> {
                 }
             }
         }
-        let layout = self.a.add("UICollectionViewFlowLayout");
+        // Keys IB writes when they differ from the layout's defaults, in
+        // name order.
+        let mut keys: Vec<(&str, Value)> = Vec::new();
+        for (attr, key) in [
+            ("minimumInteritemSpacing", "UIInteritemSpacing"),
+            ("minimumLineSpacing", "UILineSpacing"),
+        ] {
+            let v = num(l, attr).unwrap_or(10.0);
+            if v != 10.0 {
+                keys.push((key, Value::Float(v as f32)));
+            }
+        }
+        let direction = lookup(
+            &[("vertical", 0), ("horizontal", 1)],
+            "scroll direction",
+            l.attribute("scrollDirection").unwrap_or("vertical"),
+        )?;
+        if direction != 0 {
+            keys.push(("UIScrollDirection", Value::Int(direction)));
+        }
         for c in l.children().filter(Node::is_element) {
             let key = c.attribute("key").unwrap_or("");
             match (c.tag_name().name(), key) {
@@ -1567,17 +1942,18 @@ impl Builder<'_, '_, '_> {
                         num(c, "width").unwrap_or(0.0),
                         num(c, "height").unwrap_or(0.0),
                     );
-                    self.a.set(layout, "UIItemSize", geometry(&[w, h]));
+                    if (w, h) != (50.0, 50.0) {
+                        keys.push(("UIItemSize", geometry(&[w, h])));
+                    }
                 }
                 ("size", "headerReferenceSize" | "footerReferenceSize")
                     if num(c, "width") == Some(0.0) && num(c, "height") == Some(0.0) => {}
                 ("inset", "sectionInset") => {
                     let v = |k| num(c, k).unwrap_or(0.0);
-                    self.a.set(
-                        layout,
-                        "UISectionInset",
-                        geometry(&[v("minY"), v("minX"), v("maxY"), v("maxX")]),
-                    );
+                    let inset = [v("minY"), v("minX"), v("maxY"), v("maxX")];
+                    if inset != [0.0; 4] {
+                        keys.push(("UISectionInset", geometry(&inset)));
+                    }
                 }
                 (tag, key) => {
                     return Err(unsupported(
@@ -1586,6 +1962,11 @@ impl Builder<'_, '_, '_> {
                     ))
                 }
             }
+        }
+        keys.sort_by(|a, b| a.0.cmp(b.0));
+        let layout = self.a.add("UICollectionViewFlowLayout");
+        for (k, v) in keys {
+            self.a.set(layout, k, v);
         }
         self.a.set(id, "UICollectionLayout", Value::Object(layout));
         self.a.set(
@@ -1608,9 +1989,16 @@ impl Builder<'_, '_, '_> {
             ));
         };
         let style = blur.attribute("style").unwrap_or("");
-        // (material style, automatic style, style)
+        // (material style, automatic style, style), as Xcode writes them.
         let (material, automatic, legacy) = match style {
-            "systemMaterial" => (8, 4, 1),
+            "extraLight" => (None, None, 0),
+            "light" => (None, None, 1),
+            "dark" => (None, None, 2),
+            "regular" => (None, Some(4), 1),
+            "prominent" => (None, Some(5), 0),
+            "systemThinMaterial" => (Some(7), Some(4), 1),
+            "systemMaterial" => (Some(8), Some(4), 1),
+            "systemChromeMaterial" => (Some(10), Some(5), 0),
             other => {
                 return Err(unsupported(
                     format!("blur style {other}"),
@@ -1619,13 +2007,31 @@ impl Builder<'_, '_, '_> {
             }
         };
         let e = self.a.add("UIBlurEffect");
-        self.a
-            .set(e, "UIBlurEffectMaterialStyle", Value::Int(material));
-        self.a
-            .set(e, "UIBlurEffectAutomaticStyle", Value::Int(automatic));
+        if let Some(m) = material {
+            self.a.set(e, "UIBlurEffectMaterialStyle", Value::Int(m));
+        }
+        if let Some(a) = automatic {
+            self.a.set(e, "UIBlurEffectAutomaticStyle", Value::Int(a));
+        }
         self.a.set(e, "UIBlurEffectStyle", Value::Int(legacy));
         Ok(e)
     }
+}
+
+/// Xcode 27.2 drops a constraint that a collection view cell holds and that
+/// refers to the cell itself (observed in conformance's Lists.xib).
+fn dropped_cell_constraint(c: Node) -> bool {
+    let Some(cell) = c
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|o| o.has_tag_name("collectionViewCell"))
+    else {
+        return false;
+    };
+    let cell_id = cell.attribute("id");
+    c.attribute("firstItem").is_none()
+        || c.attribute("firstItem") == cell_id
+        || c.attribute("secondItem") == cell_id
 }
 
 /// The IB ids of every view a constraint under `root` refers to. A
@@ -1642,7 +2048,10 @@ fn constrained_ids(root: Node) -> HashSet<String> {
             }
         }
     }
-    for c in root.descendants().filter(|n| n.has_tag_name("constraint")) {
+    for c in root
+        .descendants()
+        .filter(|n| n.has_tag_name("constraint") && !dropped_cell_constraint(*n))
+    {
         for attr in ["firstItem", "secondItem"] {
             if let Some(i) = c.attribute(attr) {
                 ids.insert(i.to_string());
@@ -1697,7 +2106,6 @@ impl Builder<'_, '_, '_> {
         for (attr, default) in [
             ("contentHorizontalAlignment", "center"),
             ("contentVerticalAlignment", "center"),
-            ("lineBreakMode", "middleTruncation"),
         ] {
             if let Some(v) = n.attribute(attr) {
                 if v != default {
@@ -1709,6 +2117,9 @@ impl Builder<'_, '_, '_> {
             }
         }
         let config = keyed(n, "buttonConfiguration", "configuration");
+        if yes(n, "enabled") == Some(false) {
+            self.a.set(id, "UIDisabled", Value::Bool(true));
+        }
         if config.is_none() {
             let mut states: Vec<(i64, Node)> = Vec::new();
             for s in n.children().filter(|c| c.has_tag_name("state")) {
@@ -1761,6 +2172,25 @@ impl Builder<'_, '_, '_> {
                 self.a.set(id, "UIButtonStatefulContent", Value::Object(d));
             }
         }
+        let line_break = lookup(
+            &[
+                ("wordWrap", 0),
+                ("characterWrap", 1),
+                ("clip", 2),
+                ("headTruncation", 3),
+                ("tailTruncation", 4),
+                ("middleTruncation", 5),
+            ],
+            "line break mode",
+            n.attribute("lineBreakMode").unwrap_or("middleTruncation"),
+        )?;
+        if line_break != 5 {
+            self.a.set(id, "UILineBreakMode", Value::Int(line_break));
+        }
+        if yes(n, "pointerInteraction") == Some(true) {
+            self.a
+                .set(id, "UIPointerInteractionEnabled", Value::Bool(true));
+        }
         self.a
             .set(id, "UIAdjustsImageWhenHighlighted", Value::Bool(true));
         self.a
@@ -1776,10 +2206,15 @@ impl Builder<'_, '_, '_> {
             }
         }
         if config.is_none() {
-            // Without a font description IB stores the 18 point system font.
+            // Without a font description IB stores the system font: 15
+            // points for system buttons, 18 for custom ones.
+            let default_size = match n.attribute("buttonType") {
+                Some("system") | Some("roundedRect") => 15.0,
+                _ => 18.0,
+            };
             let f = match keyed(n, "fontDescription", "fontDescription") {
                 Some(f) => self.font(f)?,
-                None => self.system_font(18.0, false),
+                None => self.system_font(default_size, false),
             };
             self.a.set(id, "UIFont", Value::Object(f));
         }
@@ -1801,7 +2236,7 @@ impl Builder<'_, '_, '_> {
         match config {
             None => self.a.set(id, "UIButtonConfiguration", Value::Nil),
             Some(c) => {
-                let c = self.button_configuration(c)?;
+                let c = self.button_configuration(c, keyed(n, "color", "tintColor"))?;
                 self.a.set(id, "UIButtonConfiguration", Value::Object(c));
             }
         }
@@ -1831,7 +2266,7 @@ impl Builder<'_, '_, '_> {
     }
 
     /// A UIButton.Configuration (iOS 15) from `<buttonConfiguration>`.
-    fn button_configuration(&mut self, c: Node) -> Result<ObjId> {
+    fn button_configuration(&mut self, c: Node, tint: Option<Node>) -> Result<ObjId> {
         let style = match c.attribute("style").unwrap_or("plain") {
             "plain" => 0,
             "filled" => 3,
@@ -1842,7 +2277,10 @@ impl Builder<'_, '_, '_> {
                 ))
             }
         };
-        if c.children().any(|e| e.is_element()) {
+        let title_font = keyed(c, "fontDescription", "titleFontDescription");
+        if c.children()
+            .any(|e| e.is_element() && Some(e) != title_font)
+        {
             return Err(unsupported(
                 "button configuration detail",
                 "button configurations with fonts, colours or insets are not supported by banane yet",
@@ -1869,9 +2307,34 @@ impl Builder<'_, '_, '_> {
             self.a.set(f, "NSRGB", Value::Data(b"0 0.533 1".to_vec()));
             self.a.set(f, "NSColorSpace", Value::Int(2));
             f
+        } else if let Some(t) = tint {
+            // A plain configuration's background is the button's tint at
+            // 18% opacity.
+            if t.attribute("systemColor").is_some() || t.attribute("name").is_some() {
+                return Err(unsupported(
+                    "button configuration tint",
+                    "button configurations with named tint colours are not supported by banane yet",
+                ));
+            }
+            let mut xml = String::from("<color");
+            for a in t
+                .attributes()
+                .filter(|a| a.name() != "alpha" && a.name() != "key")
+            {
+                xml += &format!(" {}=\"{}\"", a.name(), a.value());
+            }
+            xml += " alpha=\"0.18\"/>";
+            let doc = Document::parse(&xml)?;
+            self.color(doc.root_element())?
         } else {
             clear
         };
+        if style == 3 && tint.is_some() {
+            return Err(unsupported(
+                "filled button configuration tint",
+                "filled button configurations with a tint colour are not supported by banane yet",
+            ));
+        }
         let insets = self.a.string("{0, 0, 0, 0}");
         let bg = self.a.add("UIBackgroundConfiguration");
         let flag = |a: &mut Archive, key: &str, v: Value, customized: Option<bool>| {
@@ -1963,7 +2426,14 @@ impl Builder<'_, '_, '_> {
         );
         set(&mut self.a, "SymbolContentTransition", Value::Nil);
         set(&mut self.a, "ShowsActivityIndicator", Value::Bool(false));
-        let attrs = self.a.array("NSDictionary", &[]);
+        let attrs = match title_font {
+            Some(f) => {
+                let k = self.a.string("NSFont");
+                let f = self.font(f)?;
+                self.a.array("NSDictionary", &[k, f])
+            }
+            None => self.a.array("NSDictionary", &[]),
+        };
         let title = self.a.add("NSAttributedString");
         let ts = self.a.string(c.attribute("title").unwrap_or(""));
         self.a.set(title, "NSString", Value::Object(ts));
@@ -2057,7 +2527,10 @@ impl Builder<'_, '_, '_> {
                 | "keyboardType"
                 | "returnKeyType"
                 | "secureTextEntry"
-                | "textContentType" => {}
+                | "textContentType"
+                | "smartDashesType"
+                | "smartInsertDeleteType"
+                | "smartQuotesType" => {}
                 other => {
                     return Err(unsupported(
                         format!("text input trait {other}"),
@@ -2131,6 +2604,13 @@ impl Builder<'_, '_, '_> {
                 ("continue", 11),
             ],
         )?;
+        for (attr, key) in [
+            ("smartInsertDeleteType", "UITextSmartInsertDeleteType"),
+            ("smartQuotesType", "UITextSmartQuotesType"),
+            ("smartDashesType", "UITextSmartDashesType"),
+        ] {
+            int(self, attr, key, &yes_no)?;
+        }
         let secure = yes(t, "secureTextEntry") == Some(true);
         if secure {
             self.a.set(id, "UISecureTextEntry", Value::Bool(true));
@@ -2147,13 +2627,8 @@ impl Builder<'_, '_, '_> {
 
     fn text_field(&mut self, n: Node, id: ObjId) -> Result<()> {
         for a in n.attributes() {
-            if let (
-                "clearsOnBeginEditing"
-                | "background"
-                | "disabledBackground"
-                | "adjustsFontForContentSizeCategory",
-                _,
-            ) = (a.name(), ())
+            if let ("background" | "disabledBackground" | "adjustsFontForContentSizeCategory", _) =
+                (a.name(), ())
             {
                 return Err(unsupported(
                     format!("text field {}", a.name()),
@@ -2216,6 +2691,9 @@ impl Builder<'_, '_, '_> {
         )?;
         if border != 0 {
             self.a.set(id, "UIBorderStyle", Value::Int(border));
+        }
+        if yes(n, "clearsOnBeginEditing") == Some(true) {
+            self.a.set(id, "UIClearsOnBeginEditing", Value::Bool(true));
         }
         if yes(n, "adjustsFontSizeToFit") != Some(false) {
             self.a.set(id, "UIAdjustsFontSizeToFit", Value::Bool(true));
@@ -2404,6 +2882,10 @@ impl Builder<'_, '_, '_> {
         let (modern, legacy) = match n.attribute("style").unwrap_or("medium") {
             "medium" => (100, 1),
             "large" => (101, 0),
+            // The pre-iOS 13 styles keep their own values.
+            "whiteLarge" => (0, 0),
+            "white" => (1, 1),
+            "gray" => (2, 2),
             other => {
                 return Err(unsupported(
                     format!("activity indicator style {other}"),
@@ -2438,6 +2920,7 @@ impl Builder<'_, '_, '_> {
                     Value::Bool(true),
                 );
             }
+            None if modern < 100 => self.a.set(id, "UIColor", Value::Nil),
             None => {
                 self.a.set(id, "UIColor", Value::Nil);
                 let c = self.a.add("UIColor");
@@ -2925,5 +3408,20 @@ mod tests {
             .find(|o| o.class == "UITableViewCellContentView")
             .unwrap();
         assert!(content.get("UIAutoresizingMask").is_none());
+    }
+
+    #[test]
+    fn formats_and_converts_colours() {
+        assert_eq!(short(0.2352941), "0.235");
+        assert_eq!(short(1.0), "1");
+        assert_eq!(short(0.000123871), "0.000124");
+        assert_eq!(short(-0.026625667), "-0.0266");
+        // Xcode writes P3 (0.961, 0.737, 0.408) as about (1.00237, 0.7258, 0.3399).
+        let c = p3_to_srgb([0.9607843137, 0.737254902, 0.4078431373]);
+        for (got, want) in c.iter().zip([1.0023733, 0.72579974, 0.3399121]) {
+            assert!((got - want).abs() < 2e-4, "{got} vs {want}");
+        }
+        // Calibrated white is gamma 1.8.
+        assert!((srgb_encode((1.0f64 / 3.0).powf(1.8)) - 0.40781933).abs() < 1e-6);
     }
 }
