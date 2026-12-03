@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds Flutter's AOT compiler, gen_snapshot, for this Linux host targeting
+# Builds Flutter's AOT compiler, gen_snapshot, for this host (Linux or Windows) targeting
 # iOS arm64, and installs it into a Flutter SDK's artifact cache in place of
 # the macOS binary Flutter ships, so release builds (`xcodebuild archive` on a
 # Flutter app) work with banane.
@@ -28,23 +28,38 @@ if [ -z "$flutter_root" ]; then
 fi
 work=${2:-${BANANE_HOME:-$HOME/.banane}/flutter-gen-snapshot}
 
+exe= gn=buildtools/gn
+host_os=linux
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) host_toolchain=clang_x64 ;;
   Linux-aarch64) host_toolchain=clang_arm64 ;;
-  *) echo "only Linux (x86_64 or arm64) hosts are supported so far" >&2; exit 1 ;;
+  MINGW*-x86_64 | MSYS*-x86_64)
+    # Needs Visual Studio's C++ tools (x64 and ARM64) and the Windows SDK
+    # with its Debugging Tools; Dart builds with its own clang-cl against them.
+    host_toolchain=clang_x64 exe=.exe host_os=win gn=buildtools/win/gn.exe
+    export DEPOT_TOOLS_WIN_TOOLCHAIN=0
+    # Dart's vs_toolchain.py only looks for VS 2022 under Program Files, so
+    # point it at the install vswhere finds (Build Tools live under x86).
+    vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+    if [ -z "${vs2022_install:-}" ] && [ -x "$vswhere" ]; then
+      vs2022_install=$("$vswhere" -latest -products '*' -version '[17,18)' -property installationPath | tr -d '\r')
+      export vs2022_install
+    fi
+    ;;
+  *) echo "only Linux (x86_64 or arm64) and Windows (x64) hosts are supported" >&2; exit 1 ;;
 esac
 
 # The Dart revision this Flutter SDK's engine is built from.
 rev=$(python3 - "$flutter_root/DEPS" <<'PY'
 import re, sys
-m = re.search(r"'dart_revision':\s*'([0-9a-f]{40})'", open(sys.argv[1]).read())
+m = re.search(r"'dart_revision':\s*'([0-9a-f]{40})'", open(sys.argv[1], encoding="utf-8").read())
 print(m.group(1) if m else "")
 PY
 )
 [ -n "$rev" ] || { echo "no dart_revision in $flutter_root/DEPS" >&2; exit 1; }
 echo "Flutter SDK: $flutter_root (Dart $rev)"
 
-out="$work/out/$rev/gen_snapshot"
+out="$work/out/$rev/gen_snapshot$exe"
 if [ -n "${BANANE_GEN_SNAPSHOT:-}" ]; then
   out=$BANANE_GEN_SNAPSHOT
 elif [ ! -x "$out" ]; then
@@ -69,14 +84,18 @@ solutions = [{
   },
 }]
 GCLIENT
-  (cd "$work/dart" && gclient sync --no-history --shallow --force -j 8)
+  if [ "$host_os" = win ]; then
+    (cd "$work/dart" && cmd //c gclient.bat sync --no-history --shallow --force -j 8)
+  else
+    (cd "$work/dart" && gclient sync --no-history --shallow --force -j 8)
+  fi
   sdk="$work/dart/sdk"
 
   # Let a GN argument set the iOS target defines on a non-Mac host.
   python3 - "$sdk/runtime/BUILD.gn" <<'PY'
 import sys
 p = sys.argv[1]
-s = open(p).read()
+s = open(p, encoding="utf-8").read()
 if "dart_target_os_override" not in s:
     old = 'config("dart_os_config") {\n  defines = []\n\n  if (target_os == "android") {'
     new = ('declare_args() {\n'
@@ -89,8 +108,21 @@ if "dart_target_os_override" not in s:
            '  } else if (target_os == "android") {')
     if old not in s:
         sys.exit("runtime/BUILD.gn has changed; update scripts/flutter-gen-snapshot.sh")
-    open(p, "w").write(s.replace(old, new, 1))
+    open(p, "w", encoding="utf-8", newline="").write(s.replace(old, new, 1))
 PY
+
+  if [ "$host_os" = win ]; then
+    # setup_toolchain.py can name a newer Windows SDK than vs_toolchain.py
+    # (which Dart's own Windows bots don't read); use vs_toolchain.py's.
+    python3 - "$sdk/build" <<'PY'
+import os, re, sys
+d = sys.argv[1]
+want = re.search(r"^SDK_VERSION = '([^']+)'", open(os.path.join(d, "vs_toolchain.py"), encoding="utf-8").read(), re.M).group(1)
+p = os.path.join(d, "toolchain", "win", "setup_toolchain.py")
+s = open(p, encoding="utf-8").read()
+open(p, "w", encoding="utf-8", newline="").write(re.sub(r"^SDK_VERSION = '[^']+'", "SDK_VERSION = '%s'" % want, s, count=1, flags=re.M))
+PY
+  fi
 
   # As Flutter's engine build sets them for an iOS release gen_snapshot.
   # Flutter sets the SDK hash to the first 10 characters of the Dart
@@ -98,7 +130,7 @@ PY
   build="$sdk/out/FlutterIOSReleaseARM64"
   mkdir -p "$build"
   cat > "$build/args.gn" <<ARGS
-target_os = "linux"
+target_os = "$host_os"
 target_cpu = "arm64"
 dart_target_arch = "arm64"
 dart_target_os_override = "ios"
@@ -114,15 +146,15 @@ dart_snapshot_kind = "kernel"
 exclude_kernel_service = false
 dart_vm_code_coverage = false
 dart_dynamic_modules = false
-dart_sysroot = "debian"
+$([ "$host_os" = linux ] && echo 'dart_sysroot = "debian"')
 use_rbe = false
 verify_sdk_hash = true
 dart_sdk_verification_hash = "$(echo "$rev" | cut -c1-10)"
 dart_version_git_info = true
 ARGS
-  (cd "$sdk" && buildtools/gn gen "$build" && buildtools/ninja/ninja -C "$build" "$host_toolchain/gen_snapshot")
+  (cd "$sdk" && "$gn" gen "$build" && "buildtools/ninja/ninja$exe" -C "$build" "$host_toolchain/gen_snapshot$exe")
   mkdir -p "$(dirname "$out")"
-  cp "$build/$host_toolchain/gen_snapshot" "$out"
+  cp "$build/$host_toolchain/gen_snapshot$exe" "$out"
 fi
 
 # Flutter's tool downloads the iOS artifacts on any host.
@@ -133,5 +165,23 @@ if [ -f "$dest" ] && [ ! -f "$dest.macos" ] && head -c 4 "$dest" | od -An -tx1 |
 fi
 cp "$out" "$dest"
 chmod +x "$dest"
+# Windows runs `gen_snapshot_arm64` as gen_snapshot_arm64.exe.
+[ -z "$exe" ] || cp "$out" "$dest$exe"
+if [ "$host_os" = win ]; then
+  # Flutter's Xcode build script runs bin/flutter, a shell script, as a
+  # program; on Windows that needs cmd (which runs flutter.bat).
+  python3 - "$flutter_root/packages/flutter_tools/bin/xcode_backend.dart" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+old = "return Process.runSync(bin, args, workingDirectory: workingDirectory);"
+new = ("return Process.runSync(bin, args, workingDirectory: workingDirectory,"
+       " runInShell: Platform.isWindows && bin.endsWith('/bin/flutter'));")
+if new not in s:
+    if old not in s:
+        sys.exit(p + " has changed; update scripts/flutter-gen-snapshot.sh")
+    open(p, "w", encoding="utf-8", newline="").write(s.replace(old, new, 1))
+PY
+fi
 echo "installed $dest"
 "$dest" --version 2>&1 | head -n 1

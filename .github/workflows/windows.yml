@@ -69,7 +69,7 @@ jobs:
             if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Swift Build"; continue
             fi
-            # Flutter apps build on Linux only so far (gen_snapshot).
+            # Flutter apps build in the swift-build job.
             if python3 -c "import json,sys; sys.exit('flutter' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Flutter"; continue
             fi
@@ -87,7 +87,7 @@ jobs:
             if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Swift Build"; continue
             fi
-            # Flutter apps build on Linux only so far (gen_snapshot).
+            # Flutter apps build in the swift-build job.
             if python3 -c "import json,sys; sys.exit('flutter' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Flutter"; continue
             fi
@@ -106,9 +106,71 @@ jobs:
             ${{ runner.temp }}/swift-install.log
           if-no-files-found: ignore
 
+  # Builds Flutter's AOT compiler, gen_snapshot, for Windows targeting iOS
+  # (scripts/flutter-gen-snapshot.sh), cached per Dart revision, while the
+  # swift-build job builds swbuild.
+  flutter-gen-snapshot:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/conformance
+          path: conformance
+      - name: Find the Flutter version
+        run: |
+          # One Flutter version for every Flutter app (they pin the same one).
+          version=$(python3 -c "import json,glob; print(' '.join(sorted({json.load(open(p)).get('flutter_version') for p in glob.glob('conformance/apps/*/app.json')} - {None})))")
+          case "$version" in
+            *" "*) echo "Flutter apps pin different versions: $version" >&2; exit 1 ;;
+            *) echo "Flutter $version"; echo "FLUTTER_VERSION=$version" >> "$GITHUB_ENV" ;;
+          esac
+      - name: Install Flutter
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/flutter.zip" "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_${FLUTTER_VERSION}-stable.zip"
+          7z x -bso0 -o"$RUNNER_TEMP" "$RUNNER_TEMP/flutter.zip"
+          echo "$RUNNER_TEMP\\flutter\\bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
+          rev=$(python3 - "$RUNNER_TEMP/flutter/DEPS" <<'PY'
+          import re, sys
+          print(re.search(r"'dart_revision':\s*'([0-9a-f]{40})'", open(sys.argv[1], encoding="utf-8").read()).group(1))
+          PY
+          )
+          echo "DART_REVISION=$rev" >> "$GITHUB_ENV"
+      - name: Restore gen_snapshot
+        id: gen-snapshot
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/gen_snapshot.exe
+          key: gen-snapshot-windows-ios-arm64-${{ env.DART_REVISION }}-${{ hashFiles('scripts/flutter-gen-snapshot.sh') }}
+      - name: Install the Windows SDK's debugging tools
+        if: steps.gen-snapshot.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          # Dart's Windows toolchain setup copies dbghelp.dll from them.
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\arm64\dbghelp.dll")) {
+            curl.exe -sSfL -o "$env:RUNNER_TEMP\winsdksetup.exe" "https://go.microsoft.com/fwlink/?linkid=2286561"
+            $p = Start-Process -Wait -PassThru "$env:RUNNER_TEMP\winsdksetup.exe" -ArgumentList "/features","OptionId.WindowsDesktopDebuggers","/quiet","/norestart"
+            "Windows SDK installer exit code: $($p.ExitCode)"
+          }
+      - name: Build gen_snapshot for iOS
+        if: steps.gen-snapshot.outputs.cache-hit != 'true'
+        run: |
+          # The Dart checkout takes about 10 GB; C: has the room.
+          scripts/flutter-gen-snapshot.sh "$RUNNER_TEMP/flutter" /c/gen-snapshot-work
+          cp "/c/gen-snapshot-work/out/$DART_REVISION/gen_snapshot.exe" "$RUNNER_TEMP/gen_snapshot.exe"
+
   # Builds swbuild, Swift Build's command-line tool, for Windows, then builds
   # the conformance apps through it, as Xcode would.
   swift-build:
+    needs: flutter-gen-snapshot
     runs-on: windows-2022
     timeout-minutes: 90
     defaults:
@@ -200,6 +262,37 @@ jobs:
           # bash maps /usr/bin to its own usr\bin).
           cp target/release/banane.exe /d/bin/cp.exe
           cp target/release/banane.exe "/c/Program Files/Git/usr/bin/rsync.exe"
+      - name: Find the Flutter version
+        run: |
+          # One Flutter version for every Flutter app (they pin the same one).
+          version=$(python3 -c "import json,glob; print(' '.join(sorted({json.load(open(p)).get('flutter_version') for p in glob.glob('conformance/apps/*/app.json')} - {None})))")
+          case "$version" in
+            *" "*) echo "Flutter apps pin different versions: $version" >&2; exit 1 ;;
+            *) echo "Flutter $version"; echo "FLUTTER_VERSION=$version" >> "$GITHUB_ENV" ;;
+          esac
+      - name: Install Flutter
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/flutter.zip" "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_${FLUTTER_VERSION}-stable.zip"
+          7z x -bso0 -o"$RUNNER_TEMP" "$RUNNER_TEMP/flutter.zip"
+          echo "$RUNNER_TEMP\\flutter\\bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
+          rev=$(python3 - "$RUNNER_TEMP/flutter/DEPS" <<'PY'
+          import re, sys
+          print(re.search(r"'dart_revision':\s*'([0-9a-f]{40})'", open(sys.argv[1], encoding="utf-8").read()).group(1))
+          PY
+          )
+          echo "DART_REVISION=$rev" >> "$GITHUB_ENV"
+      - name: Install gen_snapshot
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/gen_snapshot.exe
+          key: gen-snapshot-windows-ios-arm64-${{ env.DART_REVISION }}-${{ hashFiles('scripts/flutter-gen-snapshot.sh') }}
+          fail-on-cache-miss: true
+      - name: Put gen_snapshot in Flutter
+        env:
+          PYTHONUTF8: "1"
+        run: BANANE_GEN_SNAPSHOT="$RUNNER_TEMP/gen_snapshot.exe" scripts/flutter-gen-snapshot.sh "$RUNNER_TEMP/flutter"
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
@@ -207,7 +300,7 @@ jobs:
           # PATH entries above; banane's tools must come first.
           export PATH="$BANANE_HOME/bin:$PATH"
           status=0
-          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift conformance/apps/hello-deps conformance/apps/hello-rn conformance/apps/hello-rn-query; do
+          for app in conformance/apps/hello-objc conformance/apps/hello-assets conformance/apps/hello-swift conformance/apps/hello-deps conformance/apps/hello-rn conformance/apps/hello-rn-query conformance/apps/hello-flutter; do
             # Only CocoaPods needs MSYS2's DLLs; keep them out of the other
             # apps' PATH so they cannot shadow the toolchain.
             if [ "$(basename "$app")" = hello-deps ]; then p="$PATH:/c/msys64/ucrt64/bin"; else p="$PATH"; fi

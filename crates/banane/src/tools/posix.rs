@@ -3,7 +3,8 @@
 //! where those paths don't exist. A copy of banane under the expected name
 //! answers them: `\bin\cp.exe` on the build's drive for Node, which resolves
 //! `/bin/cp` there, and `rsync.exe` in Git for Windows' `usr\bin` for
-//! script phases. Only what those callers use is supported.
+//! script phases (React Native's, and Flutter's framework copies). Only
+//! what those callers use is supported.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -48,15 +49,41 @@ pub fn cp(args: Vec<String>) -> Result<u8> {
     Ok(0)
 }
 
-/// `rsync -a [--delete] SRC/ DEST/`: DEST becomes a copy of SRC's contents.
+/// `rsync -a [--delete] [--exclude=PAT | --filter '- PAT'] SRC/ DEST/`:
+/// DEST becomes a copy of SRC's contents. Patterns are plain names; one
+/// starting with `/` only matches at the top of SRC. Options that only set
+/// output, permissions or name encoding (`-v`, `--chmod`, `-8`) are ignored.
 pub fn rsync(args: Vec<String>) -> Result<u8> {
     let mut delete = false;
+    let mut excludes = Vec::new();
     let mut paths = Vec::new();
-    for a in &args[1..] {
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
         match a.as_str() {
             "--delete" => delete = true,
-            "-a" | "--archive" | "-v" | "-q" | "-r" | "-l" | "-t" | "-p" => {}
-            o if o.starts_with('-') => bail!("rsync: option {o} is not supported"),
+            "--archive" | "--verbose" | "--quiet" | "--recursive" | "--links" | "--times"
+            | "--perms" | "--8-bit-output" => {}
+            o if o.starts_with("--chmod=") => {}
+            o if o.starts_with("--exclude=") => excludes.push(Exclude::new(&o[10..])),
+            "--exclude" => excludes.push(Exclude::new(
+                it.next()
+                    .ok_or_else(|| anyhow!("rsync: --exclude needs a pattern"))?,
+            )),
+            "--filter" | "-f" => {
+                let rule = it
+                    .next()
+                    .ok_or_else(|| anyhow!("rsync: {a} needs a rule"))?;
+                match rule.strip_prefix("- ") {
+                    Some(pat) => excludes.push(Exclude::new(pat)),
+                    None => bail!("rsync: filter rule {rule:?} is not supported"),
+                }
+            }
+            o if o.starts_with("--") => bail!("rsync: option {o} is not supported"),
+            o if o.len() > 1 && o.starts_with('-') => {
+                if let Some(c) = o[1..].chars().find(|c| !"avqrltp8goD".contains(*c)) {
+                    bail!("rsync: option -{c} is not supported");
+                }
+            }
             _ => paths.push(a.clone()),
         }
     }
@@ -71,14 +98,47 @@ pub fn rsync(args: Vec<String>) -> Result<u8> {
         Path::new(dest).join(src_path.file_name().unwrap_or_default())
     };
     if delete && dest.exists() {
-        remove_extra(src_path, &dest)?;
+        remove_extra(src_path, &dest, &excludes, true)?;
     }
     if src_path.is_dir() {
-        copy_tree(src_path, &dest)?;
+        copy_tree_excluding(src_path, &dest, &excludes, true)?;
     } else {
         copy_file(src_path, &dest)?;
     }
     Ok(0)
+}
+
+/// An rsync exclude pattern: a file or directory name.
+struct Exclude {
+    name: String,
+    top_only: bool,
+    dir_only: bool,
+}
+
+impl Exclude {
+    fn new(pat: &str) -> Self {
+        let top_only = pat.starts_with('/');
+        let dir_only = pat.ends_with('/');
+        let name = pat
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .to_string();
+        Exclude {
+            name,
+            top_only,
+            dir_only,
+        }
+    }
+}
+
+fn excluded(excludes: &[Exclude], path: &Path, top: bool) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    excludes
+        .iter()
+        .any(|x| x.name == name && (top || !x.top_only) && (!x.dir_only || path.is_dir()))
 }
 
 fn copy_file(src: &Path, dest: &Path) -> Result<()> {
@@ -93,13 +153,20 @@ fn copy_file(src: &Path, dest: &Path) -> Result<()> {
 /// Copies a directory tree, following symbolic links (Windows has no cheap
 /// equivalent to keep them as links).
 fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+    copy_tree_excluding(src, dest, &[], true)
+}
+
+fn copy_tree_excluding(src: &Path, dest: &Path, excludes: &[Exclude], top: bool) -> Result<()> {
     std::fs::create_dir_all(dest)?;
     for e in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
         let e = e?;
         let from = e.path();
+        if excluded(excludes, &from, top) {
+            continue;
+        }
         let to = dest.join(e.file_name());
         if from.is_dir() {
-            copy_tree(&from, &to)?;
+            copy_tree_excluding(&from, &to, excludes, false)?;
         } else {
             copy_file(&from, &to)?;
         }
@@ -107,14 +174,18 @@ fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes what's in `dest` but not in `src`, as `--delete` does.
-fn remove_extra(src: &Path, dest: &Path) -> Result<()> {
+/// Removes what's in `dest` but not in `src`, as `--delete` does. Like
+/// rsync, it leaves excluded files alone.
+fn remove_extra(src: &Path, dest: &Path, excludes: &[Exclude], top: bool) -> Result<()> {
     if !dest.is_dir() {
         return Ok(());
     }
     for e in std::fs::read_dir(dest)? {
         let e = e?;
         let d = e.path();
+        if excluded(excludes, &d, top) {
+            continue;
+        }
         let s = src.join(e.file_name());
         if !s.exists() || s.is_dir() != d.is_dir() {
             if d.is_dir() {
@@ -123,7 +194,7 @@ fn remove_extra(src: &Path, dest: &Path) -> Result<()> {
                 std::fs::remove_file(&d)?;
             }
         } else if d.is_dir() {
-            remove_extra(&s, &d)?;
+            remove_extra(&s, &d, excludes, false)?;
         }
     }
     Ok(())
@@ -170,5 +241,35 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("dst/sub/f")).unwrap(), "new");
         assert!(!d.join("dst/stale").exists());
         assert!(!d.join("dst/old").exists());
+    }
+
+    #[test]
+    fn rsync_takes_flutters_options() {
+        let d = tmp("rsync-flutter");
+        std::fs::create_dir_all(d.join("src/App.framework/.DS_Store")).unwrap();
+        std::fs::create_dir_all(d.join("src/example")).unwrap();
+        std::fs::write(d.join("src/App.framework/App"), "bin").unwrap();
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        let s = |p: &str| d.join(p).to_string_lossy().into_owned();
+        let (fw, out) = (s("src/App.framework"), s("out"));
+        let args = ["rsync", "-8", "-av", "--delete", "--filter", "- .DS_Store/"];
+        rsync(argv(
+            &[&args[..], &["--chmod=Du=rwx,Fu=rw", &fw, &out]].concat(),
+        ))
+        .unwrap();
+        assert!(d.join("out/App.framework/App").is_file());
+        assert!(!d.join("out/App.framework/.DS_Store").exists());
+        let src = format!("{}/", s("src"));
+        rsync(argv(&[
+            "rsync",
+            "-av",
+            "--exclude=/example/",
+            &src,
+            &s("out2"),
+        ]))
+        .unwrap();
+        assert!(d.join("out2/App.framework/App").is_file());
+        assert!(!d.join("out2/example").exists());
+        assert!(rsync(argv(&["rsync", "-az", &src, &s("out3")])).is_err());
     }
 }

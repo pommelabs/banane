@@ -21,5 +21,5 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         .args(&args[1..])
         .status()
         .with_context(|| format!("running {}", shell.display()))?;
-    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+    Ok(crate::tools::exit_code(status))
 }
