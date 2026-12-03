@@ -1426,6 +1426,7 @@ impl Builder<'_, '_, '_> {
             "collectionViewCell" => "UICollectionViewCell",
             "tableView" => "UITableView",
             "collectionView" => "UICollectionView",
+            "webView" => "UIWebView",
             other => {
                 return Err(unsupported(
                     format!("view {other}"),
@@ -1749,6 +1750,20 @@ impl Builder<'_, '_, '_> {
             "stackView" => self.stack_view(n, id, &sub_out)?,
             "scrollView" => self.scroll_view(n, id)?,
             "tableView" => self.table_view(n, id)?,
+            "webView" => {
+                // Xcode 27.2 still compiles UIWebView, with a deprecation
+                // warning (conformance's Web.xib).
+                if child(n, "dataDetectorType").is_some()
+                    || n.attribute("scalesPageToFit").is_some()
+                {
+                    return Err(unsupported(
+                        "web view options",
+                        "web view data detectors and page scaling are not supported by banane yet",
+                    ));
+                }
+                self.a.set(id, "UIDelegate", Value::Nil);
+                self.a.set(id, "UIDataDetectorTypes", Value::Int(1));
+            }
             "collectionView" => {
                 let layout = self.collection_view(n, id)?;
                 extra.push(Item::Leaf(layout));
@@ -1975,7 +1990,15 @@ impl Builder<'_, '_, '_> {
                     items.push(Item::View(s));
                     items.extend(views);
                 }
-                "collectionViewCell" => items.extend(s.items),
+                "collectionViewCell" => {
+                    // Its subviews, then the constraints moved to its
+                    // content view (conformance's Extras.xib, Web.xib).
+                    let (views, rest): (Vec<Item>, Vec<Item>) = std::mem::take(&mut s.items)
+                        .into_iter()
+                        .partition(|i| matches!(i, Item::View(_)));
+                    items.extend(views);
+                    items.extend(rest);
+                }
                 _ => items.push(Item::View(s)),
             }
         }

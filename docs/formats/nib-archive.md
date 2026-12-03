@@ -129,8 +129,15 @@ the content view's subviews.
   autoresizing mask, and the cell gets four constraints pinning its
   leading, trailing, top and bottom edges to the content view. Those
   constraints carry the identifier `UIIBSystemGenerated` and are not in
-  the objects list. The corpus has an id-less content view only with a
-  safe area guide, so the trigger is a best guess.
+  the objects list. This happens with or without a safe area guide
+  (`Web.xib`). The cell lists the content view's subviews, then the moved
+  constraints.
+- `UIWebView` still compiles, with a deprecation warning. It writes
+  `UIDelegate` nil and `UIDataDetectorTypes` 1 after the common view keys.
+- Open question: `Web.xib`'s 393 × 600 top-level view, with flexible
+  right and bottom margins, comes out at the device's 393 × 852, and its
+  subviews are resized to match. Top-level views with flexible width and
+  height keep their size. banane keeps the document's frame for now.
 - A button state's `titleShadowColor` is `UIShadowColor` in its
   `UIButtonContent`. A flow layout writes non-zero header and footer
   reference sizes, header first.
