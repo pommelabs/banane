@@ -1017,6 +1017,10 @@ impl Builder<'_, '_, '_> {
             && n.attribute("key") == Some("contentView")
             && n.parent_element()
                 .is_some_and(|p| p.has_tag_name("collectionViewCell"));
+        // The cell whose constraints this view holds in its place.
+        let moved_from = n
+            .parent_element()
+            .filter(|p| cell_content && moves_constraints_to_content(*p));
         let class = match tag {
             "view" if effect_content => "_UIVisualEffectContentView",
             "view" => "UIView",
@@ -1152,9 +1156,10 @@ impl Builder<'_, '_, '_> {
         if yes(n, "clipsSubviews") == Some(true) && !cell_content {
             self.a.set(id, "UIClipsToBounds", Value::Bool(true));
         }
-        if yes(n, "translatesAutoresizingMaskIntoConstraints") == Some(false)
-            && n.attribute("id")
-                .is_some_and(|i| self.constrained.contains(i))
+        if moved_from.is_some()
+            || yes(n, "translatesAutoresizingMaskIntoConstraints") == Some(false)
+                && n.attribute("id")
+                    .is_some_and(|i| self.constrained.contains(i))
         {
             self.a.set(
                 id,
@@ -1196,14 +1201,22 @@ impl Builder<'_, '_, '_> {
         // Constraints, resolved against the ids seen so far (this view and
         // its subtree). The safe area guide is attached on first use.
         let mut constraint_ids = Vec::new();
-        let safe_area = keyed(n, "viewLayoutGuide", "safeArea").and_then(|g| g.attribute("id"));
+        let holder = moved_from.unwrap_or(n);
+        let alias = moved_from.and_then(|c| c.attribute("id"));
+        let safe_area =
+            keyed(holder, "viewLayoutGuide", "safeArea").and_then(|g| g.attribute("id"));
         let mut guide: Option<ObjId> = None;
         let content_guide =
             keyed(n, "viewLayoutGuide", "contentLayoutGuide").and_then(|g| g.attribute("id"));
         let frame_guide =
             keyed(n, "viewLayoutGuide", "frameLayoutGuide").and_then(|g| g.attribute("id"));
         let mut scroll_guides: [Option<ObjId>; 2] = [None, None];
-        if let Some(cs) = child(n, "constraints") {
+        let own = if moves_constraints_to_content(n) {
+            None
+        } else {
+            child(holder, "constraints")
+        };
+        if let Some(cs) = own {
             for c in cs
                 .children()
                 .filter(|c| c.has_tag_name("constraint") && !dropped_cell_constraint(*c))
@@ -1213,6 +1226,9 @@ impl Builder<'_, '_, '_> {
                         None => return Ok(id),
                         Some(x) => x,
                     };
+                    if Some(name) == alias {
+                        return Ok(id);
+                    }
                     if Some(name) == safe_area {
                         if guide.is_none() {
                             guide = Some(b.safe_area_guide(id));
@@ -1285,11 +1301,30 @@ impl Builder<'_, '_, '_> {
                 }
                 constraint_ids.push(k);
             }
-            if !constraint_ids.is_empty() {
-                let arr = self.a.array("NSMutableArray", &constraint_ids);
-                self.a
-                    .set(id, "UIViewAutolayoutConstraints", Value::Object(arr));
+        }
+        // Generated constraints aren't in the nib's objects list.
+        let mut listed = Vec::new();
+        if moves_constraints_to_content(n) {
+            let content = sub_out[0].id;
+            for attr in [5, 6, 3, 4] {
+                let k = self.a.add("NSLayoutConstraint");
+                self.a.set(k, "NSFirstItem", Value::Object(id));
+                self.a.set(k, "NSFirstAttributeV2", Value::Int(attr));
+                self.a.set(k, "NSFirstAttribute", Value::Int(attr));
+                self.a.set(k, "NSSecondItem", Value::Object(content));
+                self.a.set(k, "NSSecondAttributeV2", Value::Int(attr));
+                self.a.set(k, "NSSecondAttribute", Value::Int(attr));
+                self.a.set(k, "NSShouldBeArchived", Value::Bool(true));
+                let s = self.a.string("UIIBSystemGenerated");
+                self.a.set(k, "NSLayoutIdentifier", Value::Object(s));
+                listed.push(k);
             }
+        }
+        if !constraint_ids.is_empty() || !listed.is_empty() {
+            let all: Vec<ObjId> = constraint_ids.iter().chain(&listed).copied().collect();
+            let arr = self.a.array("NSMutableArray", &all);
+            self.a
+                .set(id, "UIViewAutolayoutConstraints", Value::Object(arr));
         }
         if let Some(g) = guide {
             let arr = self.a.array("NSMutableArray", &[g]);
@@ -1304,7 +1339,7 @@ impl Builder<'_, '_, '_> {
             self.a
                 .set(id, "UIViewLayoutMargins", geometry(&[0.0, 0.0, 0.0, 0.0]));
         }
-        if yes(n, "insetsLayoutMarginsFromSafeArea") == Some(false) {
+        if yes(n, "insetsLayoutMarginsFromSafeArea") == Some(false) && !cell_content {
             self.a
                 .set(id, "UIViewInsetsLayoutMarginsFromSafeArea", Value::Int(0));
         }
@@ -1946,8 +1981,20 @@ impl Builder<'_, '_, '_> {
                         keys.push(("UIItemSize", geometry(&[w, h])));
                     }
                 }
-                ("size", "headerReferenceSize" | "footerReferenceSize")
-                    if num(c, "width") == Some(0.0) && num(c, "height") == Some(0.0) => {}
+                ("size", "headerReferenceSize" | "footerReferenceSize") => {
+                    let (w, h) = (
+                        num(c, "width").unwrap_or(0.0),
+                        num(c, "height").unwrap_or(0.0),
+                    );
+                    if (w, h) != (0.0, 0.0) {
+                        let k = if key == "headerReferenceSize" {
+                            "UIHeaderReferenceSize"
+                        } else {
+                            "UIFooterReferenceSize"
+                        };
+                        keys.push((k, geometry(&[w, h])));
+                    }
+                }
                 ("inset", "sectionInset") => {
                     let v = |k| num(c, k).unwrap_or(0.0);
                     let inset = [v("minY"), v("minX"), v("maxY"), v("maxX")];
@@ -1963,7 +2010,19 @@ impl Builder<'_, '_, '_> {
                 }
             }
         }
-        keys.sort_by(|a, b| a.0.cmp(b.0));
+        // Xcode writes these in name order, except that the header size
+        // comes before the footer size (conformance's Extras.xib).
+        let order = |k: &str| {
+            if k == "UIHeaderReferenceSize" {
+                "UIFooterReferenceSize0"
+            } else if k == "UIFooterReferenceSize" {
+                "UIFooterReferenceSize1"
+            } else {
+                k
+            }
+            .to_string()
+        };
+        keys.sort_by_key(|a| order(a.0));
         let layout = self.a.add("UICollectionViewFlowLayout");
         for (k, v) in keys {
             self.a.set(layout, k, v);
@@ -2018,13 +2077,24 @@ impl Builder<'_, '_, '_> {
     }
 }
 
+/// A collection view cell whose content view has no IB id. Xcode 27.2
+/// moves such a cell's constraints and safe area to its content view,
+/// reading the cell as the content view, and pins the cell to the content
+/// view with four generated constraints (conformance's Extras.xib). With an
+/// id, it drops the constraints that refer to the cell instead (Lists.xib).
+fn moves_constraints_to_content(cell: Node) -> bool {
+    cell.has_tag_name("collectionViewCell")
+        && keyed(cell, "view", "contentView").is_some_and(|v| v.attribute("id").is_none())
+}
+
 /// Xcode 27.2 drops a constraint that a collection view cell holds and that
-/// refers to the cell itself (observed in conformance's Lists.xib).
+/// refers to the cell itself (observed in conformance's Lists.xib), unless
+/// it moves the cell's constraints to the content view.
 fn dropped_cell_constraint(c: Node) -> bool {
     let Some(cell) = c
         .parent()
         .and_then(|p| p.parent())
-        .filter(|o| o.has_tag_name("collectionViewCell"))
+        .filter(|o| o.has_tag_name("collectionViewCell") && !moves_constraints_to_content(*o))
     else {
         return false;
     };
@@ -2155,13 +2225,21 @@ impl Builder<'_, '_, '_> {
                     let c = self.color(c)?;
                     self.a.set(content, "UITitleColor", Value::Object(c));
                 }
+                if let Some(c) = keyed(s, "color", "titleShadowColor") {
+                    let c = self.color(c)?;
+                    self.a.set(content, "UIShadowColor", Value::Object(c));
+                }
                 if s.children().any(|c| {
                     c.is_element()
-                        && !(c.has_tag_name("color") && c.attribute("key") == Some("titleColor"))
+                        && !(c.has_tag_name("color")
+                            && matches!(
+                                c.attribute("key"),
+                                Some("titleColor" | "titleShadowColor")
+                            ))
                 }) {
                     return Err(unsupported(
                         "button state detail",
-                        "button states with attributed titles, background images or shadow colours are not supported by banane yet",
+                        "button states with attributed titles or background images are not supported by banane yet",
                     ));
                 }
                 items.push(key);
@@ -3408,6 +3486,49 @@ mod tests {
             .find(|o| o.class == "UITableViewCellContentView")
             .unwrap();
         assert!(content.get("UIAutoresizingMask").is_none());
+    }
+
+    #[test]
+    fn moves_a_collection_cells_constraints_to_an_id_less_content_view() {
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0">
+  <objects>
+    <placeholder placeholderIdentifier="IBFilesOwner" id="-1"/>
+    <placeholder placeholderIdentifier="IBFirstResponder" id="-2"/>
+    <collectionViewCell id="cell">
+      <rect key="frame" x="0.0" y="0.0" width="100" height="50"/>
+      <view key="contentView">
+        <rect key="frame" x="0.0" y="0.0" width="100" height="50"/>
+        <subviews>
+          <label text="A" translatesAutoresizingMaskIntoConstraints="NO" id="lbl">
+            <rect key="frame" x="8" y="15" width="40" height="20"/>
+          </label>
+        </subviews>
+      </view>
+      <viewLayoutGuide key="safeArea" id="sa"/>
+      <constraints>
+        <constraint firstItem="lbl" firstAttribute="leading" secondItem="cell" secondAttribute="leading" constant="8" id="c1"/>
+        <constraint firstItem="lbl" firstAttribute="top" secondItem="sa" secondAttribute="top" id="c2"/>
+      </constraints>
+    </collectionViewCell>
+  </objects>
+</document>"#;
+        let a = Archive::parse(&compile_xib(xib, "App").unwrap()).unwrap();
+        let content = a.objects.iter().find(|o| o.class == "UIView").unwrap();
+        assert!(content
+            .get("UIViewDoesNotTranslateAutoresizingMaskIntoConstraints")
+            .is_some());
+        assert!(content.get("UIViewAutolayoutConstraints").is_some());
+        assert!(content.get("UIViewLayoutGuides").is_some());
+        // The two moved constraints, the safe area guide's four edges, and
+        // four generated ones that pin the cell to its content view.
+        assert_eq!(class_count(&a, "NSLayoutConstraint"), 10);
+        let cell = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UICollectionViewCell")
+            .unwrap();
+        assert!(cell.get("UIViewAutolayoutConstraints").is_some());
     }
 
     #[test]

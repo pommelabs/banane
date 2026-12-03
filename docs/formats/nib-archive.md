@@ -92,8 +92,20 @@ the content view's subviews.
   (approximated as gamma 1.8). `NSRGB`/`NSWhite` strings use three
   significant digits. `systemOrangeColor` is another colour Xcode writes
   with its own value.
-- A collection view cell's own constraints are dropped; its content view is
-  written as a plain view.
+- A collection view cell's content view is written as a plain view. What
+  happens to the cell's own constraints depends on the content view
+  (`Lists.xib`, `Extras.xib`). If the content view has an id, the
+  constraints that refer to the cell are dropped. If it has none, every
+  constraint and the safe area guide move to the content view, with the
+  cell read as the content view. The content view stops translating its
+  autoresizing mask, and the cell gets four constraints pinning its
+  leading, trailing, top and bottom edges to the content view. Those
+  constraints carry the identifier `UIIBSystemGenerated` and are not in
+  the objects list. The corpus has an id-less content view only with a
+  safe area guide, so the trigger is a best guess.
+- A button state's `titleShadowColor` is `UIShadowColor` in its
+  `UIButtonContent`. A flow layout writes non-zero header and footer
+  reference sizes, header first.
 - Table views write no vertical scroll indicator key, and "no separator"
   only as `UISeparatorStyleIOS9AndLater`.
 
