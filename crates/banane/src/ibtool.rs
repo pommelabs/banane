@@ -84,6 +84,51 @@ pub fn compile(xml: &str, module: &str) -> Result<Compiled> {
                     nibs.push((vc.nib_name, vc.vc_nib));
                     nibs.push((vc.view_nib_name, vc.view_nib));
                 }
+                "navigationController" => {
+                    let id = obj.attribute("id").unwrap_or("");
+                    let root_id = child(obj, "connections")
+                        .into_iter()
+                        .flat_map(|c| c.children())
+                        .find(|c| {
+                            c.has_tag_name("segue")
+                                && c.attribute("kind") == Some("relationship")
+                                && c.attribute("relationship") == Some("rootViewController")
+                        })
+                        .and_then(|c| c.attribute("destination"))
+                        .ok_or_else(|| {
+                            unsupported(
+                                "navigation controller without a root",
+                                "a navigation controller without a root view controller",
+                            )
+                        })?;
+                    if let Some(c) = child(obj, "connections") {
+                        if c.children().filter(Node::is_element).count() != 1 {
+                            return Err(unsupported(
+                                "navigation controller connections",
+                                "navigation controller connections other than its root view controller are not supported by banane yet",
+                            ));
+                        }
+                    }
+                    let root_vc = root
+                        .descendants()
+                        .find(|n| n.has_tag_name("viewController") && n.attribute("id") == Some(root_id))
+                        .ok_or_else(|| {
+                            unsupported(
+                                "navigation controller root",
+                                format!("the root view controller {root_id} must be a plain view controller"),
+                            )
+                        })?;
+                    let name = match obj.attribute("storyboardIdentifier") {
+                        Some(s) => s.to_string(),
+                        None => format!("UINavigationController-{id}"),
+                    };
+                    let nib = navigation_controller(obj, root_vc, module, &resources)?;
+                    ids_to_nibs.insert(name.clone(), name.clone().into());
+                    if initial == obj.attribute("id") {
+                        entry = Some(name.clone());
+                    }
+                    nibs.push((name, nib));
+                }
                 "placeholder" | "customObject" | "exit" => {}
                 other => {
                     return Err(unsupported(
@@ -829,17 +874,6 @@ impl ViewController {
         })?;
         let view_id = view.attribute("id").context("view without an id")?;
         let view_nib_name = format!("{vc_id}-view-{view_id}");
-        let class = match vc.attribute("customClass") {
-            Some(c) => match (
-                vc.attribute("customModule"),
-                vc.attribute("customModuleProvider"),
-            ) {
-                (Some(m), _) => format!("{m}.{c}"),
-                (None, Some("target")) if !module.is_empty() => format!("{module}.{c}"),
-                _ => c.to_string(),
-            },
-            None => "UIViewController".to_string(),
-        };
         for c in vc.children().filter(Node::is_element) {
             match c.tag_name().name() {
                 "view"
@@ -849,6 +883,7 @@ impl ViewController {
                 | "simulatedMetricsContainer"
                 | "navigationItem"
                 | "size"
+                | "modalFormSheetSimulatedSizeMetrics"
                 | "freeformSimulatedSizeMetrics" => {}
                 other => {
                     return Err(unsupported(
@@ -921,9 +956,8 @@ impl ViewController {
         let view_nib = b.a.to_bytes();
 
         // The view controller nib.
-        let mut a = Builder::new_archive();
         let mut b = Builder {
-            a: std::mem::take(&mut a),
+            a: Builder::new_archive(),
             res,
             ids: HashMap::new(),
             module: module.to_string(),
@@ -933,36 +967,16 @@ impl ViewController {
         let owner = b.proxy("IBFilesOwner");
         let responder = b.proxy("IBFirstResponder");
         let placeholder = b.proxy("UIStoryboardPlaceholder");
-        let swapper = b.a.add("UIClassSwapper");
-        let table = if upstream.is_some() {
-            let k = b.a.string("UpstreamPlaceholder-1");
-            b.a.array("NSDictionary", &[k, swapper])
-        } else {
-            b.a.array("NSDictionary", &[])
-        };
-        b.a.set(
-            swapper,
-            "UIExternalObjectsTableForViewLoading",
-            Value::Object(table),
-        );
-        let vn = b.a.string(&view_nib_name);
-        b.a.set(swapper, "UINibName", Value::Object(vn));
-        if let Some(sid) = vc.attribute("storyboardIdentifier") {
-            let s = b.a.string(sid);
-            b.a.set(swapper, "UIStoryboardIdentifier", Value::Object(s));
-        }
-        let cn = b.a.string(&class);
-        b.a.set(swapper, "UIClassName", Value::Object(cn));
-        let on = if class == "UIViewController" {
-            cn
-        } else {
-            b.a.string("UIViewController")
-        };
-        b.a.set(swapper, "UIOriginalClassName", Value::Object(on));
-        let top = vec![owner, responder, placeholder, swapper];
-        let c1 = outlet(&mut b.a, "storyboard", swapper, placeholder);
-        let c2 = outlet(&mut b.a, "sceneViewController", owner, swapper);
-        finish(&mut b.a, &top, &top, &[c1, c2], &[]);
+        let s = b.scene_controller(vc, module, None)?;
+        let top = vec![owner, responder, placeholder, s.id];
+        let mut objects = top.clone();
+        objects.extend(&s.objects);
+        let mut connections = vec![
+            outlet(&mut b.a, "storyboard", s.id, placeholder),
+            outlet(&mut b.a, "sceneViewController", owner, s.id),
+        ];
+        connections.extend(b.bar_item_actions(vc, s.id)?);
+        finish(&mut b.a, &top, &objects, &connections, &[]);
         Ok(ViewController {
             nib_name,
             vc_nib: b.a.to_bytes(),
@@ -970,6 +984,377 @@ impl ViewController {
             view_nib,
         })
     }
+}
+
+/// A view controller as a storyboard writes it into a nib: its class
+/// swapper and the objects listed after it.
+struct SceneController {
+    id: ObjId,
+    /// The navigation item and its bar button items.
+    objects: Vec<ObjId>,
+    navigation_item: Option<ObjId>,
+}
+
+/// The `UIBarButtonSystemItem` values, from Apple's UIBarButtonItem
+/// documentation.
+const SYSTEM_ITEMS: &[(&str, i64)] = &[
+    ("done", 0),
+    ("cancel", 1),
+    ("edit", 2),
+    ("save", 3),
+    ("add", 4),
+    ("flexibleSpace", 5),
+    ("fixedSpace", 6),
+    ("compose", 7),
+    ("reply", 8),
+    ("action", 9),
+    ("organize", 10),
+    ("bookmarks", 11),
+    ("search", 12),
+    ("refresh", 13),
+    ("stop", 14),
+    ("camera", 15),
+    ("trash", 16),
+    ("play", 17),
+    ("pause", 18),
+    ("rewind", 19),
+    ("fastForward", 20),
+    ("undo", 21),
+    ("redo", 22),
+    ("close", 24),
+];
+
+/// `UIModalPresentationStyle` values, from Apple's documentation.
+const PRESENTATION_STYLES: &[(&str, i64)] = &[
+    ("fullScreen", 0),
+    ("pageSheet", 1),
+    ("formSheet", 2),
+    ("currentContext", 3),
+    ("custom", 4),
+    ("overFullScreen", 5),
+    ("overCurrentContext", 6),
+    ("popover", 7),
+    ("none", -1),
+    ("automatic", -2),
+];
+
+impl Builder<'_, '_, '_> {
+    /// The class swapper for a view controller in a storyboard, with its
+    /// navigation item. `parent` is the navigation controller holding it.
+    fn scene_controller(
+        &mut self,
+        vc: Node,
+        module: &str,
+        parent: Option<ObjId>,
+    ) -> Result<SceneController> {
+        let vc_id = vc
+            .attribute("id")
+            .context("view controller without an id")?;
+        let view = keyed(vc, "view", "view").ok_or_else(|| {
+            unsupported(
+                "view controller without a view",
+                "a view controller without a view",
+            )
+        })?;
+        let view_id = view.attribute("id").context("view without an id")?;
+        let class = match vc.attribute("customClass") {
+            Some(c) => match (
+                vc.attribute("customModule"),
+                vc.attribute("customModuleProvider"),
+            ) {
+                (Some(m), _) => format!("{m}.{c}"),
+                (None, Some("target")) if !module.is_empty() => format!("{module}.{c}"),
+                _ => c.to_string(),
+            },
+            None => "UIViewController".to_string(),
+        };
+        let has_outlets = child(vc, "connections")
+            .is_some_and(|c| c.children().any(|n| n.has_tag_name("outlet")));
+        let swapper = self.a.add("UIClassSwapper");
+        let mut objects = Vec::new();
+        let mut navigation_item = None;
+        if let Some(item) = keyed(vc, "navigationItem", "navigationItem") {
+            let ni = self.navigation_item(item, &mut objects)?;
+            self.a.set(swapper, "UINavigationItem", Value::Object(ni));
+            navigation_item = Some(ni);
+        }
+        let table = if has_outlets {
+            let k = self.a.string("UpstreamPlaceholder-1");
+            self.a.array("NSDictionary", &[k, swapper])
+        } else {
+            self.a.array("NSDictionary", &[])
+        };
+        self.a.set(
+            swapper,
+            "UIExternalObjectsTableForViewLoading",
+            Value::Object(table),
+        );
+        let vn = self.a.string(&format!("{vc_id}-view-{view_id}"));
+        self.a.set(swapper, "UINibName", Value::Object(vn));
+        if let Some(sid) = vc.attribute("storyboardIdentifier") {
+            let s = self.a.string(sid);
+            self.a
+                .set(swapper, "UIStoryboardIdentifier", Value::Object(s));
+        }
+        if let Some(p) = parent {
+            self.a
+                .set(swapper, "UIParentViewController", Value::Object(p));
+        }
+        let cn = self.a.string(&class);
+        self.a.set(swapper, "UIClassName", Value::Object(cn));
+        let on = if class == "UIViewController" {
+            cn
+        } else {
+            self.a.string("UIViewController")
+        };
+        self.a
+            .set(swapper, "UIOriginalClassName", Value::Object(on));
+        Ok(SceneController {
+            id: swapper,
+            objects,
+            navigation_item,
+        })
+    }
+
+    /// A navigation item; its object and its bar button items are added to
+    /// `objects` in that order.
+    fn navigation_item(&mut self, n: Node, objects: &mut Vec<ObjId>) -> Result<ObjId> {
+        let ni = self.a.add("UINavigationItem");
+        objects.push(ni);
+        if let Some(id) = n.attribute("id") {
+            self.ids.insert(id.to_string(), ni);
+        }
+        if let Some(t) = n.attribute("title") {
+            let s = self.a.string(t);
+            self.a.set(ni, "UITitle", Value::Object(s));
+            let at = self.a.add("NSAttributedString");
+            let s = self.a.string(t);
+            self.a.set(at, "NSString", Value::Object(s));
+            let d = self.a.array("NSDictionary", &[]);
+            self.a.set(at, "NSAttributes", Value::Object(d));
+            self.a.set(ni, "UIAttributedTitle", Value::Object(at));
+        }
+        for c in n.children().filter(Node::is_element) {
+            let key = c.attribute("key").unwrap_or("");
+            if !(c.has_tag_name("barButtonItem")
+                && matches!(key, "leftBarButtonItem" | "rightBarButtonItem"))
+            {
+                return Err(unsupported(
+                    format!("navigation item {}", c.tag_name().name()),
+                    format!(
+                        "navigation item <{} key=\"{key}\"> is not supported by banane yet",
+                        c.tag_name().name()
+                    ),
+                ));
+            }
+        }
+        // Only the left item has been observed (conformance's
+        // Navigation.storyboard); the right one is written the same way.
+        for (key, one, many) in [
+            (
+                "leftBarButtonItem",
+                "UILeftBarButtonItem",
+                "UILeftBarButtonItems",
+            ),
+            (
+                "rightBarButtonItem",
+                "UIRightBarButtonItem",
+                "UIRightBarButtonItems",
+            ),
+        ] {
+            if let Some(c) = keyed(n, "barButtonItem", key) {
+                let item = self.bar_button_item(c)?;
+                objects.push(item);
+                self.a.set(ni, one, Value::Object(item));
+                let arr = self.a.array("NSArray", &[item]);
+                self.a.set(ni, many, Value::Object(arr));
+            }
+        }
+        let groups = self.a.array("NSArray", &[]);
+        self.a.set(ni, "UICenterItemGroups", Value::Object(groups));
+        self.a.set(ni, "UILargeTitleDisplayMode", Value::Int(0));
+        Ok(ni)
+    }
+
+    fn bar_button_item(&mut self, n: Node) -> Result<ObjId> {
+        let Some(system) = n.attribute("systemItem") else {
+            return Err(unsupported(
+                "bar button item without a system item",
+                "bar button items with a title or image are not supported by banane yet",
+            ));
+        };
+        let system = lookup(SYSTEM_ITEMS, "system item", system)?;
+        for c in n.children().filter(Node::is_element) {
+            if !c.has_tag_name("connections") {
+                return Err(unsupported(
+                    format!("bar button item {}", c.tag_name().name()),
+                    format!(
+                        "bar button item <{}> is not supported by banane yet",
+                        c.tag_name().name()
+                    ),
+                ));
+            }
+        }
+        let item = self.a.add("UIBarButtonItem");
+        if let Some(id) = n.attribute("id") {
+            self.ids.insert(id.to_string(), item);
+        }
+        self.a.set(
+            item,
+            "UIEnabled",
+            Value::Bool(yes(n, "enabled") != Some(false)),
+        );
+        self.a.set(item, "UIIsSystemItem", Value::Bool(true));
+        self.a.set(item, "UISystemItem", Value::Int(system));
+        self.a.set(item, "UIStyle", Value::Int(1));
+        Ok(item)
+    }
+
+    /// The actions of a view controller's bar button items, sent to the
+    /// view controller (`target`).
+    fn bar_item_actions(&mut self, vc: Node, target: ObjId) -> Result<Vec<ObjId>> {
+        let vc_id = vc.attribute("id");
+        let mut out = Vec::new();
+        let Some(item) = keyed(vc, "navigationItem", "navigationItem") else {
+            return Ok(out);
+        };
+        for b in item.children().filter(|c| c.has_tag_name("barButtonItem")) {
+            let Some(cs) = child(b, "connections") else {
+                continue;
+            };
+            let source = b.attribute("id").and_then(|i| self.ids.get(i).copied());
+            for a in cs.children().filter(Node::is_element) {
+                if !a.has_tag_name("action") || a.attribute("destination") != vc_id {
+                    return Err(unsupported(
+                        "bar button item connection",
+                        "bar button item connections other than actions sent to their view controller are not supported by banane yet",
+                    ));
+                }
+                let k = self.a.add("UIRuntimeEventConnection");
+                let l = self.a.string(a.attribute("selector").unwrap_or(""));
+                self.a.set(k, "UILabel", Value::Object(l));
+                self.a.set(
+                    k,
+                    "UISource",
+                    Value::Object(source.context("bar button item id")?),
+                );
+                self.a.set(k, "UIDestination", Value::Object(target));
+                out.push(k);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Compiles a navigation controller scene into its nib, which holds the
+/// root view controller (`root`) and the navigation bar.
+fn navigation_controller(nc: Node, root: Node, module: &str, res: &Resources) -> Result<Vec<u8>> {
+    for c in nc.children().filter(Node::is_element) {
+        match c.tag_name().name() {
+            "navigationBar" | "connections" | "modalFormSheetSimulatedSizeMetrics" => {}
+            other => {
+                return Err(unsupported(
+                    format!("navigation controller element {other}"),
+                    format!(
+                        "navigation controller element <{other}> is not supported by banane yet"
+                    ),
+                ))
+            }
+        }
+    }
+    let bar = keyed(nc, "navigationBar", "navigationBar").ok_or_else(|| {
+        unsupported(
+            "navigation controller without a bar",
+            "a navigation controller without a navigation bar",
+        )
+    })?;
+    if child(bar, "subviews").is_some() || bar.attribute("barStyle").is_some() {
+        return Err(unsupported(
+            "navigation bar detail",
+            "navigation bars with styles or subviews are not supported by banane yet",
+        ));
+    }
+    let mut b = Builder {
+        a: Builder::new_archive(),
+        res,
+        ids: HashMap::new(),
+        module: module.to_string(),
+        constrained: HashSet::new(),
+        kv: Vec::new(),
+    };
+    // Observed order: the root view controller's storyboard placeholder
+    // comes first, then the scene's own proxies.
+    let root_placeholder = b.proxy("UIStoryboardPlaceholder");
+    let owner = b.proxy("IBFilesOwner");
+    let responder = b.proxy("IBFirstResponder");
+    let placeholder = b.proxy("UIStoryboardPlaceholder");
+    let nav = b.a.add("UIClassSwapper");
+    let child_vc = b.scene_controller(root, module, Some(nav))?;
+
+    // The navigation bar. Xcode writes it with its own geometry, not the
+    // document's frame: 0 wide and 54 high for a form sheet
+    // (conformance's Navigation.storyboard).
+    let nb = b.a.add("UINavigationBar");
+    b.a.set(nb, "UIBounds", geometry(&[0.0, 0.0, 0.0, 54.0]));
+    b.a.set(nb, "UICenter", geometry(&[0.0, 27.0]));
+    b.a.set(nb, "UIDeepDrawRect", Value::Bool(true));
+    b.a.set(nb, "UIAutoresizeSubviews", Value::Bool(true));
+    b.a.set(nb, "UIAutoresizingMask", Value::Int(2));
+    let hug = b.a.string("{250, 250}");
+    b.a.set(nb, "UIViewContentHuggingPriority", Value::Object(hug));
+    b.a.set(nb, "UIViewLayoutMargins", geometry(&[0.0, 0.0, 0.0, 0.0]));
+    b.a.set(nb, "UIViewLayoutMarginsAreDirectional", Value::Bool(true));
+    b.a.set(nb, "UIViewSemanticContentAttribute", Value::Int(0));
+    b.a.set(nb, "UIViewLargeContentStoredProperties", Value::Nil);
+    b.a.set(nb, "UIIsLocked", Value::Bool(true));
+    let items: Vec<ObjId> = child_vc.navigation_item.into_iter().collect();
+    let arr = b.a.array("NSMutableArray", &items);
+    b.a.set(nb, "UIItems", Value::Object(arr));
+    b.a.set(nb, "UIDelegate", Value::Object(nav));
+    b.a.set(nb, "UIBarPosition", Value::Int(2));
+    b.a.set(nb, "UIBarTranslucence", Value::Int(1));
+    if let Some(ni) = child_vc.navigation_item {
+        b.a.set(ni, "UINavigationBar", Value::Object(nb));
+    }
+
+    if let Some(sid) = nc.attribute("storyboardIdentifier") {
+        let s = b.a.string(sid);
+        b.a.set(nav, "UIStoryboardIdentifier", Value::Object(s));
+    }
+    let children = b.a.array("NSMutableArray", &[child_vc.id]);
+    b.a.set(nav, "UIChildViewControllers", Value::Object(children));
+    if yes(nc, "definesPresentationContext") == Some(true) {
+        b.a.set(nav, "UIDefinesPresentationContext", Value::Bool(true));
+    }
+    if let Some(style) = nc.attribute("modalPresentationStyle") {
+        let v = lookup(PRESENTATION_STYLES, "modal presentation style", style)?;
+        b.a.set(nav, "UIModalPresentationStyle", Value::Int(v));
+    }
+    let vcs = b.a.array("NSMutableArray", &[child_vc.id]);
+    b.a.set(nav, "UIViewControllers", Value::Object(vcs));
+    b.a.set(nav, "UINavigationBar", Value::Object(nb));
+    let class = match nc.attribute("customClass") {
+        Some(c) => runtime_class_name(c, nc, module),
+        None => "UINavigationController".to_string(),
+    };
+    let cn = b.a.string(&class);
+    b.a.set(nav, "UIClassName", Value::Object(cn));
+    let on = b.a.string("UINavigationController");
+    b.a.set(nav, "UIOriginalClassName", Value::Object(on));
+
+    let top = vec![root_placeholder, owner, responder, placeholder, nav];
+    let mut objects = top.clone();
+    objects.push(nb);
+    objects.push(child_vc.id);
+    objects.extend(&child_vc.objects);
+    let mut connections = vec![
+        outlet(&mut b.a, "storyboard", nav, placeholder),
+        outlet(&mut b.a, "storyboard", child_vc.id, root_placeholder),
+        outlet(&mut b.a, "sceneViewController", owner, nav),
+    ];
+    connections.extend(b.bar_item_actions(root, child_vc.id)?);
+    finish(&mut b.a, &top, &objects, &connections, &[]);
+    Ok(b.a.to_bytes())
 }
 
 fn outlet(a: &mut Archive, label: &str, source: ObjId, dest: ObjId) -> ObjId {
@@ -1017,6 +1402,10 @@ impl Builder<'_, '_, '_> {
             && n.attribute("key") == Some("contentView")
             && n.parent_element()
                 .is_some_and(|p| p.has_tag_name("collectionViewCell"));
+        // The cell whose constraints this view holds in its place.
+        let moved_from = n
+            .parent_element()
+            .filter(|p| cell_content && moves_constraints_to_content(*p));
         let class = match tag {
             "view" if effect_content => "_UIVisualEffectContentView",
             "view" => "UIView",
@@ -1037,6 +1426,7 @@ impl Builder<'_, '_, '_> {
             "collectionViewCell" => "UICollectionViewCell",
             "tableView" => "UITableView",
             "collectionView" => "UICollectionView",
+            "webView" => "UIWebView",
             other => {
                 return Err(unsupported(
                     format!("view {other}"),
@@ -1110,7 +1500,12 @@ impl Builder<'_, '_, '_> {
         if yes(n, "opaque") != Some(false) || cell_content {
             self.a.set(id, "UIOpaque", Value::Bool(true));
         }
-        if yes(n, "hidden") == Some(true) {
+        // A stopped activity indicator that hides when stopped starts
+        // hidden (conformance's Navigation.storyboard; ibtool warns).
+        let hidden_spinner = tag == "activityIndicatorView"
+            && yes(n, "hidesWhenStopped") == Some(true)
+            && yes(n, "animating") != Some(true);
+        if yes(n, "hidden") == Some(true) || hidden_spinner {
             self.a.set(id, "UIHidden", Value::Bool(true));
         }
         if let Some(tag) = n.attribute("tag").and_then(|t| t.parse::<i64>().ok()) {
@@ -1152,9 +1547,10 @@ impl Builder<'_, '_, '_> {
         if yes(n, "clipsSubviews") == Some(true) && !cell_content {
             self.a.set(id, "UIClipsToBounds", Value::Bool(true));
         }
-        if yes(n, "translatesAutoresizingMaskIntoConstraints") == Some(false)
-            && n.attribute("id")
-                .is_some_and(|i| self.constrained.contains(i))
+        if moved_from.is_some()
+            || yes(n, "translatesAutoresizingMaskIntoConstraints") == Some(false)
+                && n.attribute("id")
+                    .is_some_and(|i| self.constrained.contains(i))
         {
             self.a.set(
                 id,
@@ -1196,14 +1592,22 @@ impl Builder<'_, '_, '_> {
         // Constraints, resolved against the ids seen so far (this view and
         // its subtree). The safe area guide is attached on first use.
         let mut constraint_ids = Vec::new();
-        let safe_area = keyed(n, "viewLayoutGuide", "safeArea").and_then(|g| g.attribute("id"));
+        let holder = moved_from.unwrap_or(n);
+        let alias = moved_from.and_then(|c| c.attribute("id"));
+        let safe_area =
+            keyed(holder, "viewLayoutGuide", "safeArea").and_then(|g| g.attribute("id"));
         let mut guide: Option<ObjId> = None;
         let content_guide =
             keyed(n, "viewLayoutGuide", "contentLayoutGuide").and_then(|g| g.attribute("id"));
         let frame_guide =
             keyed(n, "viewLayoutGuide", "frameLayoutGuide").and_then(|g| g.attribute("id"));
         let mut scroll_guides: [Option<ObjId>; 2] = [None, None];
-        if let Some(cs) = child(n, "constraints") {
+        let own = if moves_constraints_to_content(n) {
+            None
+        } else {
+            child(holder, "constraints")
+        };
+        if let Some(cs) = own {
             for c in cs
                 .children()
                 .filter(|c| c.has_tag_name("constraint") && !dropped_cell_constraint(*c))
@@ -1213,6 +1617,9 @@ impl Builder<'_, '_, '_> {
                         None => return Ok(id),
                         Some(x) => x,
                     };
+                    if Some(name) == alias {
+                        return Ok(id);
+                    }
                     if Some(name) == safe_area {
                         if guide.is_none() {
                             guide = Some(b.safe_area_guide(id));
@@ -1285,11 +1692,30 @@ impl Builder<'_, '_, '_> {
                 }
                 constraint_ids.push(k);
             }
-            if !constraint_ids.is_empty() {
-                let arr = self.a.array("NSMutableArray", &constraint_ids);
-                self.a
-                    .set(id, "UIViewAutolayoutConstraints", Value::Object(arr));
+        }
+        // Generated constraints aren't in the nib's objects list.
+        let mut listed = Vec::new();
+        if moves_constraints_to_content(n) {
+            let content = sub_out[0].id;
+            for attr in [5, 6, 3, 4] {
+                let k = self.a.add("NSLayoutConstraint");
+                self.a.set(k, "NSFirstItem", Value::Object(id));
+                self.a.set(k, "NSFirstAttributeV2", Value::Int(attr));
+                self.a.set(k, "NSFirstAttribute", Value::Int(attr));
+                self.a.set(k, "NSSecondItem", Value::Object(content));
+                self.a.set(k, "NSSecondAttributeV2", Value::Int(attr));
+                self.a.set(k, "NSSecondAttribute", Value::Int(attr));
+                self.a.set(k, "NSShouldBeArchived", Value::Bool(true));
+                let s = self.a.string("UIIBSystemGenerated");
+                self.a.set(k, "NSLayoutIdentifier", Value::Object(s));
+                listed.push(k);
             }
+        }
+        if !constraint_ids.is_empty() || !listed.is_empty() {
+            let all: Vec<ObjId> = constraint_ids.iter().chain(&listed).copied().collect();
+            let arr = self.a.array("NSMutableArray", &all);
+            self.a
+                .set(id, "UIViewAutolayoutConstraints", Value::Object(arr));
         }
         if let Some(g) = guide {
             let arr = self.a.array("NSMutableArray", &[g]);
@@ -1304,7 +1730,7 @@ impl Builder<'_, '_, '_> {
             self.a
                 .set(id, "UIViewLayoutMargins", geometry(&[0.0, 0.0, 0.0, 0.0]));
         }
-        if yes(n, "insetsLayoutMarginsFromSafeArea") == Some(false) {
+        if yes(n, "insetsLayoutMarginsFromSafeArea") == Some(false) && !cell_content {
             self.a
                 .set(id, "UIViewInsetsLayoutMarginsFromSafeArea", Value::Int(0));
         }
@@ -1324,6 +1750,20 @@ impl Builder<'_, '_, '_> {
             "stackView" => self.stack_view(n, id, &sub_out)?,
             "scrollView" => self.scroll_view(n, id)?,
             "tableView" => self.table_view(n, id)?,
+            "webView" => {
+                // Xcode 27.2 still compiles UIWebView, with a deprecation
+                // warning (conformance's Web.xib).
+                if child(n, "dataDetectorType").is_some()
+                    || n.attribute("scalesPageToFit").is_some()
+                {
+                    return Err(unsupported(
+                        "web view options",
+                        "web view data detectors and page scaling are not supported by banane yet",
+                    ));
+                }
+                self.a.set(id, "UIDelegate", Value::Nil);
+                self.a.set(id, "UIDataDetectorTypes", Value::Int(1));
+            }
             "collectionView" => {
                 let layout = self.collection_view(n, id)?;
                 extra.push(Item::Leaf(layout));
@@ -1550,7 +1990,15 @@ impl Builder<'_, '_, '_> {
                     items.push(Item::View(s));
                     items.extend(views);
                 }
-                "collectionViewCell" => items.extend(s.items),
+                "collectionViewCell" => {
+                    // Its subviews, then the constraints moved to its
+                    // content view (conformance's Extras.xib, Web.xib).
+                    let (views, rest): (Vec<Item>, Vec<Item>) = std::mem::take(&mut s.items)
+                        .into_iter()
+                        .partition(|i| matches!(i, Item::View(_)));
+                    items.extend(views);
+                    items.extend(rest);
+                }
                 _ => items.push(Item::View(s)),
             }
         }
@@ -1946,8 +2394,20 @@ impl Builder<'_, '_, '_> {
                         keys.push(("UIItemSize", geometry(&[w, h])));
                     }
                 }
-                ("size", "headerReferenceSize" | "footerReferenceSize")
-                    if num(c, "width") == Some(0.0) && num(c, "height") == Some(0.0) => {}
+                ("size", "headerReferenceSize" | "footerReferenceSize") => {
+                    let (w, h) = (
+                        num(c, "width").unwrap_or(0.0),
+                        num(c, "height").unwrap_or(0.0),
+                    );
+                    if (w, h) != (0.0, 0.0) {
+                        let k = if key == "headerReferenceSize" {
+                            "UIHeaderReferenceSize"
+                        } else {
+                            "UIFooterReferenceSize"
+                        };
+                        keys.push((k, geometry(&[w, h])));
+                    }
+                }
                 ("inset", "sectionInset") => {
                     let v = |k| num(c, k).unwrap_or(0.0);
                     let inset = [v("minY"), v("minX"), v("maxY"), v("maxX")];
@@ -1963,7 +2423,19 @@ impl Builder<'_, '_, '_> {
                 }
             }
         }
-        keys.sort_by(|a, b| a.0.cmp(b.0));
+        // Xcode writes these in name order, except that the header size
+        // comes before the footer size (conformance's Extras.xib).
+        let order = |k: &str| {
+            if k == "UIHeaderReferenceSize" {
+                "UIFooterReferenceSize0"
+            } else if k == "UIFooterReferenceSize" {
+                "UIFooterReferenceSize1"
+            } else {
+                k
+            }
+            .to_string()
+        };
+        keys.sort_by_key(|a| order(a.0));
         let layout = self.a.add("UICollectionViewFlowLayout");
         for (k, v) in keys {
             self.a.set(layout, k, v);
@@ -2018,13 +2490,24 @@ impl Builder<'_, '_, '_> {
     }
 }
 
+/// A collection view cell whose content view has no IB id. Xcode 27.2
+/// moves such a cell's constraints and safe area to its content view,
+/// reading the cell as the content view, and pins the cell to the content
+/// view with four generated constraints (conformance's Extras.xib). With an
+/// id, it drops the constraints that refer to the cell instead (Lists.xib).
+fn moves_constraints_to_content(cell: Node) -> bool {
+    cell.has_tag_name("collectionViewCell")
+        && keyed(cell, "view", "contentView").is_some_and(|v| v.attribute("id").is_none())
+}
+
 /// Xcode 27.2 drops a constraint that a collection view cell holds and that
-/// refers to the cell itself (observed in conformance's Lists.xib).
+/// refers to the cell itself (observed in conformance's Lists.xib), unless
+/// it moves the cell's constraints to the content view.
 fn dropped_cell_constraint(c: Node) -> bool {
     let Some(cell) = c
         .parent()
         .and_then(|p| p.parent())
-        .filter(|o| o.has_tag_name("collectionViewCell"))
+        .filter(|o| o.has_tag_name("collectionViewCell") && !moves_constraints_to_content(*o))
     else {
         return false;
     };
@@ -2155,13 +2638,21 @@ impl Builder<'_, '_, '_> {
                     let c = self.color(c)?;
                     self.a.set(content, "UITitleColor", Value::Object(c));
                 }
+                if let Some(c) = keyed(s, "color", "titleShadowColor") {
+                    let c = self.color(c)?;
+                    self.a.set(content, "UIShadowColor", Value::Object(c));
+                }
                 if s.children().any(|c| {
                     c.is_element()
-                        && !(c.has_tag_name("color") && c.attribute("key") == Some("titleColor"))
+                        && !(c.has_tag_name("color")
+                            && matches!(
+                                c.attribute("key"),
+                                Some("titleColor" | "titleShadowColor")
+                            ))
                 }) {
                     return Err(unsupported(
                         "button state detail",
-                        "button states with attributed titles, background images or shadow colours are not supported by banane yet",
+                        "button states with attributed titles or background images are not supported by banane yet",
                     ));
                 }
                 items.push(key);
@@ -3361,6 +3852,61 @@ mod tests {
     }
 
     #[test]
+    fn compiles_a_navigation_controller() {
+        let sb = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" initialViewController="nc">
+  <scenes>
+    <scene sceneID="s0">
+      <objects>
+        <navigationController storyboardIdentifier="Nav" modalPresentationStyle="formSheet" id="nc" sceneMemberID="viewController">
+          <navigationBar key="navigationBar" contentMode="scaleToFill" id="bar">
+            <rect key="frame" x="0.0" y="0.0" width="393" height="44"/>
+            <autoresizingMask key="autoresizingMask"/>
+          </navigationBar>
+          <connections>
+            <segue destination="vc" kind="relationship" relationship="rootViewController" id="sg"/>
+          </connections>
+        </navigationController>
+      </objects>
+    </scene>
+    <scene sceneID="s1">
+      <objects>
+        <viewController id="vc" sceneMemberID="viewController">
+          <view key="view" contentMode="scaleToFill" id="root">
+            <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+          </view>
+          <navigationItem key="navigationItem" title="Hi" id="ni">
+            <barButtonItem key="rightBarButtonItem" systemItem="done" id="bb">
+              <connections>
+                <action selector="done:" destination="vc" id="ac"/>
+              </connections>
+            </barButtonItem>
+          </navigationItem>
+        </viewController>
+      </objects>
+    </scene>
+  </scenes>
+</document>"#;
+        let c = compile(sb, "App").unwrap();
+        assert_eq!(
+            c.info["UIStoryboardDesignatedEntryPointIdentifier"].as_string(),
+            Some("Nav")
+        );
+        let names: Vec<&str> = c.nibs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["Nav", "UIViewController-vc", "vc-view-root"]);
+        let nav = Archive::parse(&c.nibs[0].1).unwrap();
+        assert_eq!(class_count(&nav, "UINavigationBar"), 1);
+        assert_eq!(class_count(&nav, "UINavigationItem"), 1);
+        assert_eq!(class_count(&nav, "UIRuntimeEventConnection"), 1);
+        let item = nav
+            .objects
+            .iter()
+            .find(|o| o.class == "UIBarButtonItem")
+            .unwrap();
+        assert_eq!(item.get("UISystemItem"), Some(&Value::Int(0)));
+    }
+
+    #[test]
     fn reports_unsupported_views() {
         let xml = STORYBOARD
             .replace("<label ", "<pickerView ")
@@ -3408,6 +3954,49 @@ mod tests {
             .find(|o| o.class == "UITableViewCellContentView")
             .unwrap();
         assert!(content.get("UIAutoresizingMask").is_none());
+    }
+
+    #[test]
+    fn moves_a_collection_cells_constraints_to_an_id_less_content_view() {
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0">
+  <objects>
+    <placeholder placeholderIdentifier="IBFilesOwner" id="-1"/>
+    <placeholder placeholderIdentifier="IBFirstResponder" id="-2"/>
+    <collectionViewCell id="cell">
+      <rect key="frame" x="0.0" y="0.0" width="100" height="50"/>
+      <view key="contentView">
+        <rect key="frame" x="0.0" y="0.0" width="100" height="50"/>
+        <subviews>
+          <label text="A" translatesAutoresizingMaskIntoConstraints="NO" id="lbl">
+            <rect key="frame" x="8" y="15" width="40" height="20"/>
+          </label>
+        </subviews>
+      </view>
+      <viewLayoutGuide key="safeArea" id="sa"/>
+      <constraints>
+        <constraint firstItem="lbl" firstAttribute="leading" secondItem="cell" secondAttribute="leading" constant="8" id="c1"/>
+        <constraint firstItem="lbl" firstAttribute="top" secondItem="sa" secondAttribute="top" id="c2"/>
+      </constraints>
+    </collectionViewCell>
+  </objects>
+</document>"#;
+        let a = Archive::parse(&compile_xib(xib, "App").unwrap()).unwrap();
+        let content = a.objects.iter().find(|o| o.class == "UIView").unwrap();
+        assert!(content
+            .get("UIViewDoesNotTranslateAutoresizingMaskIntoConstraints")
+            .is_some());
+        assert!(content.get("UIViewAutolayoutConstraints").is_some());
+        assert!(content.get("UIViewLayoutGuides").is_some());
+        // The two moved constraints, the safe area guide's four edges, and
+        // four generated ones that pin the cell to its content view.
+        assert_eq!(class_count(&a, "NSLayoutConstraint"), 10);
+        let cell = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UICollectionViewCell")
+            .unwrap();
+        assert!(cell.get("UIViewAutolayoutConstraints").is_some());
     }
 
     #[test]

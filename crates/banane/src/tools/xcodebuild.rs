@@ -1743,6 +1743,7 @@ impl<'a> Builder<'a> {
             deployment_target: s.get("IPHONEOS_DEPLOYMENT_TARGET"),
             app_icon: None,
             accent_color: accent.clone(),
+            widget_background_color: None,
             target_devices: Vec::new(),
         };
         let out = crate::actool::compile(&o)?;
@@ -1783,6 +1784,7 @@ impl<'a> Builder<'a> {
             deployment_target: s.get("IPHONEOS_DEPLOYMENT_TARGET"),
             app_icon: opt("ASSETCATALOG_COMPILER_APPICON_NAME"),
             accent_color: opt("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME"),
+            widget_background_color: opt("ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME"),
             target_devices: devices,
         };
         for c in &catalogs {

@@ -39,6 +39,34 @@ nibs per view controller:
   `UpstreamPlaceholder-1` proxy, which the controller nib maps to the
   controller in `UIExternalObjectsTableForViewLoading`.
 
+A view controller's navigation item goes in its controller nib as
+`UINavigationItem`: title, a matching `UIAttributedTitle`, the bar button
+items (`UILeftBarButtonItem` plus a one-item `UILeftBarButtonItems`), an
+empty `UICenterItemGroups` and `UILargeTitleDisplayMode` 0. A system bar
+button item writes `UIEnabled`, `UIIsSystemItem`, `UISystemItem` (the
+`UIBarButtonSystemItem` value) and `UIStyle` 1. Its actions become
+`UIRuntimeEventConnection`s with no event mask, after the outlets.
+
+A navigation controller scene (`Navigation.storyboard`) gets one nib with:
+
+- A second `UIStoryboardPlaceholder`, listed first, for the root view
+  controller.
+- The navigation controller's `UIClassSwapper`, holding
+  `UIChildViewControllers` and `UIViewControllers` (the root view
+  controller), `UIDefinesPresentationContext`, `UIModalPresentationStyle`
+  and `UINavigationBar`.
+- A copy of the root view controller's swapper, with
+  `UIParentViewController`, whose navigation item points at the bar.
+- The bar, a `UINavigationBar`. It is locked, uses directional zero
+  margins, and its `UIItems` are the navigation item. Its delegate is the
+  controller, with bar position 2 and translucence 1. Xcode gives it its
+  own geometry (0 × 54 for a form sheet) rather than the document's
+  frame.
+
+The root view controller still gets its own nibs.
+
+A stopped activity indicator that hides when stopped is written hidden.
+
 Every nib's root is an `NSObject` with `UINibTopLevelObjectsKey`,
 `UINibObjectsKey`, `UINibConnectionsKey`, four empty arrays and
 `IBUINibLNEVersionKey` 1. Arrays are `NSArray`/`NSMutableArray` with
@@ -92,8 +120,27 @@ the content view's subviews.
   (approximated as gamma 1.8). `NSRGB`/`NSWhite` strings use three
   significant digits. `systemOrangeColor` is another colour Xcode writes
   with its own value.
-- A collection view cell's own constraints are dropped; its content view is
-  written as a plain view.
+- A collection view cell's content view is written as a plain view. What
+  happens to the cell's own constraints depends on the content view
+  (`Lists.xib`, `Extras.xib`). If the content view has an id, the
+  constraints that refer to the cell are dropped. If it has none, every
+  constraint and the safe area guide move to the content view, with the
+  cell read as the content view. The content view stops translating its
+  autoresizing mask, and the cell gets four constraints pinning its
+  leading, trailing, top and bottom edges to the content view. Those
+  constraints carry the identifier `UIIBSystemGenerated` and are not in
+  the objects list. This happens with or without a safe area guide
+  (`Web.xib`). The cell lists the content view's subviews, then the moved
+  constraints.
+- `UIWebView` still compiles, with a deprecation warning. It writes
+  `UIDelegate` nil and `UIDataDetectorTypes` 1 after the common view keys.
+- Open question: `Web.xib`'s 393 × 600 top-level view, with flexible
+  right and bottom margins, comes out at the device's 393 × 852, and its
+  subviews are resized to match. Top-level views with flexible width and
+  height keep their size. banane keeps the document's frame for now.
+- A button state's `titleShadowColor` is `UIShadowColor` in its
+  `UIButtonContent`. A flow layout writes non-zero header and footer
+  reference sizes, header first.
 - Table views write no vertical scroll indicator key, and "no separator"
   only as `UISeparatorStyleIOS9AndLater`.
 
