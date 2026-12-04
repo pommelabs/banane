@@ -129,7 +129,9 @@ and `ditto`, which the pods of Expo's Swift modules run to copy their
 generated `-Swift.h` header and module map. To carry a built app to a Mac
 or another machine, `banane ditto -c -k --keepParent App.app App.zip` zips
 it the way macOS's `ditto` does, keeping the execute bit on the app's
-binaries even on Windows, whose file systems have none.
+binaries even on Windows, whose file systems have none. It also provides
+`genstrings`, which apps' script phases run to update their base
+`Localizable.strings` from `NSLocalizedString` calls (VLC's does).
 
 ### CocoaPods, React Native and Expo on Linux
 

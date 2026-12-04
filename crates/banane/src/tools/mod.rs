@@ -10,6 +10,7 @@ pub mod command;
 pub mod copypng;
 pub mod ditto;
 pub mod embedded_binary;
+pub mod genstrings;
 pub mod ibtool;
 pub mod ld;
 pub mod libtool;
@@ -41,6 +42,7 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("lipo", cctools::main),
     ("command", command::main),
     ("ditto", ditto::main),
+    ("genstrings", genstrings::main),
     ("copypng", copypng::main),
     ("embeddedBinaryValidationUtility", embedded_binary::main),
 ];
