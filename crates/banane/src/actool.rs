@@ -138,9 +138,17 @@ impl SymbolOptions {
     }
 }
 
+/// Swift's reserved words, which an identifier must escape with backticks.
+const SWIFT_KEYWORDS: &str = "Any Self as associatedtype await break case catch class continue \
+     default defer deinit do else enum extension fallthrough false \
+     fileprivate for func guard if import in init inout internal is let nil \
+     open operator precedencegroup private protocol public repeat rethrows \
+     return self static struct subscript super switch throw throws true try \
+     typealias var where while";
+
 /// Swift identifiers for asset names, first come first served: an asset
 /// whose identifier would start with a digit, or repeat an earlier one,
-/// gets none.
+/// gets none. A reserved word is escaped with backticks.
 fn swift_identifiers<'n>(names: &'n [String], skip: &[String]) -> Vec<(String, &'n str)> {
     let mut seen = std::collections::HashSet::new();
     names
@@ -156,6 +164,11 @@ fn swift_identifiers<'n>(names: &'n [String], skip: &[String]) -> Vec<(String, &
             let id = std::iter::once(first.to_ascii_lowercase())
                 .chain(id)
                 .collect::<String>();
+            let id = if SWIFT_KEYWORDS.split_whitespace().any(|k| k == id) {
+                format!("`{id}`")
+            } else {
+                id
+            };
             seen.insert(id.clone()).then_some((id, n.as_str()))
         })
         .collect()
@@ -990,7 +1003,7 @@ mod tests {
     fn asset_symbols() {
         let out = Output {
             colors: vec!["AccentColor".into(), "brand-blue".into()],
-            images: vec!["Icons/home_icon".into(), "1x".into()],
+            images: vec!["Icons/home_icon".into(), "1x".into(), "repeat".into()],
             ..Default::default()
         };
         let swift = swift_symbols(&out, &SymbolOptions::default());
@@ -1004,6 +1017,7 @@ mod tests {
             "static let homeIcon = DeveloperToolsSupport.ImageResource(name: \"Icons/home_icon\""
         ));
         assert!(!swift.contains("\"1x\""));
+        assert!(swift.contains("static let `repeat` = DeveloperToolsSupport.ImageResource"));
         let objc = objc_symbols(&out);
         assert!(objc.contains("static NSString * const ACColorNameBrandBlue = @\"brand-blue\";"));
         assert!(
