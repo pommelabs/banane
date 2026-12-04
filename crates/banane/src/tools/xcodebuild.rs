@@ -2421,7 +2421,7 @@ fn export_archive(o: &Opts) -> Result<u8> {
         })?;
     }
     let ipa = export.join(format!("{name}.ipa"));
-    zip_dir(&staging, &ipa)?;
+    crate::archive::zip_tree(&staging, "", &ipa)?;
     let _ = std::fs::remove_dir_all(&staging);
     if let Some(opts) = options {
         opts.to_file_xml(export.join("ExportOptions.plist"))?;
@@ -2431,60 +2431,6 @@ fn export_archive(o: &Opts) -> Result<u8> {
         export.display()
     );
     Ok(0)
-}
-
-fn zip_dir(root: &Path, dest: &Path) -> Result<()> {
-    use std::io::Write;
-    let file =
-        std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let mut stack = vec![root.to_path_buf()];
-    let mut entries = Vec::new();
-    while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d)? {
-            let p = e?.path();
-            if p.is_dir() {
-                entries.push((p.clone(), true));
-                stack.push(p);
-            } else {
-                entries.push((p, false));
-            }
-        }
-    }
-    entries.sort();
-    for (p, is_dir) in entries {
-        let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-        let mode = if is_dir || is_executable(&p) {
-            0o755
-        } else {
-            0o644
-        };
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .unix_permissions(mode);
-        if is_dir {
-            zip.add_directory(format!("{rel}/"), opts)?;
-        } else {
-            zip.start_file(rel, opts)?;
-            zip.write_all(&std::fs::read(&p)?)?;
-        }
-    }
-    zip.finish()?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p)
-        .map(|m| m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable(p: &Path) -> bool {
-    // The app executable is the only file that needs the bit; it has no extension.
-    p.extension().is_none()
 }
 
 /// bash, when `shell` is `/bin/sh` and this system's /bin/sh is not bash.

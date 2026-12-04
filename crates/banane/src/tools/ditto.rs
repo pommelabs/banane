@@ -12,8 +12,12 @@
 //! A source given as a symbolic link is followed; links inside a copied
 //! folder are copied as links. The flags that only change what
 //! ditto prints or which metadata it keeps (`-V`, `-v`, `--rsrc`,
-//! `--noextattr`, ...) are accepted and ignored; archiving (`-c`, `-x`,
-//! `-k`) is not supported.
+//! `--noextattr`, ...) are accepted and ignored.
+//!
+//! `ditto -c -k [--keepParent] SRC ARCHIVE.zip` writes a zip, the usual way
+//! to hand a built `.app` to another machine. Executables keep their execute
+//! bit in the archive, also when built on Windows, which has none (see
+//! [`crate::archive`]). Other archive forms (`-x`, CPIO) are not supported.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -21,11 +25,14 @@ use std::path::{Path, PathBuf};
 pub fn main(args: Vec<String>) -> Result<u8> {
     let mut paths = Vec::new();
     let mut keep_parent = false;
+    let (mut create, mut pkzip) = (false, false);
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--keepParent" => keep_parent = true,
-            "-c" | "-x" | "-k" | "-z" | "-j" => bail!("ditto: archives ({a}) are not supported"),
+            "-c" => create = true,
+            "-k" => pkzip = true,
+            "-x" | "-z" | "-j" => bail!("ditto: {a} archives are not supported"),
             // Flags that take a value.
             "--arch" | "--bom" | "--zlibCompressionLevel" => {
                 it.next();
@@ -58,12 +65,42 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     if paths.len() < 2 {
         bail!("usage: ditto [--keepParent] src [... src] dst");
     }
+    if create || pkzip {
+        if !(create && pkzip) || paths.len() != 2 {
+            bail!("usage: ditto -c -k [--keepParent] src archive.zip");
+        }
+        return archive(&paths[0], &paths[1], keep_parent);
+    }
     let dst = paths.pop().unwrap();
     if paths.len() > 1 {
         std::fs::create_dir_all(&dst).with_context(|| format!("creating {}", dst.display()))?;
     }
     for src in &paths {
         copy(src, &dst, keep_parent || paths.len() > 1 && !src.is_dir())?;
+    }
+    Ok(0)
+}
+
+/// `ditto -c -k`: zips the folder (or file) `src` into `dest`.
+fn archive(src: &Path, dest: &Path, keep_parent: bool) -> Result<u8> {
+    let meta = std::fs::metadata(src)
+        .with_context(|| format!("ditto: {}: no such file or directory", src.display()))?;
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if meta.is_dir() {
+        let prefix = if keep_parent { name.as_str() } else { "" };
+        crate::archive::zip_tree(src, prefix, dest)?;
+    } else {
+        // A single file: archive the folder holding just it.
+        let tmp = dest.with_extension("banane-ditto");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+        std::fs::copy(src, tmp.join(&name))?;
+        let r = crate::archive::zip_tree(&tmp, "", dest);
+        let _ = std::fs::remove_dir_all(&tmp);
+        r?;
     }
     Ok(0)
 }
@@ -244,7 +281,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_archives() {
-        assert!(run(&["-c", "-k", "a", "b.zip"]).is_err());
+    fn zips_a_bundle_with_its_parent() {
+        let t = Scratch::new("zip");
+        let app = t.path().join("App.app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("App"), [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        let zip_path = t.path().join("App.zip");
+        let args = [
+            "-c",
+            "-k",
+            "--sequesterRsrc",
+            "--keepParent",
+            app.to_str().unwrap(),
+            zip_path.to_str().unwrap(),
+        ];
+        run(&args).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(
+            z.by_name("App.app/App").unwrap().unix_mode().unwrap() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn rejects_other_archives() {
+        assert!(run(&["-x", "-k", "a.zip", "b"]).is_err());
+        assert!(run(&["-c", "a", "b.cpio"]).is_err());
     }
 }

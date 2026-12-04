@@ -46,6 +46,12 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             i += 2;
             continue;
         }
+        if a == "-o" && i + 1 < rest.len() {
+            out.push("-o".into());
+            out.push(output_path(&rest[i + 1]));
+            i += 2;
+            continue;
+        }
         if a.ends_with(".o") && is_archive(Path::new(a)) {
             force.push(a.clone());
         } else {
@@ -73,6 +79,18 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         .status()
         .with_context(|| format!("running {}", ld.display()))?;
     Ok(status.code().unwrap_or(1) as u8)
+}
+
+/// The `-o` path, with `/` separators on Windows. ld64.lld names the ad hoc
+/// signature it writes after the output file, taking what follows the last
+/// `/`; with `\` separators the identifier would be the whole Windows path
+/// instead of the binary's name. Windows accepts either separator.
+fn output_path(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    }
 }
 
 /// What `@available(iOS 17, *)` compiles to: a call that asks libSystem
