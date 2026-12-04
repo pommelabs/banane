@@ -220,51 +220,53 @@ jobs:
           path: conformance
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Find the Godot version
+      - name: Find the Godot versions
         run: |
-          # One Godot version for every Godot app (they pin the same one).
-          version=$(python3 -c "import json,glob; print(' '.join(sorted({json.load(open(p)).get('godot_version') for p in glob.glob('conformance/apps/*/app.json')} - {None})))")
-          case "$version" in
-            "") echo "No Godot apps in conformance" ;;
-            *" "*) echo "Godot apps pin different versions: $version" >&2; exit 1 ;;
-            *) echo "Godot $version"; echo "GODOT_VERSION=$version" >> "$GITHUB_ENV" ;;
-          esac
+          # Each Godot app pins its version; the plugins sample needs an
+          # older one than hello-godot, so install every pinned version.
+          versions=$(python3 -c "import json,glob; print(' '.join(sorted({json.load(open(p)).get('godot_version') for p in glob.glob('conformance/apps/*/app.json')} - {None})))")
+          if [ -z "$versions" ]; then echo "No Godot apps in conformance"; exit 0; fi
+          echo "Godot $versions"
+          echo "GODOT_VERSIONS=$versions" >> "$GITHUB_ENV"
+          echo "GODOT_CACHE_KEY=$(echo "$versions" | tr ' ' '-')" >> "$GITHUB_ENV"
       - name: Restore Godot
-        if: env.GODOT_VERSION != ''
+        if: env.GODOT_VERSIONS != ''
         id: godot-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/godot
-          key: godot-${{ env.GODOT_VERSION }}-linux-ios-template
-      - name: Download Godot and its iOS export template
-        if: env.GODOT_VERSION != '' && steps.godot-cache.outputs.cache-hit != 'true'
+          key: godot-${{ env.GODOT_CACHE_KEY }}-linux-ios-templates
+      - name: Download Godot and its iOS export templates
+        if: env.GODOT_VERSIONS != '' && steps.godot-cache.outputs.cache-hit != 'true'
         run: |
-          v=$GODOT_VERSION
-          d="$RUNNER_TEMP/godot"
-          mkdir -p "$d"
-          base="https://downloads.godotengine.org/?version=$v&flavor=stable"
-          curl -sSfL -o "$d/editor.zip" "$base&slug=linux.x86_64.zip&platform=linux.64"
-          (cd "$d" && unzip -q editor.zip && rm editor.zip && mv Godot_v*_linux.x86_64 godot)
-          # The templates archive has every platform (over 1 GB); keep iOS's.
-          curl -sSfL -o "$d/templates.tpz" "$base&slug=export_templates.tpz&platform=templates"
-          (cd "$d" && unzip -q templates.tpz templates/ios.zip templates/version.txt && rm templates.tpz)
+          for v in $GODOT_VERSIONS; do
+            d="$RUNNER_TEMP/godot/$v"
+            mkdir -p "$d"
+            base="https://downloads.godotengine.org/?version=$v&flavor=stable"
+            curl -sSfL -o "$d/editor.zip" "$base&slug=linux.x86_64.zip&platform=linux.64"
+            (cd "$d" && unzip -q editor.zip && rm editor.zip && mv Godot_v*_linux.x86_64 godot)
+            # The templates archive has every platform (over 1 GB); keep iOS's.
+            curl -sSfL -o "$d/templates.tpz" "$base&slug=export_templates.tpz&platform=templates"
+            (cd "$d" && unzip -q templates.tpz templates/ios.zip templates/version.txt && rm templates.tpz)
+          done
       - name: Install Godot
-        if: env.GODOT_VERSION != ''
+        if: env.GODOT_VERSIONS != ''
         run: |
-          d="$RUNNER_TEMP/godot"
-          t="$HOME/.local/share/godot/export_templates/$(cat "$d/templates/version.txt")"
-          mkdir -p "$t" && cp "$d/templates/ios.zip" "$d/templates/version.txt" "$t/"
-          echo "GODOT=$d/godot" >> "$GITHUB_ENV"
+          for v in $GODOT_VERSIONS; do
+            d="$RUNNER_TEMP/godot/$v"
+            t="$HOME/.local/share/godot/export_templates/$(cat "$d/templates/version.txt")"
+            mkdir -p "$t" && cp "$d/templates/ios.zip" "$d/templates/version.txt" "$t/"
+          done
       # LLVM 20: Godot plugins are C++ compiled against cerise's libc++,
       # whose headers need clang 19 or later (Ubuntu 24.04's clang is 18).
       # SCons generates the Godot headers the plugins include.
       - name: Install clang, lld and SCons
-        if: env.GODOT_VERSION != ''
+        if: env.GODOT_VERSIONS != ''
         run: |
           sudo apt-get update && sudo apt-get install -y clang-20 lld-20 llvm-20
           pipx install scons
       - name: Build and install banane
-        if: env.GODOT_VERSION != ''
+        if: env.GODOT_VERSIONS != ''
         run: |
           cargo build --release
           export BANANE_HOME="$RUNNER_TEMP/banane"
@@ -278,7 +280,7 @@ jobs:
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
       - name: Build conformance Godot apps
-        if: env.GODOT_VERSION != ''
+        if: env.GODOT_VERSIONS != ''
         run: |
           target/release/banane doctor
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
@@ -288,7 +290,10 @@ jobs:
             if python3 -c "import json,sys; sys.exit('godot' in json.load(open('$app/app.json')).get('requires', []))"; then
               continue
             fi
-            conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
+            # The editor of the version the app pins.
+            v=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['godot_version'])" "$app/app.json")
+            GODOT="$RUNNER_TEMP/godot/$v/godot" \
+              conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")" || status=1
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
