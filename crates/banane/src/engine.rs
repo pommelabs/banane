@@ -61,6 +61,11 @@ pub fn exe(name: &str) -> String {
 ///   API builds, as with Xcode's Swift 6.3: Swift 6.4 rejects it unless
 ///   AssumeResilientCxxTypes is on (expo-modules-jsi extends a C++ error
 ///   type with public members).
+/// - Bridging headers are not precompiled. When the Swift 6.4 frontend
+///   reads a bridging PCH it doesn't load the module maps named with
+///   `-fmodule-map-file`, so a bridging header that imports such a module
+///   (a Swift package's C target, a CocoaPods framework) fails with
+///   "module … is not defined in any loaded module map file" (VLC).
 fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> {
     let mut o = vec![
         ("ALTERNATE_LINKER".into(), "lld".into()),
@@ -101,6 +106,7 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
         ),
         ("LM_SKIP_METADATA_EXTRACTION".into(), "YES".into()),
         ("DONT_RUN_SWIFT_STDLIB_TOOL".into(), "YES".into()),
+        ("SWIFT_PRECOMPILE_BRIDGING_HEADER".into(), "NO".into()),
         (
             "OTHER_SWIFT_FLAGS".into(),
             format!(
