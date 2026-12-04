@@ -44,6 +44,16 @@ pub fn exe(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// Fixed overrides that would break a build for the host platform.
+const APPLE_ONLY: &[&str] = &[
+    "ALTERNATE_LINKER",
+    "ALTERNATE_LINKER_PATH",
+    "LIPO",
+    "LIBTOOL",
+    "SWIFT_RESOURCE_DIR",
+    "OTHER_SWIFT_FLAGS",
+];
+
 /// Build settings banane always passes to Swift Build.
 ///
 /// Each answers a difference between a Mac with Xcode and banane's setup:
@@ -66,16 +76,6 @@ pub fn exe(name: &str) -> String {
 ///   `-fmodule-map-file`, so a bridging header that imports such a module
 ///   (a Swift package's C target, a CocoaPods framework) fails with
 ///   "module … is not defined in any loaded module map file" (VLC).
-/// Fixed overrides that would break a build for the host platform.
-const APPLE_ONLY: &[&str] = &[
-    "ALTERNATE_LINKER",
-    "ALTERNATE_LINKER_PATH",
-    "LIPO",
-    "LIBTOOL",
-    "SWIFT_RESOURCE_DIR",
-    "OTHER_SWIFT_FLAGS",
-];
-
 fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> {
     let mut o = vec![
         ("ALTERNATE_LINKER".into(), "lld".into()),
