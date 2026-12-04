@@ -8,6 +8,8 @@
 #
 #   0001  read Mach-O files (binary XCFrameworks, embedded frameworks)
 #         without Darwin's headers
+#   0002  on Windows, survive sharing violations when writing and reading
+#         clang scan results (.scan, .o.scan)
 #
 # The patches are meant for upstream; once a Swift Build release has them,
 # this script needs no patches for it.

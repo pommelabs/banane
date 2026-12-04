@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: banane <banane@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 08:42:47 +0000
+Subject: [PATCH] Survive sharing violations on clang scan results on Windows
+
+Explicit-module builds write each scan's results (the .scan file of a
+module, the .o.scan of a source) with an atomic write: a temporary file
+renamed over the old one. Several scan tasks can discover the same module
+and write the same results, and other tasks read them back. On Windows the
+rename, and sometimes the open, fails while another handle has the file
+open without sharing delete access (another task, or an antivirus scanner
+looking at the new file), with ERROR_SHARING_VIOLATION, which reaches
+Swift Build as "You don't have permission". The scan task then fails, and
+so does everything that depends on it.
+
+Don't rewrite results that are already on disk unchanged, and on Windows
+retry the write, and the read in queryDependencies, up to ten times with a
+backoff from 10 ms while they fail that way. Other platforms behave as
+before.
+---
+ .../ClangModuleDependencyGraph.swift          | 48 ++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/Sources/SWBTaskExecution/DynamicTaskSpecs/ClangModuleDependencyGraph.swift b/Sources/SWBTaskExecution/DynamicTaskSpecs/ClangModuleDependencyGraph.swift
+index 9dd46f5..116e4ae 100644
+--- a/Sources/SWBTaskExecution/DynamicTaskSpecs/ClangModuleDependencyGraph.swift
++++ b/Sources/SWBTaskExecution/DynamicTaskSpecs/ClangModuleDependencyGraph.swift
+@@ -288,7 +288,14 @@ package final class ClangModuleDependencyGraph {
+         // Because which scan task will be the first to discover a given module and write its scan to disk is unknown, we don't
+         // track these paths as outputs in the build system. As a result, we must create the parent directory here if needed.
+         try fs.createDirectory(path.dirname, recursive: true)
+-        try fs.write(path, contents: serializer.byteString, atomically: true)
++        // Several scan tasks can discover the same module and write the same results; leave a file that already has them
++        // alone, so that a task reading it isn't racing a replacement it doesn't need.
++        if let existing = try? fs.read(path), existing == serializer.byteString {
++            return
++        }
++        try retryingOnSharingViolation {
++            try fs.write(path, contents: serializer.byteString, atomically: true)
++        }
+     }
+ 
+     package struct ScanResult: Sendable {
+@@ -505,7 +512,7 @@ package final class ClangModuleDependencyGraph {
+     /// Query the dependencies for the specified key.
+     package func queryDependencies(at path: Path, fileSystem fs: any FSProxy) throws -> DependencyInfo {
+         do {
+-            let contents = try fs.read(path)
++            let contents = try retryingOnSharingViolation { try fs.read(path) }
+             let deserializer = MsgPackDeserializer(contents)
+             let info: DependencyInfo = try deserializer.deserialize()
+             return info
+@@ -634,3 +641,40 @@ package final class ClangModuleDependencyGraph {
+         return summaryMessage
+     }
+ }
++
++/// Runs `body`, retrying it on Windows while it fails because another process has the file open.
++///
++/// Scan results are replaced atomically (written to a temporary file, then renamed over the old one), and Windows refuses
++/// that rename, and sometimes the open, while another handle has the file open without sharing delete access: a task
++/// reading the same results, a second scan task writing them, or an antivirus scanner looking at the new file. These
++/// fail with ERROR_SHARING_VIOLATION or ERROR_ACCESS_DENIED, which reach Swift as "no permission" errors, and clear
++/// up within milliseconds. Elsewhere `body` runs once, as before.
++private func retryingOnSharingViolation<T>(_ body: () throws -> T) throws -> T {
++    #if os(Windows)
++    var delayMilliseconds = 10
++    for _ in 0..<10 {
++        do {
++            return try body()
++        } catch where isSharingViolation(error) {
++            Thread.sleep(forTimeInterval: Double(delayMilliseconds) / 1000)
++            delayMilliseconds *= 2
++        }
++    }
++    #endif
++    return try body()
++}
++
++#if os(Windows)
++private func isSharingViolation(_ error: any Error) -> Bool {
++    if let error = error as? CocoaError {
++        return [.fileReadNoPermission, .fileWriteNoPermission, .fileLocking].contains(error.code)
++    }
++    // FSProxy reports failed opens and reads as SWBUtil's POSIXError, which wraps an Errno; Windows' sharing violations
++    // and access-denied errors map to EACCES.
++    if let error = error as? SWBUtil.POSIXError {
++        return error.code == EACCES || error.code == EBUSY
++    }
++    let error = error as NSError
++    return error.domain == NSPOSIXErrorDomain && (error.code == Int(EACCES) || error.code == Int(EBUSY))
++}
++#endif
+-- 
+2.43.0
+

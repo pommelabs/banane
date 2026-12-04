@@ -51,10 +51,21 @@ pub fn cp(args: Vec<String>) -> Result<u8> {
 
 /// `rsync -a [--delete] [--exclude=PAT | --filter '- PAT'] SRC/ DEST/`:
 /// DEST becomes a copy of SRC's contents. Patterns are plain names; one
-/// starting with `/` only matches at the top of SRC. Options that only set
-/// output, permissions or name encoding (`-v`, `--chmod`, `-8`) are ignored.
+/// starting with `/` only matches at the top of SRC, and `*/NAME/*` matches
+/// what's inside a NAME directory anywhere. Options that only set output,
+/// permissions or name encoding (`-v`, `--chmod`, `-8`) are ignored.
+///
+/// `rsync -r [--no-relative] --files-from=FILE SRC DEST`, as CocoaPods'
+/// "[CP] Copy Pods Resources" phase runs it, copies each path FILE lists
+/// (relative to SRC) into DEST: to DEST/PATH, or with `--no-relative` to
+/// DEST/<its last component>.
+///
+/// Links are always copied as what they point to (`-L`, `--copy-links`):
+/// Windows has no cheap equivalent to keep them as links.
 pub fn rsync(args: Vec<String>) -> Result<u8> {
     let mut delete = false;
+    let mut relative = true;
+    let mut files_from = None;
     let mut excludes = Vec::new();
     let mut paths = Vec::new();
     let mut it = args[1..].iter();
@@ -62,8 +73,18 @@ pub fn rsync(args: Vec<String>) -> Result<u8> {
         match a.as_str() {
             "--delete" => delete = true,
             "--archive" | "--verbose" | "--quiet" | "--recursive" | "--links" | "--times"
-            | "--perms" | "--8-bit-output" => {}
+            | "--perms" | "--8-bit-output" | "--copy-links" => {}
+            "--no-relative" | "--no-R" => relative = false,
+            "--relative" => relative = true,
             o if o.starts_with("--chmod=") => {}
+            o if o.starts_with("--files-from=") => files_from = Some(o[13..].to_string()),
+            "--files-from" => {
+                files_from = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow!("rsync: --files-from needs a file"))?
+                        .clone(),
+                )
+            }
             o if o.starts_with("--exclude=") => excludes.push(Exclude::new(&o[10..])),
             "--exclude" => excludes.push(Exclude::new(
                 it.next()
@@ -80,7 +101,7 @@ pub fn rsync(args: Vec<String>) -> Result<u8> {
             }
             o if o.starts_with("--") => bail!("rsync: option {o} is not supported"),
             o if o.len() > 1 && o.starts_with('-') => {
-                if let Some(c) = o[1..].chars().find(|c| !"avqrltp8goD".contains(*c)) {
+                if let Some(c) = o[1..].chars().find(|c| !"avqrltp8goDL".contains(*c)) {
                     bail!("rsync: option -{c} is not supported");
                 }
             }
@@ -90,6 +111,32 @@ pub fn rsync(args: Vec<String>) -> Result<u8> {
     let [src, dest] = paths.as_slice() else {
         bail!("rsync: expected SRC DEST");
     };
+    if let Some(list) = files_from {
+        let text = std::fs::read_to_string(&list).with_context(|| format!("reading {list}"))?;
+        for line in text.lines().map(str::trim_end) {
+            if line.is_empty() || line.starts_with(['#', ';']) {
+                continue;
+            }
+            let from = listed_path(src, line);
+            if excluded(&excludes, &from, true) {
+                continue;
+            }
+            let to = if relative {
+                Path::new(dest).join(line.trim_start_matches(['/', '\\']))
+            } else {
+                Path::new(dest).join(
+                    from.file_name()
+                        .ok_or_else(|| anyhow!("rsync: bad path {line:?} in {list}"))?,
+                )
+            };
+            if from.is_dir() {
+                copy_tree_excluding(&from, &to, &excludes, false)?;
+            } else {
+                copy_file(&from, &to)?;
+            }
+        }
+        return Ok(0);
+    }
     // Without a trailing slash, rsync copies the directory itself into DEST.
     let src_path = Path::new(src.trim_end_matches(['/', '\\']));
     let dest = if src.ends_with(['/', '\\']) || !src_path.is_dir() {
@@ -108,6 +155,33 @@ pub fn rsync(args: Vec<String>) -> Result<u8> {
     Ok(0)
 }
 
+/// A path from a `--files-from` list: relative to SRC. On Windows, script
+/// phases run in Git's bash, which lists `/c/dir/file` for `C:\dir\file`
+/// and hands a SRC of `/` over as Git's own directory, so a path that starts
+/// with a drive written that way is taken as that drive's path.
+fn listed_path(src: &str, line: &str) -> PathBuf {
+    if cfg!(windows) {
+        if let Some(p) = msys_drive_path(line) {
+            return p;
+        }
+    }
+    Path::new(src).join(line.trim_start_matches(['/', '\\']))
+}
+
+/// `/c/dir/file` as `C:/dir/file`; None for any other path.
+fn msys_drive_path(p: &str) -> Option<PathBuf> {
+    let b = p.as_bytes();
+    let drive = b.get(1).filter(|c| c.is_ascii_alphabetic())?;
+    if b[0] != b'/' || !matches!(b.get(2), Some(b'/') | None) {
+        return None;
+    }
+    Some(PathBuf::from(format!(
+        "{}:/{}",
+        (*drive as char).to_ascii_uppercase(),
+        p.get(3..).unwrap_or("")
+    )))
+}
+
 /// An rsync exclude pattern: a file or directory name.
 struct Exclude {
     name: String,
@@ -117,6 +191,19 @@ struct Exclude {
 
 impl Exclude {
     fn new(pat: &str) -> Self {
+        // `*/NAME/*`, everything inside a NAME directory anywhere: skipping
+        // the directory itself skips it all.
+        if let Some(name) = pat
+            .strip_prefix("*/")
+            .and_then(|p| p.strip_suffix("/*"))
+            .filter(|n| !n.contains('/'))
+        {
+            return Exclude {
+                name: name.to_string(),
+                top_only: false,
+                dir_only: true,
+            };
+        }
         let top_only = pat.starts_with('/');
         let dir_only = pat.ends_with('/');
         let name = pat
@@ -271,5 +358,67 @@ mod tests {
         assert!(d.join("out2/App.framework/App").is_file());
         assert!(!d.join("out2/example").exists());
         assert!(rsync(argv(&["rsync", "-az", &src, &s("out3")])).is_err());
+    }
+    #[test]
+    fn rsync_takes_cocoapods_resources_options() {
+        // Pods-*-resources.sh: rsync -avr --copy-links --no-relative
+        //   --exclude '*/.svn/*' --files-from="$RESOURCES_TO_COPY" / DEST
+        let d = tmp("rsync-pods");
+        std::fs::create_dir_all(d.join("p/A.bundle/.svn")).unwrap();
+        std::fs::create_dir_all(d.join("p/A.bundle/sub")).unwrap();
+        std::fs::write(d.join("p/A.bundle/sub/f.png"), "png").unwrap();
+        std::fs::write(d.join("p/A.bundle/.svn/entries"), "x").unwrap();
+        std::fs::create_dir_all(d.join("q")).unwrap();
+        std::fs::write(d.join("q/b.storyboardc"), "sb").unwrap();
+        let s = |p: &str| d.join(p).to_string_lossy().into_owned();
+        let list = d.join("list");
+        std::fs::write(
+            &list,
+            format!("{}\n\n{}\n", s("p/A.bundle"), s("q/b.storyboardc")),
+        )
+        .unwrap();
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let args = ["rsync", "-avr", "--copy-links", "--no-relative"];
+        let files_from = format!("--files-from={}", list.display());
+        rsync(argv(
+            &[
+                &args[..],
+                &["--exclude", "*/.svn/*", &files_from, root, &s("out")],
+            ]
+            .concat(),
+        ))
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.join("out/A.bundle/sub/f.png")).unwrap(),
+            "png"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("out/b.storyboardc")).unwrap(),
+            "sb"
+        );
+        assert!(!d.join("out/A.bundle/.svn").exists());
+        // Without --no-relative, each path keeps its directories under DEST.
+        let rel = d.join("rel");
+        std::fs::write(&rel, "q/b.storyboardc\n").unwrap();
+        let files_from = format!("--files-from={}", rel.display());
+        rsync(argv(&[
+            "rsync",
+            "-a",
+            "-L",
+            &files_from,
+            &s(""),
+            &s("out2"),
+        ]))
+        .unwrap();
+        assert!(d.join("out2/q/b.storyboardc").is_file());
+    }
+
+    #[test]
+    fn msys_drive_paths() {
+        assert_eq!(msys_drive_path("/c/dev/x"), Some(PathBuf::from("C:/dev/x")));
+        assert_eq!(msys_drive_path("/d"), Some(PathBuf::from("D:/")));
+        assert_eq!(msys_drive_path("/usr/lib"), None);
+        assert_eq!(msys_drive_path("c/dev"), None);
+        assert_eq!(listed_path("/", "a/b"), Path::new("/").join("a/b"));
     }
 }
