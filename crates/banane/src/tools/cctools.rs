@@ -16,6 +16,12 @@ pub const NAMES: &[(&str, &str)] = &[
     ("lipo", "llvm-lipo"),
 ];
 
+/// Options of Apple's `strip` that llvm-strip doesn't take and that change
+/// nothing in what LLVM's linkers write. Swift Build strips embedded
+/// frameworks with `strip -D -S -no_atom_info`; there is no atom info
+/// section to remove.
+const STRIP_IGNORED: &[&str] = &["-no_atom_info", "-no_code_signature_warning"];
+
 pub fn main(args: Vec<String>) -> Result<u8> {
     let name = args
         .first()
@@ -30,10 +36,14 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     let tool = crate::env::llvm_tool(llvm)
         .or_else(|| by_alias(llvm))
         .ok_or_else(|| anyhow!("{name} needs {llvm} (part of LLVM), which was not found"))?;
+    let rest: Vec<&String> = args[1..]
+        .iter()
+        .filter(|a| !(name == "strip" && STRIP_IGNORED.contains(&a.as_str())))
+        .collect();
     let status = Command::new(&tool)
         // Swift Build on Windows starts tools without a usable stdin.
         .stdin(std::process::Stdio::null())
-        .args(&args[1..])
+        .args(rest)
         .status()
         .with_context(|| format!("running {}", tool.display()))?;
     Ok(crate::tools::exit_code(status))

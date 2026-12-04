@@ -131,7 +131,20 @@ struct PreviewCall {
 }
 
 fn parse_preview(source: &str) -> Result<PreviewCall> {
-    let s = source.trim();
+    let mut s = source.trim();
+    // Attributes written on the macro, such as `@available(iOS 17, *)`.
+    while let Some(attr) = s.strip_prefix('@') {
+        let b = attr.as_bytes();
+        let mut i = 0;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        i = skip_trivia(b, i);
+        if b.get(i) == Some(&b'(') {
+            i = matching(b, i)? + 1;
+        }
+        s = attr[i..].trim_start();
+    }
     let rest = s
         .strip_prefix('#')
         .and_then(|r| r.trim_start().strip_prefix("Preview"))
@@ -315,6 +328,15 @@ nonisolated struct {name}: DeveloperToolsSupport.PreviewRegistry {{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_preview_with_attributes() {
+        let call =
+            parse_preview("@available(iOS 15.0, macOS 12.0, *)\n#Preview {\n    Text(\"Hi\")\n}")
+                .unwrap();
+        assert_eq!(call.args, "");
+        assert!(call.body.contains("Text(\"Hi\")"));
+    }
 
     #[test]
     fn parses_previews() {
