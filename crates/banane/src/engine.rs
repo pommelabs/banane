@@ -127,6 +127,14 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
         // clang, which asserts on module debug info (-gmodules) for the
         // modules a scan builds. Plain debug info is unaffected.
         o.push(("CLANG_ENABLE_MODULE_DEBUGGING".into(), "NO".into()));
+        // Its swift-frontend is an assertions build too, which checks that
+        // every type in debug info can be rebuilt from its mangled name and
+        // aborts when one can't (MarqueeLabel's
+        // `Optional<(anim: CAKeyframeAnimation, duration: CGFloat)>` boxes).
+        // Release toolchains skip that check.
+        if let Some((_, flags)) = o.iter_mut().find(|(k, _)| k == "OTHER_SWIFT_FLAGS") {
+            flags.push_str(" -Xfrontend -disable-round-trip-debug-types");
+        }
     }
     if let Some(swiftc) = &tc.swiftc {
         let rdir = env::swift_resource_dir(swiftc)?;
