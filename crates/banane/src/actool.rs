@@ -6,6 +6,9 @@ use assets_car::{CarBuilder, Idiom, Image, ImageVariant};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod icon;
+mod symbol;
+
 /// What to compile and for which devices.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -58,6 +61,27 @@ pub fn compile(o: &Options) -> Result<Output> {
     let mut icons: Vec<(String, Vec<IconImage>)> = Vec::new();
     let mut colors_found = Vec::new();
     for cat in &o.catalogs {
+        if cat.extension().and_then(|e| e.to_str()) == Some("icon") {
+            // An Icon Composer icon, compiled as an app icon by its name.
+            let name = cat
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let image =
+                icon::render(cat).with_context(|| format!("compiling {}", cat.display()))?;
+            icons.push((
+                name.clone(),
+                vec![IconImage {
+                    idiom: Idiom::Universal,
+                    size: 1024.0,
+                    scale: 1,
+                    image,
+                    file: format!("{name}1024x1024.png"),
+                }],
+            ));
+            continue;
+        }
         walk(cat, "", &mut car, &mut icons, &mut colors_found, &mut out)
             .with_context(|| format!("compiling {}", cat.display()))?;
     }
@@ -489,6 +513,7 @@ fn walk(
                 }
             }
             "appiconset" => icons.push((name, icon_set(&p)?)),
+            "symbolset" => symbol_set(&p, &name, car)?,
             // visionOS app icons; banane builds for iOS, where they don't
             // apply.
             "solidimagestack" => {}
@@ -759,6 +784,34 @@ fn image_set(dir: &Path, name: &str, car: &mut CarBuilder, out: &mut Output) -> 
         car.add_image(name, variants);
         out.images.push(name.to_string());
     }
+    Ok(())
+}
+
+/// A symbol set, stored as raster images at 1x to 3x (see `symbol`).
+fn symbol_set(dir: &Path, name: &str, car: &mut CarBuilder) -> Result<()> {
+    let c = contents(dir)?;
+    let Some(file) = c["symbols"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|e| e["filename"].as_str())
+    else {
+        return Ok(());
+    };
+    let path = dir.join(file);
+    let svg =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let mut variants = Vec::new();
+    for scale in [1u16, 2, 3] {
+        variants.push(ImageVariant {
+            scale,
+            idiom: Idiom::Universal,
+            file_name: file.to_string(),
+            image: symbol::render(&svg, scale as f32)
+                .with_context(|| format!("drawing {}", path.display()))?,
+        });
+    }
+    car.add_image(name, variants);
     Ok(())
 }
 

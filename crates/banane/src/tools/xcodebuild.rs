@@ -1847,7 +1847,13 @@ impl<'a> Builder<'a> {
         let catalogs: Vec<PathBuf> = phase
             .files
             .iter()
-            .filter(|f| f.path.extension().and_then(|e| e.to_str()) == Some("xcassets"))
+            // Icon Composer icons compile with the catalogs.
+            .filter(|f| {
+                matches!(
+                    f.path.extension().and_then(|e| e.to_str()),
+                    Some("xcassets" | "icon")
+                )
+            })
             .map(|f| f.path.clone())
             .collect();
         if !catalogs.is_empty() {
@@ -1856,7 +1862,7 @@ impl<'a> Builder<'a> {
         for f in &phase.files {
             let ext = f.path.extension().and_then(|e| e.to_str()).unwrap_or("");
             match ext {
-                "xcassets" => continue,
+                "xcassets" | "icon" => continue,
                 "storyboard" => {
                     self.compile_storyboard(&f.path, s, app)?;
                     continue;

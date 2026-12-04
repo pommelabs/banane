@@ -1,4 +1,4 @@
-//! `actool`: compiles asset catalogs (`.xcassets`) into `Assets.car`, plus the
+//! `actool`: compiles asset catalogs (`.xcassets`) and Icon Composer icons (`.icon`) into `Assets.car`, plus the
 //! loose app icon files and the partial Info.plist that Xcode merges.
 
 use crate::actool::{compile, Options};
