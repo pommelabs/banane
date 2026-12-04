@@ -38,7 +38,56 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         .args(&rest)
         .status()
         .with_context(|| format!("running {}", real.display()))?;
+    if status.success() {
+        fix_module_maps();
+    }
     Ok(status.code().unwrap_or(1) as u8)
+}
+
+/// The script saw build-setting paths as `/c/...`, and some write them into
+/// files that clang reads: CocoaPods' "Copy generated compatibility header"
+/// phase appends `header "/c/.../Pod-Swift.h"` to a module map, which clang
+/// on Windows can't open. Module maps among the phase's declared outputs get
+/// those paths back as `C:/...`.
+fn fix_module_maps() {
+    let count: usize = std::env::var("SCRIPT_OUTPUT_FILE_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    for i in 0..count {
+        let Ok(path) = std::env::var(format!("SCRIPT_OUTPUT_FILE_{i}")) else {
+            continue;
+        };
+        if !path.ends_with(".modulemap") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let fixed = windows_quoted_paths(&text);
+        if fixed != text {
+            let _ = std::fs::write(&path, fixed);
+        }
+    }
+}
+
+/// `"/c/dir/file"` as `"C:/dir/file"` wherever a quoted string starts with a
+/// drive written the MSYS way.
+fn windows_quoted_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("\"/") {
+        out.push_str(&rest[..i + 1]);
+        rest = &rest[i + 1..];
+        let b = rest.as_bytes();
+        if b.len() > 2 && b[1].is_ascii_alphabetic() && b[2] == b'/' {
+            out.push((b[1] as char).to_ascii_uppercase());
+            out.push(':');
+            rest = &rest[2..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `C:\dir\file` as `/c/dir/file`, for a variable that holds one
@@ -110,7 +159,21 @@ pub fn find() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::unix_path;
+    use super::{unix_path, windows_quoted_paths};
+
+    #[test]
+    fn module_map_paths_become_windows_paths() {
+        assert_eq!(
+            windows_quoted_paths(
+                "module P.Swift {\n  header \"/c/dd/P/Swift Compatibility Header/P-Swift.h\"\n}\n"
+            ),
+            "module P.Swift {\n  header \"C:/dd/P/Swift Compatibility Header/P-Swift.h\"\n}\n"
+        );
+        assert_eq!(
+            windows_quoted_paths("umbrella header \"P-umbrella.h\" \"/usr/x\""),
+            "umbrella header \"P-umbrella.h\" \"/usr/x\""
+        );
+    }
 
     #[test]
     fn paths_become_unix_paths() {
