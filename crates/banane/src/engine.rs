@@ -406,7 +406,17 @@ fn add_platform(platforms: &Path, sdk: &Sdk) -> Result<Vec<PathBuf>> {
     for (src, dest) in &links {
         symlink(src, dest)?;
     }
-    Ok(links.into_iter().map(|(_, dest)| dest).collect())
+    let mut keep: Vec<PathBuf> = links.into_iter().map(|(_, dest)| dest).collect();
+    // Built here once; a build that needs none goes on without it.
+    match env::toolchain().and_then(|tc| crate::stubs::messages_extension_stub(&p, sdk, &tc)) {
+        Ok(stub) => keep.push(stub),
+        Err(e) => {
+            if !p.join("Library").exists() {
+                eprintln!("warning: no iMessage extension stub for {stem}: {e:#}");
+            }
+        }
+    }
+    Ok(keep)
 }
 
 /// What to build.

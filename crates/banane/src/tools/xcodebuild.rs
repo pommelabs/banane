@@ -206,8 +206,14 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         Some(name) => Some(xcodeproj::find_scheme(&project, name)?),
         None => None,
     };
+    // The action that picks a scheme's targets: archive and test build
+    // their own entries.
+    let scheme_action = ["archive", "test", "build-for-testing"]
+        .into_iter()
+        .find(|a| o.actions.iter().any(|x| x == a))
+        .unwrap_or("build");
     let target_names: Vec<String> = if let Some(s) = &scheme {
-        s.targets.clone()
+        s.targets_for(&project, scheme_action)
     } else if o.all_targets {
         project.targets()?.into_iter().map(|t| t.name).collect()
     } else if !o.targets.is_empty() {
