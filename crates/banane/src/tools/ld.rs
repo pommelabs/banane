@@ -63,6 +63,14 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         out.push("-force_load".into());
         out.push(f);
     }
+    if let Some(xcent) = simulator_entitlements(rest) {
+        out.extend([
+            "-sectcreate".into(),
+            "__TEXT".into(),
+            "__entitlements".into(),
+            xcent.to_string_lossy().into_owned(),
+        ]);
+    }
     // The compiler runtime Xcode's clang links into every Apple image
     // (libclang_rt.<os>.a). Linux toolchains don't ship one, so banane
     // builds the part code needs from cerise's libSystem: the checks behind
@@ -321,6 +329,23 @@ fn is_archive(p: &Path) -> bool {
     f.seek(SeekFrom::Start(offset)).is_ok()
         && f.read_exact(&mut slice).is_ok()
         && &slice == b"!<arch>\n"
+}
+
+/// The entitlements to link into this executable, when it's a simulator
+/// app's or extension's: `<BANANE_SIMULATOR_ENTITLEMENTS>/<output name>.xcent`
+/// (see xcodebuild's `simulator_entitlements`). Libraries and bundles get none.
+fn simulator_entitlements(args: &[String]) -> Option<PathBuf> {
+    let dir = std::env::var_os("BANANE_SIMULATOR_ENTITLEMENTS").filter(|d| !d.is_empty())?;
+    if args.iter().any(|a| a == "-dylib" || a == "-bundle") {
+        return None;
+    }
+    let output = args
+        .iter()
+        .position(|a| a == "-o")
+        .and_then(|i| args.get(i + 1))?;
+    let name = Path::new(output).file_name()?.to_str()?;
+    let xcent = Path::new(&dir).join(format!("{name}.xcent"));
+    xcent.is_file().then_some(xcent)
 }
 
 /// The real ld64.lld: from `BANANE_REAL_LD`, which the engine sets, else

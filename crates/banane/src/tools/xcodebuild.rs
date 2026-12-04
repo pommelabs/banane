@@ -352,6 +352,14 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 for name in &target_names {
                     println!("=== BUILD TARGET {name} OF PROJECT {} WITH CONFIGURATION {configuration} ===\n", project.name);
                 }
+                let ents = simulator_entitlements(
+                    &project,
+                    &configuration,
+                    &sdk,
+                    &o,
+                    action,
+                    &PathBuf::from(&objroot).join("banane-entitlements"),
+                )?;
                 let outcome = crate::engine::build(
                     &dir,
                     &tc,
@@ -367,6 +375,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                         overrides: &o.overrides,
                         quiet: o.quiet,
                         continue_after_errors: o.continue_after_errors,
+                        simulator_entitlements: ents.as_deref(),
                     },
                 )?;
                 gaps.extend(engine_gaps(&outcome));
@@ -627,6 +636,7 @@ fn build_package(o: &Opts) -> Result<u8> {
             overrides: &o.overrides,
             quiet: o.quiet,
             continue_after_errors: o.continue_after_errors,
+            simulator_entitlements: None,
         },
     )?;
     let mut gaps = engine_gaps(&outcome);
@@ -2265,6 +2275,36 @@ impl<'a> Builder<'a> {
         ));
         Ok(())
     }
+}
+
+/// For a simulator build that's signed, writes each executable target's
+/// entitlements to `<dir>/<EXECUTABLE_NAME>.xcent`, for banane's linker step
+/// to put in `__TEXT,__entitlements`, as Xcode's simulator builds do.
+/// Returns `dir` when it wrote any.
+fn simulator_entitlements(
+    project: &Project,
+    configuration: &str,
+    sdk: &Sdk,
+    o: &Opts,
+    action: &str,
+    dir: &Path,
+) -> Result<Option<PathBuf>> {
+    let mut wrote = false;
+    for target in project.targets()? {
+        let s = settings_for(project, &target, configuration, sdk, o, action)?;
+        if s.get("PLATFORM_NAME") != "iphonesimulator"
+            || !s.bool("CODE_SIGNING_ALLOWED")
+            || s.get("EXECUTABLE_NAME").is_empty()
+        {
+            continue;
+        }
+        if let Some(xml) = entitlements_xml(&s)? {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join(format!("{}.xcent", s.get("EXECUTABLE_NAME"))), xml)?;
+            wrote = true;
+        }
+    }
+    Ok(wrote.then(|| dir.to_path_buf()))
 }
 
 /// The target's `CODE_SIGN_ENTITLEMENTS` file with build settings expanded,
