@@ -126,7 +126,10 @@ React Native's Swift Package Manager setup (`npx react-native spm`) runs
 `install-tools` also provides `command`, which macOS has as a program and
 React Native's CocoaPods scripts run without a shell (`command -v ccache`),
 and `ditto`, which the pods of Expo's Swift modules run to copy their
-generated `-Swift.h` header and module map.
+generated `-Swift.h` header and module map. To carry a built app to a Mac
+or another machine, `banane ditto -c -k --keepParent App.app App.zip` zips
+it the way macOS's `ditto` does, keeping the execute bit on the app's
+binaries even on Windows, whose file systems have none.
 
 ### CocoaPods, React Native and Expo on Linux
 
