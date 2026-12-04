@@ -18,6 +18,11 @@ fields and views, segmented controls, switches, progress and activity
 indicators, stack, scroll and blur views, table and collection views and
 their cells compile too, for the attributes conformance's corpus covers.
 
+`xcodebuild -create-xcframework` bundles static libraries, dylibs or
+frameworks into an XCFramework, reading each one's platform and
+architectures from its Mach-O load commands, as Godot iOS plugins and other
+binary SDKs are packaged.
+
 Milestone 2 has started: Xcode's SwiftUI app template (conformance's
 `hello-swiftui`) builds with either engine against cerise's SwiftUI SDK.
 banane reads Xcode 16+ synchronized folders, expands `#Preview` with its own
