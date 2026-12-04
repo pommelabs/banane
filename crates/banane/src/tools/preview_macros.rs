@@ -1,5 +1,5 @@
 //! `banane-preview-macros`: a Swift compiler plugin that expands SwiftUI's
-//! `#Preview` macro.
+//! `#Preview` and `@Entry` macros.
 //!
 //! Xcode expands `#Preview` with a plugin of its own. cerise's SwiftUI
 //! declares the macro with `#externalMacro(module: "BananePreviewMacros",
@@ -82,8 +82,15 @@ fn handle(msg: &Value) -> Value {
         };
         return json!({"expandMacroResult": {"expandedSource": source, "diagnostics": diagnostics}});
     }
-    if msg.get("expandAttachedMacro").is_some() {
-        return json!({"expandMacroResult": {"expandedSource": null, "diagnostics": []}});
+    if let Some(m) = msg.get("expandAttachedMacro") {
+        let (source, diagnostics) = match expand_attached(m) {
+            Ok(s) => (Value::String(s), vec![]),
+            Err(e) => (
+                Value::Null,
+                vec![diagnostic(m, &format!("banane can't expand this macro: {e:#}"))],
+            ),
+        };
+        return json!({"expandMacroResult": {"expandedSource": source, "diagnostics": diagnostics}});
     }
     if msg.get("loadPluginLibrary").is_some() {
         return json!({"loadPluginLibraryResult": {"loaded": false, "diagnostics": []}});
@@ -92,7 +99,8 @@ fn handle(msg: &Value) -> Value {
 }
 
 fn diagnostic(m: &Value, message: &str) -> Value {
-    let loc = &m["syntax"]["location"];
+    let syntax = if m.get("syntax").is_some() { &m["syntax"] } else { &m["attributeSyntax"] };
+    let loc = &syntax["location"];
     let file = loc["fileName"].as_str().unwrap_or("");
     let offset = loc["offset"].as_u64().unwrap_or(0);
     json!({
@@ -325,8 +333,164 @@ nonisolated struct {name}: DeveloperToolsSupport.PreviewRegistry {{
     )
 }
 
+/// `@Entry var name: Type = value`, written in an extension of
+/// `EnvironmentValues`, `Transaction`, `ContainerValues` or `FocusedValues`:
+/// a key type for the entry (the peer) and the property's accessors, which
+/// read and write the values through that key.
+fn expand_attached(m: &Value) -> Result<String> {
+    let type_name = m["macro"]["typeName"].as_str().unwrap_or("");
+    if type_name != "EntryMacro" {
+        bail!("unknown macro {type_name}");
+    }
+    let decl = parse_entry(m["declSyntax"]["source"].as_str().unwrap_or(""))?;
+    let key = format!("__Key_{}", decl.name);
+    match m["macroRole"].as_str().unwrap_or("") {
+        "accessor" => Ok(format!(
+            "get {{\n    self[{key}.self]\n}}\nset {{\n    self[{key}.self] = newValue\n}}"
+        )),
+        "peer" => {
+            let context = m["lexicalContext"]
+                .as_array()
+                .and_then(|c| c.first())
+                .and_then(|c| c["source"].as_str())
+                .unwrap_or("");
+            let protocol = entry_key_protocol(context);
+            let value = match (&decl.ty, &decl.value) {
+                (Some(ty), Some(v)) => format!("typealias Value = {ty}\n    static var defaultValue: Value {{ {v} }}"),
+                (Some(ty), None) if ty.ends_with('?') => {
+                    format!("typealias Value = {ty}\n    static var defaultValue: Value {{ nil }}")
+                }
+                (None, Some(v)) => format!("static let defaultValue = {v}"),
+                _ => bail!("an @Entry property needs a default value"),
+            };
+            Ok(format!("private struct {key}: {protocol} {{\n    {value}\n}}"))
+        }
+        role => bail!("@Entry doesn't have a {role} role"),
+    }
+}
+
+/// The key protocol for the type the entry extends.
+fn entry_key_protocol(context: &str) -> &'static str {
+    let extended = context
+        .trim_start()
+        .strip_prefix("extension")
+        .map(|r| r.trim_start())
+        .unwrap_or("");
+    let extended = extended.strip_prefix("SwiftUI.").unwrap_or(extended);
+    let extended = extended.strip_prefix("SwiftUICore.").unwrap_or(extended);
+    if extended.starts_with("Transaction") {
+        "SwiftUI.TransactionKey"
+    } else if extended.starts_with("ContainerValues") {
+        "SwiftUI.ContainerValueKey"
+    } else if extended.starts_with("FocusedValues") {
+        "SwiftUI.FocusedValueKey"
+    } else {
+        "SwiftUI.EnvironmentKey"
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct EntryDecl {
+    name: String,
+    ty: Option<String>,
+    value: Option<String>,
+}
+
+fn parse_entry(source: &str) -> Result<EntryDecl> {
+    let b = source.as_bytes();
+    // Skip attributes and modifiers up to `var`.
+    let mut i = 0;
+    loop {
+        i = skip_trivia(b, i);
+        if b.get(i) == Some(&b'@') {
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                i += 1;
+            }
+            let j = skip_trivia(b, i);
+            if b.get(j) == Some(&b'(') {
+                i = matching(b, j)? + 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        if start == i {
+            bail!("expected `var`");
+        }
+        let word = &source[start..i];
+        let j = skip_trivia(b, i);
+        if b.get(j) == Some(&b'(') {
+            // `private(set)` and the like.
+            i = matching(b, j)? + 1;
+            continue;
+        }
+        if word == "var" {
+            break;
+        }
+        if word == "let" {
+            bail!("@Entry goes on a `var`");
+        }
+    }
+    i = skip_trivia(b, i);
+    let start = i;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'`') {
+        i += 1;
+    }
+    let name = source[start..i].trim_matches('`').to_string();
+    if name.is_empty() {
+        bail!("expected the property's name");
+    }
+    i = skip_trivia(b, i);
+    let mut ty = None;
+    if b.get(i) == Some(&b':') {
+        // The type runs to a top-level `=`, or to the end.
+        let start = i + 1;
+        let mut j = start;
+        let mut depth = 0i32;
+        while j < b.len() {
+            match b[j] {
+                b'(' | b'[' | b'<' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b'>' if j > 0 && b[j - 1] != b'-' => depth -= 1,
+                b'=' if depth == 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        ty = Some(source[start..j].trim().to_string());
+        i = j;
+    }
+    let mut value = None;
+    if b.get(i) == Some(&b'=') {
+        value = Some(source[i + 1..].trim().to_string());
+    }
+    Ok(EntryDecl { name, ty, value })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn entry_declarations() {
+        let d = parse_entry("@Entry var asyncSVGURLSession: URLSession = .shared").unwrap();
+        assert_eq!(d.name, "asyncSVGURLSession");
+        assert_eq!(d.ty.as_deref(), Some("URLSession"));
+        assert_eq!(d.value.as_deref(), Some(".shared"));
+        let d = parse_entry("@Entry public var handler: (Int) -> Void = { _ in }").unwrap();
+        assert_eq!(d.ty.as_deref(), Some("(Int) -> Void"));
+        assert_eq!(d.value.as_deref(), Some("{ _ in }"));
+        let d = parse_entry("@Entry var items: [String: Int]? ").unwrap();
+        assert_eq!(d.ty.as_deref(), Some("[String: Int]?"));
+        assert_eq!(d.value, None);
+        let d = parse_entry("@Entry var count = 3").unwrap();
+        assert_eq!(d.ty, None);
+        assert_eq!(d.value.as_deref(), Some("3"));
+        assert_eq!(entry_key_protocol("extension EnvironmentValues {\n}"), "SwiftUI.EnvironmentKey");
+        assert_eq!(entry_key_protocol("extension Transaction {}"), "SwiftUI.TransactionKey");
+    }
+
     use super::*;
 
     #[test]
