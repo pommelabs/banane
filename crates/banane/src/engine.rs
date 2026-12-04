@@ -152,11 +152,36 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
             }
         }
     }
+    // On a Mac, Swift Build runs the compilers of the toolchain TOOLCHAINS
+    // names, Xcode's by default, not those on PATH. Name the one banane
+    // uses when it is an installed `.xctoolchain` (Xcode's clang with the
+    // Swift toolchain's include directory redefines module SwiftBridging).
+    if cfg!(target_os = "macos") {
+        if let Some(id) = tc.swiftc.as_deref().and_then(xctoolchain_id) {
+            o.push(("TOOLCHAINS".into(), id));
+        }
+    }
     // dSYMs need dsymutil; use it when the toolchain has one.
     if which_in(&tool_path(tc), &exe("dsymutil")).is_none() {
         o.push(("DEBUG_INFORMATION_FORMAT".into(), "dwarf".into()));
     }
     Ok(o)
+}
+
+/// The identifier of the `.xctoolchain` bundle `swiftc` is in
+/// (`<X>.xctoolchain/usr/bin/swiftc`), from its Info.plist.
+fn xctoolchain_id(swiftc: &Path) -> Option<String> {
+    let swiftc = crate::env::canonicalize(swiftc).unwrap_or_else(|_| swiftc.to_path_buf());
+    let bundle = swiftc.ancestors().nth(3)?;
+    if bundle.extension()? != "xctoolchain" {
+        return None;
+    }
+    plist::Value::from_file(bundle.join("Info.plist"))
+        .ok()?
+        .into_dictionary()?
+        .get("CFBundleIdentifier")?
+        .as_string()
+        .map(str::to_owned)
 }
 
 /// Quotes a value for a list-valued build setting, which Swift Build splits
@@ -207,6 +232,9 @@ fn preview_plugin_at(exe: &Path, bin: &Path) -> Result<PathBuf> {
         let _ = std::fs::rename(&p, &old);
         let _ = std::fs::remove_file(&old);
     }
+    // On macOS current_exe() can be the symbolic link banane was run by
+    // (xcodebuild), and link(2) links the symbolic link itself.
+    let exe = &crate::env::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
     if std::fs::hard_link(exe, &p).is_err() {
         std::fs::copy(exe, &p)
             .with_context(|| format!("copying {} to {}", exe.display(), p.display()))?;
@@ -685,5 +713,41 @@ mod tests {
         assert!(std::fs::symlink_metadata(sdks.join("iPhoneOS26.0.sdk")).is_err());
         assert!(!dir.join("Gone.platform").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn finds_the_xctoolchain_identifier() {
+        let d = scratch("xctoolchain");
+        let bin = d.join("swift-6.4.3.xctoolchain/usr/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("swiftc"), "").unwrap();
+        let mut info = plist::Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), "org.swift.643".into());
+        plist::Value::Dictionary(info)
+            .to_file_xml(d.join("swift-6.4.3.xctoolchain/Info.plist"))
+            .unwrap();
+        assert_eq!(
+            xctoolchain_id(&bin.join("swiftc")).as_deref(),
+            Some("org.swift.643")
+        );
+        std::fs::create_dir_all(d.join("usr/bin")).unwrap();
+        assert_eq!(xctoolchain_id(&d.join("usr/bin/swiftc")), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn links_the_plugin_to_the_real_executable() {
+        let d = scratch("plugin");
+        let real = d.join("banane");
+        std::fs::write(&real, "exe").unwrap();
+        std::os::unix::fs::symlink(&real, d.join("xcodebuild")).unwrap();
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let p = preview_plugin_at(&d.join("xcodebuild"), &bin).unwrap();
+        assert!(!std::fs::symlink_metadata(&p)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&p).unwrap(), b"exe");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
