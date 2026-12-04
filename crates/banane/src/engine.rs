@@ -66,6 +66,16 @@ pub fn exe(name: &str) -> String {
 ///   `-fmodule-map-file`, so a bridging header that imports such a module
 ///   (a Swift package's C target, a CocoaPods framework) fails with
 ///   "module … is not defined in any loaded module map file" (VLC).
+/// Fixed overrides that would break a build for the host platform.
+const APPLE_ONLY: &[&str] = &[
+    "ALTERNATE_LINKER",
+    "ALTERNATE_LINKER_PATH",
+    "LIPO",
+    "LIBTOOL",
+    "SWIFT_RESOURCE_DIR",
+    "OTHER_SWIFT_FLAGS",
+];
+
 fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> {
     let mut o = vec![
         ("ALTERNATE_LINKER".into(), "lld".into()),
@@ -477,13 +487,37 @@ fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)
 
     let mut table = serde_json::Map::new();
     for (k, v) in fixed_overrides(&dev, tc)? {
+        // Settings for Apple targets only, so host tools (Swift macros)
+        // build with the host's linker and Swift resources.
+        let k = if APPLE_ONLY.contains(&k.as_str()) {
+            format!("{k}[sdk=iphone*]")
+        } else {
+            k
+        };
         table.insert(k, v.into());
     }
     table.insert("SYMROOT".into(), r.symroot.into());
     table.insert("OBJROOT".into(), r.objroot.into());
-    if let Some(sdk) = r.sdk {
-        table.insert("SDKROOT".into(), sdk.platform.clone().into());
-    }
+    // The SDK goes in the run destination, as Xcode sends it, not in
+    // `SDKROOT`: a command-line `SDKROOT` would also apply to host tools
+    // (Swift macros), which must build for the machine running the build.
+    let destination = r.sdk.map(|sdk| {
+        let arch = r
+            .overrides
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "ARCHS")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "arm64".into());
+        json!({
+            "platform": sdk.platform,
+            "sdk": sdk.platform,
+            "sdkVariant": sdk.platform,
+            "targetArchitecture": arch,
+            "supportedArchitectures": [arch],
+            "disableOnlyActiveArch": true,
+        })
+    });
     for (k, v) in r.overrides {
         table.insert(k.clone(), v.clone().into());
     }
@@ -500,6 +534,7 @@ fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)
             "action": r.action,
             "configurationName": r.configuration,
             "overrides": {"commandLine": {"table": table}},
+            "activeRunDestination": destination,
         },
         "schemeCommand": "launch",
         "showNonLoggedProgress": true,
