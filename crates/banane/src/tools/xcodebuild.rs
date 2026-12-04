@@ -352,6 +352,14 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 for name in &target_names {
                     println!("=== BUILD TARGET {name} OF PROJECT {} WITH CONFIGURATION {configuration} ===\n", project.name);
                 }
+                let ents = simulator_entitlements(
+                    &project,
+                    &configuration,
+                    &sdk,
+                    &o,
+                    action,
+                    &PathBuf::from(&objroot).join("banane-entitlements"),
+                )?;
                 let outcome = crate::engine::build(
                     &dir,
                     &tc,
@@ -367,6 +375,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                         overrides: &o.overrides,
                         quiet: o.quiet,
                         continue_after_errors: o.continue_after_errors,
+                        simulator_entitlements: ents.as_deref(),
                     },
                 )?;
                 gaps.extend(engine_gaps(&outcome));
@@ -627,6 +636,7 @@ fn build_package(o: &Opts) -> Result<u8> {
             overrides: &o.overrides,
             quiet: o.quiet,
             continue_after_errors: o.continue_after_errors,
+            simulator_entitlements: None,
         },
     )?;
     let mut gaps = engine_gaps(&outcome);
@@ -1191,6 +1201,22 @@ impl<'a> Builder<'a> {
         }
 
         let exe = app.join(s.get("EXECUTABLE_NAME"));
+        // In the simulator, entitlements live in the executable's
+        // __TEXT,__entitlements section, not in the signature: the host
+        // refuses to launch an ad hoc signature that claims restricted
+        // entitlements (Xcode writes them to <product>-Simulated.xcent).
+        if s.bool("CODE_SIGNING_ALLOWED") && s.get("PLATFORM_NAME") == "iphonesimulator" {
+            if let Some(xml) = entitlements_xml(s)? {
+                let temp = PathBuf::from(s.get("TARGET_TEMP_DIR"));
+                std::fs::create_dir_all(&temp)?;
+                let xcent = temp.join(format!("{}-Simulated.xcent", s.get("FULL_PRODUCT_NAME")));
+                std::fs::write(&xcent, xml)?;
+                link_extra.push(format!(
+                    "-Wl,-sectcreate,__TEXT,__entitlements,{}",
+                    xcent.display()
+                ));
+            }
+        }
         self.link(s, &objects, &link_extra, uses_cxx, uses_swift, &exe)?;
         self.process_info_plist(s, &app)?;
         std::fs::write(app.join("PkgInfo"), "APPL????")?;
@@ -2220,22 +2246,12 @@ impl<'a> Builder<'a> {
 
     fn codesign(&mut self, s: &Settings, app: &Path) -> Result<()> {
         let identity = s.get("CODE_SIGN_IDENTITY");
-        let ent_file = s.get("CODE_SIGN_ENTITLEMENTS");
-        let entitlements = if ent_file.is_empty() {
+        // Simulator builds carry their entitlements in the executable (see
+        // the link step) and sign ad hoc without any.
+        let entitlements = if s.get("PLATFORM_NAME") == "iphonesimulator" {
             None
         } else {
-            let p = Path::new(&ent_file);
-            let p = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                PathBuf::from(s.get("SRCROOT")).join(p)
-            };
-            let mut v = plist::Value::from_file(&p)
-                .with_context(|| format!("reading entitlements {}", p.display()))?;
-            expand_plist(&mut v, &entitlement_settings(s));
-            let mut buf = Vec::new();
-            v.to_writer_xml(&mut buf)?;
-            Some(String::from_utf8(buf)?)
+            entitlements_xml(s)?
         };
         let identity = if identity.is_empty() {
             "-".to_string()
@@ -2259,6 +2275,57 @@ impl<'a> Builder<'a> {
         ));
         Ok(())
     }
+}
+
+/// For a simulator build that's signed, writes each executable target's
+/// entitlements to `<dir>/<EXECUTABLE_NAME>.xcent`, for banane's linker step
+/// to put in `__TEXT,__entitlements`, as Xcode's simulator builds do.
+/// Returns `dir` when it wrote any.
+fn simulator_entitlements(
+    project: &Project,
+    configuration: &str,
+    sdk: &Sdk,
+    o: &Opts,
+    action: &str,
+    dir: &Path,
+) -> Result<Option<PathBuf>> {
+    let mut wrote = false;
+    for target in project.targets()? {
+        let s = settings_for(project, &target, configuration, sdk, o, action)?;
+        if s.get("PLATFORM_NAME") != "iphonesimulator"
+            || !s.bool("CODE_SIGNING_ALLOWED")
+            || s.get("EXECUTABLE_NAME").is_empty()
+        {
+            continue;
+        }
+        if let Some(xml) = entitlements_xml(&s)? {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join(format!("{}.xcent", s.get("EXECUTABLE_NAME"))), xml)?;
+            wrote = true;
+        }
+    }
+    Ok(wrote.then(|| dir.to_path_buf()))
+}
+
+/// The target's `CODE_SIGN_ENTITLEMENTS` file with build settings expanded,
+/// as XML, or `None` when it has none.
+fn entitlements_xml(s: &Settings) -> Result<Option<String>> {
+    let ent_file = s.get("CODE_SIGN_ENTITLEMENTS");
+    if ent_file.is_empty() {
+        return Ok(None);
+    }
+    let p = Path::new(&ent_file);
+    let p = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        PathBuf::from(s.get("SRCROOT")).join(p)
+    };
+    let mut v = plist::Value::from_file(&p)
+        .with_context(|| format!("reading entitlements {}", p.display()))?;
+    expand_plist(&mut v, &entitlement_settings(s));
+    let mut buf = Vec::new();
+    v.to_writer_xml(&mut buf)?;
+    Ok(Some(String::from_utf8(buf)?))
 }
 
 /// The architecture to build: the first of `ARCHS` (banane builds one at a time).

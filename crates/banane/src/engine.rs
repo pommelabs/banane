@@ -428,6 +428,11 @@ pub struct Request<'a> {
     pub quiet: bool,
     /// Keep building steps that don't depend on a failed one.
     pub continue_after_errors: bool,
+    /// A directory of `<executable>.xcent` files: simulator executables
+    /// whose entitlements banane's linker step puts in
+    /// `__TEXT,__entitlements` (Swift Build runs with code signing off, so
+    /// it doesn't).
+    pub simulator_entitlements: Option<&'a Path>,
 }
 
 /// The result of a build.
@@ -531,6 +536,10 @@ fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)
         .env("XCODE_ONLY_EXTRA_PLATFORM_FOLDERS", "YES")
         .env("BANANE_REAL_LD", &tc.ld.0)
         .env("BANANE_REAL_LD_ARGS", tc.ld.1.join("\u{1f}"))
+        .env(
+            "BANANE_SIMULATOR_ENTITLEMENTS",
+            r.simulator_entitlements.unwrap_or(Path::new("")),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let mut child = cmd
