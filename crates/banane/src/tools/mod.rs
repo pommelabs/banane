@@ -19,6 +19,7 @@ pub mod posix;
 pub mod preview_macros;
 pub mod sh;
 pub mod tar;
+pub mod xcframework;
 pub mod xcode_select;
 pub mod xcodebuild;
 pub mod xcrun;
