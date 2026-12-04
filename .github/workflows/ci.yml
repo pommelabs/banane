@@ -271,7 +271,10 @@ jobs:
           echo "BANANE_HOME=$BANANE_HOME" >> "$GITHUB_ENV"
           target/release/banane install-tools "$BANANE_HOME/bin"
           echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
-          target/release/banane toolchain use /usr/lib/llvm-20
+          # Ahead of /usr/bin's clang 18 on PATH (later GITHUB_PATH entries
+          # come first). A configured toolchain directory would also hide
+          # the runner's swiftc, which banane finds on PATH.
+          echo /usr/lib/llvm-20/bin >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
       - name: Build conformance Godot apps
