@@ -14,6 +14,7 @@ mod ibtool;
 mod rt;
 mod sign;
 mod spm;
+mod stubs;
 mod tools;
 
 use std::path::Path;

@@ -44,6 +44,16 @@ pub fn exe(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// Fixed overrides that would break a build for the host platform.
+const APPLE_ONLY: &[&str] = &[
+    "ALTERNATE_LINKER",
+    "ALTERNATE_LINKER_PATH",
+    "LIPO",
+    "LIBTOOL",
+    "SWIFT_RESOURCE_DIR",
+    "OTHER_SWIFT_FLAGS",
+];
+
 /// Build settings banane always passes to Swift Build.
 ///
 /// Each answers a difference between a Mac with Xcode and banane's setup:
@@ -406,7 +416,17 @@ fn add_platform(platforms: &Path, sdk: &Sdk) -> Result<Vec<PathBuf>> {
     for (src, dest) in &links {
         symlink(src, dest)?;
     }
-    Ok(links.into_iter().map(|(_, dest)| dest).collect())
+    let mut keep: Vec<PathBuf> = links.into_iter().map(|(_, dest)| dest).collect();
+    // Built here once; a build that needs none goes on without it.
+    match env::toolchain().and_then(|tc| crate::stubs::messages_extension_stub(&p, sdk, &tc)) {
+        Ok(stub) => keep.push(stub),
+        Err(e) => {
+            if !p.join("Library").exists() {
+                eprintln!("warning: no iMessage extension stub for {stem}: {e:#}");
+            }
+        }
+    }
+    Ok(keep)
 }
 
 /// What to build.
@@ -467,13 +487,37 @@ fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)
 
     let mut table = serde_json::Map::new();
     for (k, v) in fixed_overrides(&dev, tc)? {
+        // Settings for Apple targets only, so host tools (Swift macros)
+        // build with the host's linker and Swift resources.
+        let k = if APPLE_ONLY.contains(&k.as_str()) {
+            format!("{k}[sdk=iphone*]")
+        } else {
+            k
+        };
         table.insert(k, v.into());
     }
     table.insert("SYMROOT".into(), r.symroot.into());
     table.insert("OBJROOT".into(), r.objroot.into());
-    if let Some(sdk) = r.sdk {
-        table.insert("SDKROOT".into(), sdk.platform.clone().into());
-    }
+    // The SDK goes in the run destination, as Xcode sends it, not in
+    // `SDKROOT`: a command-line `SDKROOT` would also apply to host tools
+    // (Swift macros), which must build for the machine running the build.
+    let destination = r.sdk.map(|sdk| {
+        let arch = r
+            .overrides
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "ARCHS")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "arm64".into());
+        json!({
+            "platform": sdk.platform,
+            "sdk": sdk.platform,
+            "sdkVariant": sdk.platform,
+            "targetArchitecture": arch,
+            "supportedArchitectures": [arch],
+            "disableOnlyActiveArch": true,
+        })
+    });
     for (k, v) in r.overrides {
         table.insert(k.clone(), v.clone().into());
     }
@@ -490,6 +534,7 @@ fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)
             "action": r.action,
             "configurationName": r.configuration,
             "overrides": {"commandLine": {"table": table}},
+            "activeRunDestination": destination,
         },
         "schemeCommand": "launch",
         "showNonLoggedProgress": true,

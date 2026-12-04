@@ -16,6 +16,12 @@ pub const NAMES: &[(&str, &str)] = &[
     ("lipo", "llvm-lipo"),
 ];
 
+/// Options of Apple's `strip` that llvm-strip doesn't take and that change
+/// nothing in what LLVM's linkers write. Swift Build strips embedded
+/// frameworks with `strip -D -S -no_atom_info`; there is no atom info
+/// section to remove.
+const STRIP_IGNORED: &[&str] = &["-no_atom_info", "-no_code_signature_warning"];
+
 pub fn main(args: Vec<String>) -> Result<u8> {
     let name = args
         .first()
@@ -30,13 +36,109 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     let tool = crate::env::llvm_tool(llvm)
         .or_else(|| by_alias(llvm))
         .ok_or_else(|| anyhow!("{name} needs {llvm} (part of LLVM), which was not found"))?;
-    let status = Command::new(&tool)
+    let rest: Vec<&String> = args[1..]
+        .iter()
+        .filter(|a| !(name == "strip" && STRIP_IGNORED.contains(&a.as_str())))
+        .collect();
+    if name == "lipo" {
+        if let Some(code) = lipo_copy(&tool, &rest)? {
+            return Ok(code);
+        }
+    }
+    let out = Command::new(&tool)
         // Swift Build on Windows starts tools without a usable stdin.
         .stdin(std::process::Stdio::null())
-        .args(&args[1..])
-        .status()
+        .args(&rest)
+        .stdout(std::process::Stdio::inherit())
+        .output()
         .with_context(|| format!("running {}", tool.display()))?;
-    Ok(crate::tools::exit_code(status))
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if name == "strip" && !out.status.success() && stderr.contains("unsupported load command") {
+        // Binaries from Xcode 15 and later carry load commands LLVM's
+        // objcopy can't rewrite yet (LC_ATOM_INFO). Stripping only makes
+        // them smaller, so they are copied as they are.
+        if let (Some(input), Some(output)) = (strip_input(&rest), flag_value(&rest, "-o")) {
+            eprintln!("warning: {name}: not stripping {input}: {}", stderr.trim());
+            if input != output {
+                std::fs::copy(input, output)
+                    .with_context(|| format!("copying {input} to {output}"))?;
+            }
+            return Ok(0);
+        }
+    }
+    eprint!("{stderr}");
+    Ok(crate::tools::exit_code(out.status))
+}
+
+fn flag_value<'a>(args: &[&'a String], flag: &str) -> Option<&'a str> {
+    let i = args.iter().position(|a| *a == flag)?;
+    args.get(i + 1).map(|s| s.as_str())
+}
+
+/// The file a `strip` command line strips: its one operand that isn't an
+/// option or an option's value.
+fn strip_input<'a>(args: &[&'a String]) -> Option<&'a str> {
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-o" || a == "-s" || a == "-R" {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            files.push(a);
+        }
+        i += 1;
+    }
+    match files.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// Apple's lipo copies a thin file that already is what was asked for:
+/// `lipo in -output out` with no operation, or `-extract`/`-thin` of the
+/// file's only architecture. Swift Build copies stub executables that way.
+/// llvm-lipo refuses both. Returns None when the command is for llvm-lipo.
+fn lipo_copy(tool: &Path, args: &[&String]) -> Result<Option<u8>> {
+    let Some(output) = flag_value(args, "-output") else {
+        return Ok(None);
+    };
+    let mut wanted: Vec<&str> = Vec::new();
+    let mut inputs: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-output" => i += 1,
+            "-extract" | "-thin" => {
+                if let Some(a) = args.get(i + 1) {
+                    wanted.push(a);
+                }
+                i += 1;
+            }
+            a if a.starts_with('-') => return Ok(None),
+            a => inputs.push(a),
+        }
+        i += 1;
+    }
+    let [input] = inputs.as_slice() else {
+        return Ok(None);
+    };
+    let archs = Command::new(tool)
+        .args(["-archs", input])
+        .output()
+        .with_context(|| format!("running {}", tool.display()))?;
+    let have: Vec<String> = String::from_utf8_lossy(&archs.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let thin = archs.status.success() && have.len() == 1;
+    if !thin || !wanted.iter().all(|w| have.iter().any(|h| h == w)) {
+        return Ok(None);
+    }
+    std::fs::copy(input, output).with_context(|| format!("copying {input} to {output}"))?;
+    Ok(Some(0))
 }
 
 /// LLVM tools that are another tool run under a different name. LLVM for

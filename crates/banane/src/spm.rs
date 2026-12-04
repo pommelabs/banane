@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use xcodeproj::packages::{PackageRef, PackageSource, Requirement};
+use xcodeproj::packages::{PackageRef, PackageSource, Requirement, TREE_PACKAGE};
 use xcodeproj::pif::Packages;
 use xcodeproj::Project;
 
@@ -31,7 +31,9 @@ pub fn resolve(
 ) -> Result<Packages> {
     let mut refs: Vec<PackageRef> = Vec::new();
     let mut products: Vec<(String, String)> = Vec::new();
+    let mut tree: HashSet<String> = HashSet::new();
     for p in projects {
+        tree.extend(p.tree_packages().into_iter().map(|r| r.identity));
         for r in p.package_references()? {
             if !refs.iter().any(|x| x.identity == r.identity) {
                 refs.push(r);
@@ -68,7 +70,7 @@ pub fn resolve(
         std::fs::copy(&root_resolved, resolved_file)?;
     }
 
-    from_pif(pif, &root)
+    from_pif(pif, &root, &tree)
 }
 
 /// Resolves the package at `package` with the toolchain's `swift build`
@@ -147,8 +149,10 @@ pub fn scheme_target(pif: &[Value], package: &Path, scheme: &str) -> Result<Stri
 }
 
 /// Keeps the dependency packages' projects and targets, and maps their
-/// products to GUIDs.
-fn from_pif(pif: Vec<Value>, root: &Path) -> Result<Packages> {
+/// products to GUIDs. Products are also mapped under [`TREE_PACKAGE`], for
+/// projects that use them without naming a package, preferring the `tree`
+/// packages (local packages in a project's file tree).
+fn from_pif(pif: Vec<Value>, root: &Path, tree: &HashSet<String>) -> Result<Packages> {
     let root = crate::env::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut dropped: HashSet<String> = HashSet::new();
     let mut owner: std::collections::HashMap<String, String> = Default::default();
@@ -175,6 +179,7 @@ fn from_pif(pif: Vec<Value>, root: &Path) -> Result<Packages> {
         }
     }
     let mut packages = Packages::default();
+    let mut from_tree: HashSet<String> = HashSet::new();
     for o in pif {
         let sig = o["signature"].as_str().unwrap_or("").to_string();
         if o["type"] == "workspace" || dropped.contains(&sig) {
@@ -186,10 +191,20 @@ fn from_pif(pif: Vec<Value>, root: &Path) -> Result<Packages> {
             if let (Some(product), Some(identity)) =
                 (name.strip_suffix("-product"), owner.get(&sig))
             {
-                packages.products.insert(
-                    (identity.clone(), product.to_string()),
-                    c["guid"].as_str().unwrap_or("").to_string(),
-                );
+                let guid = c["guid"].as_str().unwrap_or("").to_string();
+                // Like Xcode, a product that names no package is looked up
+                // in the whole package graph, the file tree's packages first.
+                let key = (TREE_PACKAGE.to_string(), product.to_string());
+                if tree.contains(identity) {
+                    if from_tree.insert(product.to_string()) {
+                        packages.products.insert(key, guid.clone());
+                    }
+                } else if !from_tree.contains(product) {
+                    packages.products.entry(key).or_insert_with(|| guid.clone());
+                }
+                packages
+                    .products
+                    .insert((identity.clone(), product.to_string()), guid);
             }
         }
         packages.objects.push(o);
@@ -230,8 +245,11 @@ fn manifest(refs: &[PackageRef], products: &[(String, String)]) -> String {
             }
         })
         .collect();
+    // Products of local packages in the file tree name no package; the
+    // package's own dependency is enough for SwiftPM to plan them.
     let products: Vec<String> = products
         .iter()
+        .filter(|(pkg, _)| pkg != TREE_PACKAGE)
         .map(|(pkg, name)| format!(".product(name: {}, package: {})", quote(name), quote(pkg)))
         .collect();
     format!(
@@ -294,7 +312,7 @@ mod tests {
                 "projectName": "Aggregate", "projectDirectory": "/b", "targets": ["T3"]}}),
             json!({"type": "target", "signature": "T3", "contents": {"type": "aggregate", "name": "All"}}),
         ];
-        let p = from_pif(pif, &root).unwrap();
+        let p = from_pif(pif, &root, &HashSet::new()).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         let sigs: Vec<&str> = p
             .objects

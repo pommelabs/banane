@@ -6,6 +6,10 @@ use crate::Project;
 use anyhow::{anyhow, bail, Result};
 use std::path::PathBuf;
 
+/// The package identity of products that come from a local package in the
+/// project's file tree, whichever one it is ([`Project::tree_packages`]).
+pub const TREE_PACKAGE: &str = "";
+
 /// Which versions of a remote package a project accepts.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Requirement {
@@ -47,13 +51,60 @@ pub fn identity(location: &str) -> String {
 }
 
 impl Project {
-    /// The packages the project refers to, in the project's order.
+    /// The packages the project refers to, in the project's order, then
+    /// the local packages in its file tree.
     pub fn package_references(&self) -> Result<Vec<PackageRef>> {
-        let mut out = Vec::new();
+        let mut out: Vec<PackageRef> = Vec::new();
         for id in crate::pif::strs(self.root_obj()?.get("packageReferences")) {
             out.push(self.package_reference(&id)?);
         }
+        for r in self.tree_packages() {
+            if !out.iter().any(|x| x.identity == r.identity) {
+                out.push(r);
+            }
+        }
         Ok(out)
+    }
+
+    /// Local packages added to the project by dragging their folder into the
+    /// file tree, as Xcode allows: a file reference to a directory holding a
+    /// `Package.swift`, with no package reference. Their products are used
+    /// through `XCSwiftPackageProductDependency` objects with no `package`.
+    pub fn tree_packages(&self) -> Vec<PackageRef> {
+        let mut ids: Vec<&String> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.get_str("isa") == Some("PBXFileReference"))
+            .filter(|(_, o)| {
+                let t = o
+                    .get_str("lastKnownFileType")
+                    .or_else(|| o.get_str("explicitFileType"))
+                    .unwrap_or("");
+                t == "wrapper" || t.starts_with("folder")
+            })
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        let mut out: Vec<PackageRef> = Vec::new();
+        for id in ids {
+            let Ok((path, tree)) = self.file_path(id) else {
+                continue;
+            };
+            if !matches!(tree.as_str(), "<group>" | "SOURCE_ROOT" | "<absolute>")
+                || !path.join("Package.swift").is_file()
+            {
+                continue;
+            }
+            let path = crate::pif::canonicalize(&path).unwrap_or(path);
+            let r = PackageRef {
+                identity: identity(&path.to_string_lossy()),
+                source: PackageSource::Local { path },
+            };
+            if !out.iter().any(|x| x.identity == r.identity) {
+                out.push(r);
+            }
+        }
+        out
     }
 
     pub(crate) fn package_reference(&self, id: &str) -> Result<PackageRef> {
@@ -106,7 +157,8 @@ impl Project {
     }
 
     /// The `(package identity, product name)` of an
-    /// `XCSwiftPackageProductDependency`.
+    /// `XCSwiftPackageProductDependency`. A product of a local package in the
+    /// file tree has no package; its identity is [`TREE_PACKAGE`].
     pub(crate) fn package_product(&self, id: &str) -> Result<(String, String)> {
         let o = self.obj(id)?;
         let product = o
@@ -117,7 +169,7 @@ impl Project {
         let package = match o.get_str("package") {
             Some(p) => self.package_reference(p)?.identity,
             // No package: a local package dragged into the project tree.
-            None => bail!("package product {product} has no package reference"),
+            None => TREE_PACKAGE.to_string(),
         };
         Ok((package, product.to_string()))
     }

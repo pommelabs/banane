@@ -430,10 +430,58 @@ pub struct Scheme {
     pub name: String,
     /// Target names to build, from `BuildableReference BlueprintName`.
     pub targets: Vec<String>,
+    /// The build action's entries, for choosing targets per action.
+    pub entries: Vec<SchemeEntry>,
     /// The archive action's build configuration, if set.
     pub archive_configuration: Option<String>,
     /// The launch action's build configuration, if set.
     pub launch_configuration: Option<String>,
+}
+
+/// A scheme's `BuildActionEntry`: a target and the actions it is built for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemeEntry {
+    pub target: String,
+    /// `ReferencedContainer`, e.g. `container:App.xcodeproj` or, for a
+    /// local package's target, `container:../Package`.
+    pub container: String,
+    pub for_running: bool,
+    pub for_testing: bool,
+    pub for_archiving: bool,
+}
+
+impl Scheme {
+    /// The targets of `project` that an action (`build`, `archive`, `test`,
+    /// ...) builds, as Xcode picks them from the build action's entries:
+    /// those marked for running when building, for archiving when
+    /// archiving, and for testing when testing. Entries for other
+    /// containers, such as a local package's targets, are left out; they
+    /// are built as dependencies.
+    pub fn targets_for(&self, project: &Project, action: &str) -> Vec<String> {
+        let file = project
+            .path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut out: Vec<String> = Vec::new();
+        for e in &self.entries {
+            let in_project = match e.container.strip_prefix("container:") {
+                Some(c) => Path::new(c)
+                    .file_name()
+                    .is_some_and(|f| f.to_string_lossy() == file),
+                None => true,
+            };
+            let wanted = match action {
+                "archive" => e.for_archiving,
+                "test" | "build-for-testing" => e.for_testing,
+                _ => e.for_running,
+            };
+            if in_project && wanted && !out.contains(&e.target) {
+                out.push(e.target.clone());
+            }
+        }
+        out
+    }
 }
 
 /// Finds a scheme by name in `<xcodeproj>/xcshareddata/xcschemes`, falling back
@@ -451,6 +499,20 @@ pub fn find_scheme(project: &Project, name: &str) -> Result<Scheme> {
         .with_context(|| format!("no shared scheme or target named {name}"))?;
     Ok(Scheme {
         name: name.into(),
+        entries: vec![SchemeEntry {
+            target: target.name.clone(),
+            container: format!(
+                "container:{}",
+                project
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            ),
+            for_running: true,
+            for_testing: true,
+            for_archiving: true,
+        }],
         targets: vec![target.name],
         archive_configuration: None,
         launch_configuration: None,
@@ -506,12 +568,26 @@ fn parse_scheme(name: &str, xml: &str) -> Scheme {
         (Some(a), Some(b)) if a < b => &xml[a..b],
         _ => "",
     };
-    for chunk in build_section.split("<BuildableReference").skip(1) {
-        let tag = chunk.split('>').next().unwrap_or("");
+    let mut entries = Vec::new();
+    for entry in build_section.split("<BuildActionEntry").skip(1) {
+        let entry_tag = entry.split('>').next().unwrap_or("");
+        // Xcode's default for a missing flag is YES.
+        let flag = |k: &str| xml_attr(entry_tag, k).is_none_or(|v| v != "NO");
+        let Some(r) = entry.split("<BuildableReference").nth(1) else {
+            continue;
+        };
+        let tag = r.split('>').next().unwrap_or("");
         if let Some(t) = xml_attr(tag, "BlueprintName") {
             if !targets.contains(&t) {
-                targets.push(t);
+                targets.push(t.clone());
             }
+            entries.push(SchemeEntry {
+                target: t,
+                container: xml_attr(tag, "ReferencedContainer").unwrap_or_default(),
+                for_running: flag("buildForRunning"),
+                for_testing: flag("buildForTesting"),
+                for_archiving: flag("buildForArchiving"),
+            });
         }
     }
     let action_config = |action: &str| {
@@ -525,6 +601,7 @@ fn parse_scheme(name: &str, xml: &str) -> Scheme {
     Scheme {
         name: name.into(),
         targets,
+        entries,
         archive_configuration: action_config("ArchiveAction"),
         launch_configuration: action_config("LaunchAction"),
     }
@@ -558,6 +635,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn picks_scheme_targets_per_action() {
+        let xml = r#"<Scheme><BuildAction><BuildActionEntries>
+            <BuildActionEntry buildForTesting = "YES" buildForRunning = "YES" buildForArchiving = "YES">
+            <BuildableReference BlueprintName = "Client" ReferencedContainer = "container:Client.xcodeproj"></BuildableReference></BuildActionEntry>
+            <BuildActionEntry buildForTesting = "YES" buildForRunning = "NO" buildForArchiving = "NO">
+            <BuildableReference BlueprintName = "Common" ReferencedContainer = "container:../BrowserKit"></BuildableReference></BuildActionEntry>
+            <BuildActionEntry buildForTesting = "YES" buildForRunning = "NO" buildForArchiving = "NO">
+            <BuildableReference BlueprintName = "ClientTests" ReferencedContainer = "container:Client.xcodeproj"></BuildableReference></BuildActionEntry>
+            </BuildActionEntries></BuildAction></Scheme>"#;
+        let s = parse_scheme("Fennec", xml);
+        let dir = std::env::temp_dir().join(format!("banane-scheme-{}", std::process::id()));
+        let project = Project {
+            path: dir.join("Client.xcodeproj"),
+            dir: dir.clone(),
+            name: "Client".into(),
+            objects: Default::default(),
+            root: String::new(),
+            parents: Default::default(),
+        };
+        assert_eq!(s.targets_for(&project, "archive"), ["Client"]);
+        assert_eq!(s.targets_for(&project, "build"), ["Client"]);
+        assert_eq!(s.targets_for(&project, "test"), ["Client", "ClientTests"]);
+    }
+
+    #[test]
     fn parses_scheme() {
         let xml = r#"<Scheme><BuildAction
       parallelizeBuildables = "YES"><BuildActionEntries><BuildActionEntry>
@@ -566,6 +668,7 @@ mod tests {
             <LaunchAction buildConfiguration = "Debug"></LaunchAction><ArchiveAction buildConfiguration = "Release" revealArchiveInOrganizer = "YES"></ArchiveAction></Scheme>"#;
         let s = parse_scheme("Hello", xml);
         assert_eq!(s.targets, vec!["Hello"]);
+        assert!(s.entries[0].for_archiving && s.entries[0].for_running);
         assert_eq!(s.archive_configuration.as_deref(), Some("Release"));
         assert_eq!(s.launch_configuration.as_deref(), Some("Debug"));
     }
