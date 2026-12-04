@@ -294,9 +294,9 @@ fn symlink(src: &Path, dest: &Path) -> Result<()> {
 
 /// Lays out `BANANE_HOME/developer` like Xcode's developer directory:
 /// `Platforms/<Platform>.platform/{Info.plist, Developer/SDKs/<SDK>.sdk}` for
-/// each registered cerise SDK, and `usr/bin` with banane's tools and the
-/// linker. Returns the developer directory.
-fn prepare_developer_dir() -> Result<PathBuf> {
+/// `sdks`, one per platform as in one Xcode, and `usr/bin` with banane's
+/// tools and the linker. Returns the developer directory.
+fn prepare_developer_dir(sdks: &[Sdk]) -> Result<PathBuf> {
     let dev = developer_dir();
     let bin = dev.join("usr/bin");
     std::fs::create_dir_all(&bin)?;
@@ -329,8 +329,8 @@ fn prepare_developer_dir() -> Result<PathBuf> {
     // SDKs that are no longer registered are removed.
     let platforms = dev.join("Platforms");
     let mut keep: HashSet<PathBuf> = HashSet::new();
-    for sdk in env::installed_sdks() {
-        keep.extend(add_platform(&platforms, &sdk)?);
+    for sdk in sdks {
+        keep.extend(add_platform(&platforms, sdk)?);
     }
     remove_unkept(&platforms, &keep, 0);
     Ok(dev)
@@ -455,7 +455,17 @@ pub fn build(dir: &Path, tc: &Toolchain, r: &Request) -> Result<Outcome> {
 }
 
 fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)> {
-    let dev = prepare_developer_dir()?;
+    // The platforms hold the SDKs at the version of the SDK the command
+    // line chose, else at the selected version, as that version's Xcode
+    // would.
+    let mut sdks = env::platform_sdks()?;
+    if let Some(chosen) = r.sdk {
+        sdks = env::installed_sdks()
+            .into_iter()
+            .filter(|s| s.version == chosen.version)
+            .collect();
+    }
+    let dev = prepare_developer_dir(&sdks)?;
     std::fs::create_dir_all(r.derived_data)?;
     let pif_path = r.derived_data.join("banane.pif.json");
     std::fs::write(&pif_path, serde_json::to_vec(r.pif)?)?;

@@ -57,6 +57,25 @@ banane sdk add /path/to/cerise/sdk/iPhoneSimulator.sdk   # for simulator builds
 banane doctor
 ```
 
+### iOS SDK versions
+
+On a Mac, the Xcode you build with decides which iOS SDK `iphoneos` means,
+and that SDK version is stamped on the app (`LC_BUILD_VERSION`, `DTSDKName`).
+iOS keeps some old behaviour for apps built with an older SDK: an app built
+with the iOS 26 SDK may skip scenes, one built with the iOS 27 SDK may not.
+cerise can be written as the previous SDK version too
+(`scripts/make-sdk-version.py 26.4 DIR`). Register both, then choose:
+
+```sh
+banane sdk add /path/to/cerise-26.4/sdk/iPhoneOS.sdk
+banane sdk add /path/to/cerise-26.4/sdk/iPhoneSimulator.sdk
+banane sdk use 26.4          # or BANANE_SDK_VERSION=26.4 for one build
+banane sdk use latest        # back to the newest registered
+```
+
+`-sdk iphoneos26.4` picks a version for one build as well. `banane sdk list`
+marks the SDKs that `iphoneos` and `iphonesimulator` mean.
+
 banane needs `clang` and `ld64.lld` (from LLVM's lld) on `PATH`, or a
 toolchain directory set with `banane toolchain use DIR`. A pinned toolchain
 download is planned.

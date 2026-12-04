@@ -8,6 +8,9 @@
 //!   as Expo's do) still reach the same SDKs and toolchain.
 //! - `DEVELOPER_DIR` is honoured for `xcode-select -p`, as on a Mac.
 //! - `SDKROOT` may be set to an SDK path or name and overrides the config.
+//! - `BANANE_SDK_VERSION` (or `banane sdk use VERSION`, kept in the config)
+//!   picks the SDK version that `iphoneos` and `iphonesimulator` mean, as
+//!   choosing an Xcode does on a Mac. By default it is the newest registered.
 //! - `BANANE_TOOLCHAIN` may point at a toolchain directory (with `bin/clang`
 //!   and `bin/ld64.lld`). Otherwise the config's toolchain, then `PATH`, is used.
 
@@ -174,8 +177,55 @@ fn is_apple_sdk_ref(v: &str) -> bool {
     Sdk::load(p).is_ok_and(|s| APPLE.iter().any(|a| s.platform.starts_with(a)))
 }
 
+/// The SDK version chosen with `BANANE_SDK_VERSION` or `banane sdk use`,
+/// if any: what a platform name without a version resolves to.
+pub fn selected_sdk_version() -> Option<String> {
+    std::env::var("BANANE_SDK_VERSION")
+        .ok()
+        .or_else(|| {
+            load_config()
+                .get("sdk_version")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|v| !v.is_empty())
+}
+
+/// The SDK a platform name without a version (`iphoneos`) means: the one
+/// at the `selected` version, else the newest.
+fn platform_sdk<'a>(
+    sdks: &'a [Sdk],
+    platform: &str,
+    selected: Option<&str>,
+) -> Result<Option<&'a Sdk>> {
+    let mut matches: Vec<&Sdk> = sdks.iter().filter(|s| s.platform == platform).collect();
+    if let Some(v) = selected {
+        matches.retain(|s| s.version == v);
+        if matches.is_empty() {
+            bail!("no {platform} SDK at version {v} (the selected SDK version) is registered. Write one with cerise's scripts/make-sdk-version.py and register it with `banane sdk add`.");
+        }
+    }
+    Ok(matches.into_iter().max_by_key(|s| version_key(&s.version)))
+}
+
+/// The SDKs that platform names without a version mean, one per platform.
+pub fn platform_sdks() -> Result<Vec<Sdk>> {
+    let sdks = installed_sdks();
+    let mut platforms: Vec<&str> = sdks.iter().map(|s| s.platform.as_str()).collect();
+    platforms.sort();
+    platforms.dedup();
+    let selected = selected_sdk_version();
+    let mut out = Vec::new();
+    for p in platforms {
+        out.extend(platform_sdk(&sdks, p, selected.as_deref())?.cloned());
+    }
+    Ok(out)
+}
+
 /// Resolves an SDK by name (`iphoneos`, `iphoneos26.0`) or path.
-/// With no name, uses `SDKROOT` if set, else `iphoneos`.
+/// With no name, uses `SDKROOT` if set, else `iphoneos`. A platform name
+/// means the SDK at the selected version (see [`selected_sdk_version`]),
+/// else the newest.
 pub fn find_sdk(name: Option<&str>) -> Result<Sdk> {
     // Swift for Windows sets SDKROOT to its Windows SDK for every program, so
     // only an Apple SDK (or an SDK name) there counts.
@@ -191,13 +241,11 @@ pub fn find_sdk(name: Option<&str>) -> Result<Sdk> {
         return Sdk::load(as_path);
     }
     let sdks = installed_sdks();
-    let mut matches: Vec<Sdk> = sdks
-        .into_iter()
-        .filter(|s| s.canonical_name == name || s.platform == name)
-        .collect();
-    // Newest first.
-    matches.sort_by_key(|s| std::cmp::Reverse(version_key(&s.version)));
-    matches.into_iter().next().ok_or_else(|| {
+    let found = match sdks.iter().find(|s| s.canonical_name == name) {
+        Some(s) => Some(s),
+        None => platform_sdk(&sdks, &name, selected_sdk_version().as_deref())?,
+    };
+    found.cloned().ok_or_else(|| {
         anyhow!("SDK \"{name}\" cannot be located. Install cerise and register it with `banane sdk add <path-to-iPhoneOS.sdk>`.")
     })
 }
@@ -496,7 +544,37 @@ mod windows_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::is_apple_sdk_ref;
+    use super::{is_apple_sdk_ref, platform_sdk, Sdk};
+    use std::path::PathBuf;
+
+    fn sdk(platform: &str, version: &str) -> Sdk {
+        Sdk {
+            path: PathBuf::from(format!("/sdks/{version}/{platform}")),
+            platform: platform.into(),
+            version: version.into(),
+            canonical_name: format!("{platform}{version}"),
+            display_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_platform_name_means_the_selected_sdk_version_else_the_newest() {
+        let sdks = [
+            sdk("iphoneos", "27.2"),
+            sdk("iphoneos", "26.4"),
+            sdk("iphonesimulator", "26.4"),
+        ];
+        let version = |p, sel| {
+            platform_sdk(&sdks, p, sel)
+                .unwrap()
+                .map(|s| s.version.as_str())
+        };
+        assert_eq!(version("iphoneos", None), Some("27.2"));
+        assert_eq!(version("iphoneos", Some("26.4")), Some("26.4"));
+        assert_eq!(version("iphonesimulator", None), Some("26.4"));
+        assert_eq!(version("appletvos", None), None);
+        assert!(platform_sdk(&sdks, "iphoneos", Some("25.0")).is_err());
+    }
 
     #[test]
     fn sdkroot_ignores_non_apple_sdks() {

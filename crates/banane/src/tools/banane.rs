@@ -13,6 +13,9 @@ Usage:
                                  (default: BANANE_HOME/bin). Put DIR on your PATH.
   banane sdk add PATH            Register an SDK (a cerise iPhoneOS.sdk directory)
   banane sdk list                List registered SDKs
+  banane sdk use VERSION|latest  Build with the SDKs at VERSION (such as 26.4) when a
+                                 project names only a platform (iphoneos), as choosing
+                                 an Xcode does. BANANE_SDK_VERSION overrides it.
   banane toolchain use DIR       Use the clang/ld64.lld in DIR/bin instead of PATH
   banane toolchain use-swift DIR Use the Swift toolchain in DIR (its root or usr/)
   banane toolchain use-swift-build DIR
@@ -31,7 +34,8 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         Some("sdk") => match rest.as_slice() {
             ["add", path] => sdk_add(Path::new(path)),
             ["list"] | [] => sdk_list(),
-            _ => bail!("usage: banane sdk add PATH | banane sdk list"),
+            ["use", version] => sdk_use(version),
+            _ => bail!("usage: banane sdk add PATH | banane sdk list | banane sdk use VERSION"),
         },
         Some("toolchain") => match rest.as_slice() {
             ["use", dir] => {
@@ -141,14 +145,33 @@ fn sdk_add(path: &Path) -> Result<u8> {
     Ok(0)
 }
 
+fn sdk_use(version: &str) -> Result<u8> {
+    let mut cfg = env::load_config();
+    let obj = cfg
+        .as_object_mut()
+        .context("config.json is not an object")?;
+    if version == "latest" {
+        obj.remove("sdk_version");
+    } else {
+        if !env::installed_sdks().iter().any(|s| s.version == version) {
+            bail!("no SDK at version {version} is registered; see `banane sdk list`");
+        }
+        obj.insert("sdk_version".into(), json!(version));
+    }
+    env::save_config(&cfg)?;
+    sdk_list()
+}
+
 fn sdk_list() -> Result<u8> {
     let sdks = env::installed_sdks();
     if sdks.is_empty() {
         println!("No SDKs registered. Use `banane sdk add <path-to-iPhoneOS.sdk>`.");
     }
+    let selected: Vec<PathBuf> = env::platform_sdks()?.into_iter().map(|s| s.path).collect();
     for s in sdks {
         println!(
-            "{:<24} {:<16} {}",
+            "{} {:<24} {:<16} {}",
+            if selected.contains(&s.path) { "*" } else { " " },
             s.display_name,
             s.canonical_name,
             s.path.display()
