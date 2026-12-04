@@ -51,6 +51,10 @@ jobs:
           echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+          # The previous iOS SDK too, for apps that declare it (app.json "sdk").
+          python3 cerise/scripts/make-sdk-version.py 26.4 cerise/build/cerise-26.4
+          target/release/banane sdk add cerise/build/cerise-26.4/sdk/iPhoneOS.sdk
+          target/release/banane sdk add cerise/build/cerise-26.4/sdk/iPhoneSimulator.sdk
           swiftc=$(find "$LOCALAPPDATA/Programs/Swift" "/c/Program Files/Swift" "/c/Library" -name swiftc.exe 2>/dev/null | head -n 1 || true)
           echo "swiftc: $swiftc"; ls "$LOCALAPPDATA/Programs/Swift/Platforms"/*/ || true
           target/release/banane toolchain use-swift "$(dirname "$(dirname "$swiftc")")"
@@ -235,6 +239,10 @@ jobs:
           echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+          # The previous iOS SDK too, for apps that declare it (app.json "sdk").
+          python3 cerise/scripts/make-sdk-version.py 26.4 cerise/build/cerise-26.4
+          target/release/banane sdk add cerise/build/cerise-26.4/sdk/iPhoneOS.sdk
+          target/release/banane sdk add cerise/build/cerise-26.4/sdk/iPhoneSimulator.sdk
           target/release/banane toolchain use-swift "$(dirname "$(dirname "$(command -v swiftc)")")"
           target/release/banane toolchain use-swift-build swift-build/.build/release
           # clang and lld from LLVM for Windows: the Swift toolchain's
