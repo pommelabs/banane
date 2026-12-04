@@ -1062,8 +1062,10 @@ impl Builder<'_, '_, '_> {
                 vc.attribute("customModule"),
                 vc.attribute("customModuleProvider"),
             ) {
+                // "Inherit Module From Target": the module the nib is built
+                // for, whatever module IB recorded when the class was set.
+                (_, Some("target")) if !module.is_empty() => format!("{module}.{c}"),
                 (Some(m), _) => format!("{m}.{c}"),
-                (None, Some("target")) if !module.is_empty() => format!("{module}.{c}"),
                 _ => c.to_string(),
             },
             None => "UIViewController".to_string(),
@@ -2560,8 +2562,10 @@ fn runtime_class_name(class: &str, n: Node, target_module: &str) -> String {
         n.attribute("customModule"),
         n.attribute("customModuleProvider"),
     ) {
+        // "Inherit Module From Target": the module the nib is built for,
+        // whatever module IB recorded when the class was set.
+        (_, Some("target")) if !target_module.is_empty() => target_module,
         (Some(m), _) => m,
-        (None, Some("target")) if !target_module.is_empty() => target_module,
         _ => return class.to_string(),
     };
     format!("_TtC{}{}{}{}", module.len(), module, class.len(), class)
@@ -3933,6 +3937,30 @@ mod tests {
     </tableViewCell>
   </objects>
 </document>"#;
+
+    #[test]
+    fn target_module_wins_over_the_recorded_one() {
+        // IB records the module the class was in when it was set
+        // (customModule), but "Inherit Module From Target" means the
+        // module the nib is built for.
+        let xml = XIB.replace(
+            r#"customClass="Cell" customModuleProvider"#,
+            r#"customClass="Cell" customModule="Old_Name" customModuleProvider"#,
+        );
+        let a = Archive::parse(&compile_xib(&xml, "App").unwrap()).unwrap();
+        let cell = a
+            .objects
+            .iter()
+            .find(|o| o.get("UIOriginalClassName").is_some())
+            .unwrap();
+        let Some(Value::Object(name)) = cell.get("UIClassName") else {
+            panic!("no class name")
+        };
+        assert_eq!(
+            a.objects[name.0 as usize].get("NS.bytes"),
+            Some(&Value::Data(b"_TtC3App4Cell".to_vec()))
+        );
+    }
 
     #[test]
     fn compiles_a_xib_cell() {
