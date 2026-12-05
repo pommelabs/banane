@@ -54,6 +54,12 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         }
         if a.ends_with(".o") && is_archive(Path::new(a)) {
             force.push(a.clone());
+        } else if is_missing_profile_runtime(a) {
+            // clang adds its coverage runtime for -fprofile-instr-generate,
+            // and Linux toolchains don't ship the Apple one. It only
+            // supplies symbols instrumented objects ask for, so leaving it
+            // out changes nothing unless the code was instrumented; then
+            // the link reports the missing __llvm_profile symbols.
         } else {
             out.push(a.clone());
         }
@@ -80,13 +86,69 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             out.push(rt.to_string_lossy().into_owned());
         }
     }
-    let status = Command::new(&ld)
+    let mut run = link(&ld, &out)?;
+    // Apple's ld64 also searches the libraries that linked libraries depend
+    // on, when they live in a public place such as /usr/lib, and adds any it
+    // takes symbols from to the image. That is how a Swift-only target
+    // links a static library that holds C++: libswiftCore depends on
+    // libc++, so ld64 finds operator delete there. ld64.lld doesn't, and
+    // SDK stubs don't list dependencies, so when the link leaves symbols
+    // undefined, banane links again with libc++ added and keeps that result
+    // if it left fewer undefined. libc++ is linked only when the link
+    // needs it, as with ld64.
+    if run.code != 0 && !out.iter().any(|a| a == "-lc++") {
+        let before = undefined_count(&run.stderr);
+        if before > 0 {
+            let mut with = out.clone();
+            with.push("-lc++".into());
+            let again = link(&ld, &with)?;
+            if again.code == 0 || undefined_count(&again.stderr) < before {
+                run = again;
+            }
+        }
+    }
+    use std::io::Write;
+    std::io::stdout().write_all(&run.stdout)?;
+    std::io::stderr().write_all(&run.stderr)?;
+    Ok(run.code)
+}
+
+struct Linked {
+    code: u8,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn link(ld: &Path, args: &[String]) -> Result<Linked> {
+    let out = Command::new(ld)
         // Swift Build on Windows starts tools without a usable stdin.
         .stdin(std::process::Stdio::null())
-        .args(&out)
-        .status()
+        .args(args)
+        .output()
         .with_context(|| format!("running {}", ld.display()))?;
-    Ok(status.code().unwrap_or(1) as u8)
+    Ok(Linked {
+        code: out.status.code().unwrap_or(1) as u8,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}
+
+/// How many `undefined symbol` errors ld64.lld reported.
+fn undefined_count(stderr: &[u8]) -> usize {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter(|l| l.contains("error: undefined symbol: "))
+        .count()
+}
+
+/// Whether `arg` is clang's coverage runtime (libclang_rt.profile_<os>.a)
+/// and the toolchain doesn't have it.
+fn is_missing_profile_runtime(arg: &str) -> bool {
+    let p = Path::new(arg);
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("libclang_rt.profile_") && n.ends_with(".a"))
+        && !p.exists()
 }
 
 /// The `-o` path, with `/` separators on Windows. ld64.lld names the ad hoc
@@ -372,6 +434,27 @@ fn real_linker() -> Result<(PathBuf, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_undefined_symbols() {
+        let err = b"ld64.lld: error: undefined symbol: operator delete(void*)\n>>> referenced by a.o\nld64.lld: error: undefined symbol: _foo\nld64.lld: warning: x\n";
+        assert_eq!(undefined_count(err), 2);
+        assert_eq!(undefined_count(b""), 0);
+    }
+
+    #[test]
+    fn skips_only_a_missing_profile_runtime() {
+        assert!(is_missing_profile_runtime(
+            "/nowhere/lib/clang/21/lib/darwin/libclang_rt.profile_ios.a"
+        ));
+        assert!(!is_missing_profile_runtime("/nowhere/libfoo.a"));
+        let dir = std::env::temp_dir().join(format!("banane-ld-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = dir.join("libclang_rt.profile_ios.a");
+        std::fs::write(&rt, b"!<arch>\n").unwrap();
+        assert!(!is_missing_profile_runtime(rt.to_str().unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn fat(slice: &[u8]) -> Vec<u8> {
         let mut v = Vec::new();
