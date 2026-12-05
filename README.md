@@ -5,7 +5,8 @@ drop-in `xcodebuild`, `xcrun`, `xcode-select`, `plutil`, `codesign`,
 `actool` and `ibtool` commands that build iOS apps against [cerise](https://github.com/pommelabs/cerise),
 Pomme Labs' clean-room iOS SDK, using LLVM's clang and lld.
 
-See [docs/design.md](docs/design.md) for the design.
+See [docs/design.md](docs/design.md) for the design, and
+[docs/adr/](docs/adr/README.md) for the decisions behind it.
 
 ## Status
 
