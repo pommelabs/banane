@@ -15,6 +15,7 @@ pub mod ibtool;
 pub mod intentbuilderc;
 pub mod ld;
 pub mod libtool;
+pub mod plistbuddy;
 pub mod plutil;
 pub mod posix;
 pub mod preview_macros;
@@ -34,6 +35,7 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("xcrun", xcrun::main),
     ("xcode-select", xcode_select::main),
     ("plutil", plutil::main),
+    ("PlistBuddy", plistbuddy::main),
     ("codesign", codesign::main),
     ("actool", actool::main),
     ("ibtool", ibtool::main),

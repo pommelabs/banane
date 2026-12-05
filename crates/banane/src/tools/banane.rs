@@ -21,7 +21,7 @@ Usage:
   banane doctor                  Check the setup
   banane TOOL [ARGS...]          Run a tool directly, e.g. `banane xcodebuild -list`
 
-Tools: xcodebuild, xcrun, xcode-select, plutil, codesign
+Tools: xcodebuild, xcrun, xcode-select, plutil, PlistBuddy, codesign
 ";
 
 pub fn main(args: Vec<String>) -> Result<u8> {
@@ -102,6 +102,13 @@ fn install_tools(dir: Option<PathBuf>) -> Result<u8> {
         println!("{}", dest.display());
     }
     println!("\nAdd {} to your PATH to use these tools.", dir.display());
+    // Script phases call PlistBuddy by its macOS path, not from PATH.
+    if cfg!(unix) && !Path::new("/usr/libexec/PlistBuddy").exists() {
+        println!(
+            "Scripts that run /usr/libexec/PlistBuddy also need:\n  sudo ln -s {} /usr/libexec/PlistBuddy",
+            exe.display()
+        );
+    }
     Ok(0)
 }
 
