@@ -1797,6 +1797,10 @@ impl<'a> Builder<'a> {
                     == "YES",
                 skip: accent.into_iter().collect(),
                 frameworks: s.list("ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOL_FRAMEWORKS"),
+                back_deploy: crate::actool::needs_back_deployment(
+                    &o.platform,
+                    &o.deployment_target,
+                ),
             },
         );
         let derived = PathBuf::from(s.get("DERIVED_FILE_DIR"));
