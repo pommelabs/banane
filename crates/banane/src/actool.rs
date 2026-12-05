@@ -153,6 +153,27 @@ pub struct SymbolOptions {
     /// `ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOL_FRAMEWORKS`: which of
     /// AppKit, UIKit and SwiftUI get extensions. Empty means all three.
     pub frameworks: Vec<String>,
+    /// The deployment target is older than the OS that brought
+    /// DeveloperToolsSupport's `ColorResource` and `ImageResource` (iOS 17,
+    /// macOS 14): the file then declares its own, as Xcode's does.
+    pub back_deploy: bool,
+}
+
+/// Whether a deployment target on `platform` predates DeveloperToolsSupport's
+/// resource types.
+pub fn needs_back_deployment(platform: &str, deployment_target: &str) -> bool {
+    let major: u32 = deployment_target
+        .split('.')
+        .next()
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(u32::MAX);
+    let first = match platform {
+        p if p.starts_with("macos") || p.starts_with("macosx") => 14,
+        p if p.starts_with("watch") => 10,
+        p if p.starts_with("xr") => 1,
+        _ => 17,
+    };
+    major < first
 }
 
 impl SymbolOptions {
@@ -304,22 +325,43 @@ fn thinnable_platform(guard: &str, attrs: &str, ty: &str, res: &str, unless: &st
 pub fn swift_symbols(out: &Output, o: &SymbolOptions) -> String {
     let colors = swift_identifiers(&out.colors, &o.skip);
     let images = swift_identifiers(&out.images, &o.skip);
+    // Back-deployed files name the file's own resource types, unqualified,
+    // and make every member as old as the platform API it wraps.
+    let (prefix, available, appkit_attrs, uikit_attrs, swiftui_available) = if o.back_deploy {
+        (
+            "",
+            "@available(iOS 11.0, macOS 10.13, tvOS 11.0, *)",
+            "@available(macOS 10.13, *)\n@available(macCatalyst, unavailable)",
+            "@available(iOS 11.0, tvOS 11.0, *)\n@available(watchOS, unavailable)",
+            "@available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)",
+        )
+    } else {
+        (
+            "DeveloperToolsSupport.",
+            AVAILABLE,
+            "@available(macOS 14.0, *)\n@available(macCatalyst, unavailable)",
+            "@available(iOS 17.0, tvOS 17.0, *)\n@available(watchOS, unavailable)",
+            AVAILABLE,
+        )
+    };
     let mut s = String::from(
         "import Foundation\n#if canImport(AppKit)\nimport AppKit\n#endif\n#if canImport(UIKit)\nimport UIKit\n#endif\n#if canImport(SwiftUI)\nimport SwiftUI\n#endif\n#if canImport(DeveloperToolsSupport)\nimport DeveloperToolsSupport\n#endif\n\n#if SWIFT_PACKAGE\nprivate let resourceBundle = Foundation.Bundle.module\n#else\nprivate class ResourceBundleClass {}\nprivate let resourceBundle = Foundation.Bundle(for: ResourceBundleClass.self)\n#endif\n",
     );
     let resource = |kind: &'static str, ty: &'static str| {
         move |id: &str, name: &str| {
             format!(
-                "    /// The \"{name}\" asset catalog {kind} resource.\n    static let {id} = DeveloperToolsSupport.{ty}(name: \"{name}\", bundle: resourceBundle)\n"
+                "    /// The \"{name}\" asset catalog {kind} resource.\n    static let {id} = {prefix}{ty}(name: \"{name}\", bundle: resourceBundle)\n"
             )
         }
     };
+    let color_ty = format!("{prefix}ColorResource");
+    let image_ty = format!("{prefix}ImageResource");
     s += "\n// MARK: - Color Symbols -\n\n";
     if !colors.is_empty() {
         s += &symbol_extension(
             None,
-            AVAILABLE,
-            "DeveloperToolsSupport.ColorResource",
+            available,
+            &color_ty,
             &colors,
             resource("color", "ColorResource"),
         );
@@ -329,19 +371,20 @@ pub fn swift_symbols(out: &Output, o: &SymbolOptions) -> String {
     if !images.is_empty() {
         s += &symbol_extension(
             None,
-            AVAILABLE,
-            "DeveloperToolsSupport.ImageResource",
+            available,
+            &image_ty,
             &images,
             resource("image", "ImageResource"),
         );
         s += "\n";
     }
     if !o.extensions {
+        if o.back_deploy {
+            s += &back_deployment_support(o);
+        }
         return s;
     }
     let (appkit, uikit, swiftui) = (o.wants("AppKit"), o.wants("UIKit"), o.wants("SwiftUI"));
-    let appkit_attrs = "@available(macOS 14.0, *)\n@available(macCatalyst, unavailable)";
-    let uikit_attrs = "@available(iOS 17.0, tvOS 17.0, *)\n@available(watchOS, unavailable)";
     let swiftui_color = |id: &str, name: &str| {
         format!(
             "    /// The \"{name}\" asset catalog color.\n    static var {id}: SwiftUI.Color {{ .init(.{id}) }}\n"
@@ -378,10 +421,16 @@ pub fn swift_symbols(out: &Output, o: &SymbolOptions) -> String {
         }
         if swiftui {
             blocks.push(swiftui_group(
-                symbol_extension(None, AVAILABLE, "SwiftUI.Color", &colors, swiftui_color),
                 symbol_extension(
                     None,
-                    AVAILABLE,
+                    swiftui_available,
+                    "SwiftUI.Color",
+                    &colors,
+                    swiftui_color,
+                ),
+                symbol_extension(
+                    None,
+                    swiftui_available,
                     "SwiftUI.ShapeStyle where Self == SwiftUI.Color",
                     &colors,
                     swiftui_color,
@@ -412,6 +461,12 @@ pub fn swift_symbols(out: &Output, o: &SymbolOptions) -> String {
         }
     }
     section(&mut s, "Image Symbol Extensions", blocks);
+    if o.back_deploy {
+        // Thinning needs DeveloperToolsSupport's types; back-deployed
+        // files carry their own resource types instead.
+        s += &back_deployment_support(o);
+        return s;
+    }
     let swiftui_thinnable = |ty: &str| {
         format!(
             "{AVAILABLE}\nextension {ty} {{\n\n    private init?(thinnableResource: DeveloperToolsSupport.ColorResource?) {{\n        if let resource = thinnableResource {{\n            self.init(resource)\n        }} else {{\n            return nil\n        }}\n    }}\n\n}}\n"
@@ -449,6 +504,27 @@ pub fn swift_symbols(out: &Output, o: &SymbolOptions) -> String {
         }
     }
     section(&mut s, "Thinnable Asset Support", blocks);
+    s
+}
+
+/// The resource types and initialisers a back-deployed symbol file declares
+/// for itself, in place of DeveloperToolsSupport's.
+fn back_deployment_support(o: &SymbolOptions) -> String {
+    let mut s = String::from("// MARK: - Backwards Deployment Support -\n\n");
+    for (kind, ty) in [("color", "ColorResource"), ("image", "ImageResource")] {
+        s += &format!(
+            "/// An asset catalog {kind} resource.\nstruct {ty}: Swift.Hashable, Swift.Sendable {{\n\n    /// An asset catalog {kind} resource name.\n    fileprivate let name: Swift.String\n\n    /// An asset catalog {kind} resource bundle.\n    fileprivate let bundle: Foundation.Bundle\n\n    /// Initialize a `{ty}` with `name` and `bundle`.\n    init(name: Swift.String, bundle: Foundation.Bundle) {{\n        self.name = name\n        self.bundle = bundle\n    }}\n\n}}\n\n"
+        );
+    }
+    if !o.extensions || o.wants("AppKit") {
+        s += "#if canImport(AppKit)\n@available(macOS 10.13, *)\n@available(macCatalyst, unavailable)\nextension AppKit.NSColor {\n\n    /// Initialize a `NSColor` with a color resource.\n    convenience init(resource: ColorResource) {\n        self.init(named: NSColor.Name(resource.name), bundle: resource.bundle)!\n    }\n\n}\n\n@available(macOS 10.7, *)\n@available(macCatalyst, unavailable)\nextension AppKit.NSImage {\n\n    /// Initialize a `NSImage` with an image resource.\n    convenience init(resource: ImageResource) {\n        let image = resource.bundle.image(forResource: NSImage.Name(resource.name))!\n        self.init(size: image.size)\n        self.addRepresentations(image.representations)\n    }\n\n}\n#endif\n\n";
+    }
+    if !o.extensions || o.wants("UIKit") {
+        s += "#if canImport(UIKit)\n@available(iOS 11.0, tvOS 11.0, *)\n@available(watchOS, unavailable)\nextension UIKit.UIColor {\n\n    /// Initialize a `UIColor` with a color resource.\n    convenience init(resource: ColorResource) {\n#if !os(watchOS)\n        self.init(named: resource.name, in: resource.bundle, compatibleWith: nil)!\n#else\n        self.init()\n#endif\n    }\n\n}\n\n@available(iOS 11.0, tvOS 11.0, *)\n@available(watchOS, unavailable)\nextension UIKit.UIImage {\n\n    /// Initialize a `UIImage` with an image resource.\n    convenience init(resource: ImageResource) {\n#if !os(watchOS)\n        self.init(named: resource.name, in: resource.bundle, compatibleWith: nil)!\n#else\n        self.init()\n#endif\n    }\n\n}\n#endif\n\n";
+    }
+    if !o.extensions || o.wants("SwiftUI") {
+        s += "#if canImport(SwiftUI)\n@available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)\nextension SwiftUI.Color {\n\n    /// Initialize a `Color` with a color resource.\n    init(_ resource: ColorResource) {\n        self.init(resource.name, bundle: resource.bundle)\n    }\n\n}\n\n@available(iOS 13.0, macOS 10.15, tvOS 13.0, watchOS 6.0, *)\nextension SwiftUI.Image {\n\n    /// Initialize an `Image` with an image resource.\n    init(_ resource: ImageResource) {\n        self.init(resource.name, bundle: resource.bundle)\n    }\n\n}\n#endif\n";
+    }
     s
 }
 
@@ -513,6 +589,15 @@ fn walk(
                 }
             }
             "appiconset" => icons.push((name, icon_set(&p)?)),
+            // An iMessage app icon. Its Messages slots are wider than
+            // tall; the square ones (Settings, App Store) make the bundle's
+            // icon like an app icon set's.
+            "stickersiconset" => {
+                let mut images = icon_set(&p)?;
+                images.retain(|i| i.image.width == i.image.height);
+                icons.push((name, images));
+            }
+            "stickerpack" => sticker_pack(&p, &name, car, out)?,
             "symbolset" => symbol_set(&p, &name, car)?,
             // visionOS app icons; banane builds for iOS, where they don't
             // apply.
@@ -783,6 +868,50 @@ fn image_set(dir: &Path, name: &str, car: &mut CarBuilder, out: &mut Output) -> 
     if !variants.is_empty() {
         car.add_image(name, variants);
         out.images.push(name.to_string());
+    }
+    Ok(())
+}
+
+/// A sticker pack: each `.sticker` is stored as a 1x image named
+/// `<pack>/<sticker>`. Animated stickers (`.stickersequence`) are not
+/// supported yet.
+fn sticker_pack(dir: &Path, name: &str, car: &mut CarBuilder, out: &mut Output) -> Result<()> {
+    let c = contents(dir)?;
+    for e in c["stickers"].as_array().into_iter().flatten() {
+        let Some(sticker) = e["filename"].as_str() else {
+            continue;
+        };
+        let sdir = dir.join(sticker);
+        let Some((stem, ext)) = sticker.rsplit_once('.') else {
+            continue;
+        };
+        if ext != "sticker" {
+            out.unsupported.push((
+                format!("asset type .{ext}"),
+                format!(
+                    "{} (.{ext} assets are not supported by banane yet)",
+                    sdir.display()
+                ),
+            ));
+            continue;
+        }
+        let Some(file) = contents(&sdir)?["properties"]["filename"]
+            .as_str()
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let image_name = format!("{name}/{stem}");
+        car.add_image(
+            &image_name,
+            vec![ImageVariant {
+                scale: 1,
+                idiom: Idiom::Universal,
+                file_name: file.clone(),
+                image: load_image(&sdir.join(&file))?,
+            }],
+        );
+        out.images.push(image_name);
     }
     Ok(())
 }
@@ -1097,6 +1226,7 @@ mod tests {
                 extensions: true,
                 skip: vec!["AccentColor".into()],
                 frameworks: Vec::new(),
+                back_deploy: false,
             },
         );
         assert!(!all.contains("accentColor"));
@@ -1116,11 +1246,46 @@ mod tests {
                 extensions: true,
                 skip: Vec::new(),
                 frameworks: vec!["SwiftUI".into()],
+                back_deploy: false,
             },
         );
         assert!(swiftui_only.contains("static var brand: SwiftUI.Color"));
         assert!(!swiftui_only.contains("UIKit.UIColor {"));
         assert!(!swiftui_only.contains("AppKit.NSImage {"));
+    }
+
+    #[test]
+    fn back_deployed_asset_symbols_declare_their_own_types() {
+        assert!(needs_back_deployment("iphoneos", "15.0"));
+        assert!(!needs_back_deployment("iphoneos", "17.0"));
+        assert!(!needs_back_deployment("iphonesimulator", "18.2"));
+        assert!(needs_back_deployment("macosx", "13.5"));
+        let out = Output {
+            colors: vec!["Brand".into()],
+            images: vec!["faviconFox".into()],
+            ..Default::default()
+        };
+        let all = swift_symbols(
+            &out,
+            &SymbolOptions {
+                extensions: true,
+                skip: Vec::new(),
+                frameworks: Vec::new(),
+                back_deploy: true,
+            },
+        );
+        for text in [
+            "@available(iOS 11.0, macOS 10.13, tvOS 11.0, *)\nextension ImageResource {",
+            "static let faviconFox = ImageResource(name: \"faviconFox\", bundle: resourceBundle)",
+            "struct ImageResource: Swift.Hashable, Swift.Sendable {",
+            "struct ColorResource: Swift.Hashable, Swift.Sendable {",
+            "@available(iOS 11.0, tvOS 11.0, *)\n@available(watchOS, unavailable)\nextension UIKit.UIImage {",
+            "convenience init(resource: ImageResource) {",
+        ] {
+            assert!(all.contains(text), "{text}");
+        }
+        assert!(!all.contains("DeveloperToolsSupport.ImageResource("));
+        assert!(!all.contains("thinnableResource"));
     }
 
     #[test]
@@ -1172,6 +1337,54 @@ mod tests {
             assets_car::Car::parse(&std::fs::read(dir.join("out/Assets.car")).unwrap()).unwrap();
         let names: Vec<&str> = car.facets.iter().map(|f| f.0.as_str()).collect();
         assert_eq!(names, vec!["Accent", "Dot"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compiles_a_sticker_catalog() {
+        let dir = std::env::temp_dir().join(format!("banane-stickers-{}", std::process::id()));
+        let cat = dir.join("Stickers.xcstickers");
+        let sticker = cat.join("Pack.stickerpack/1.sticker");
+        std::fs::create_dir_all(&sticker).unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
+            .save(sticker.join("1.png"))
+            .unwrap();
+        std::fs::write(
+            sticker.join("Contents.json"),
+            r#"{"properties":{"filename":"1.png"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cat.join("Pack.stickerpack/Contents.json"),
+            r#"{"stickers":[{"filename":"1.sticker"}]}"#,
+        )
+        .unwrap();
+        let icon = cat.join("Icon.stickersiconset");
+        std::fs::create_dir_all(&icon).unwrap();
+        image::RgbaImage::from_pixel(58, 58, image::Rgba([1, 2, 3, 255]))
+            .save(icon.join("s.png"))
+            .unwrap();
+        image::RgbaImage::from_pixel(120, 90, image::Rgba([1, 2, 3, 255]))
+            .save(icon.join("m.png"))
+            .unwrap();
+        std::fs::write(
+            icon.join("Contents.json"),
+            r#"{"images":[{"filename":"s.png","idiom":"iphone","scale":"2x","size":"29x29"},{"filename":"m.png","idiom":"iphone","scale":"2x","size":"60x45"}]}"#,
+        )
+        .unwrap();
+        let out = compile(&Options {
+            catalogs: vec![cat],
+            output_dir: dir.join("out"),
+            platform: "iphoneos".into(),
+            deployment_target: "15.0".into(),
+            app_icon: Some("Icon".into()),
+            accent_color: None,
+            widget_background_color: None,
+            target_devices: vec!["iphone".into()],
+        })
+        .unwrap();
+        assert!(out.unsupported.is_empty(), "{:?}", out.unsupported);
+        assert_eq!(out.images, vec!["Pack/1".to_string()]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

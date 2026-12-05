@@ -33,6 +33,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--generate-objc-asset-symbols",
     "--generate-asset-symbol-index",
     "--sticker-pack-identifier-prefix",
+    "--stickers-icon-role",
     "--leaderboard-identifier-prefix",
     "--leaderboard-set-identifier-prefix",
     "--launch-image",
@@ -125,6 +126,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                     extensions: symbol_extensions,
                     skip: o.accent_color.iter().cloned().collect(),
                     frameworks: symbol_frameworks,
+                    back_deploy: crate::actool::needs_back_deployment(
+                        &o.platform,
+                        &o.deployment_target,
+                    ),
                 },
             ),
         ),

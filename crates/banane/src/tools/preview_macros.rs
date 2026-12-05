@@ -122,9 +122,13 @@ fn diagnostic(m: &Value, message: &str) -> Value {
 
 fn expand_freestanding(m: &Value) -> Result<String> {
     let type_name = m["macro"]["typeName"].as_str().unwrap_or("");
-    if type_name != "PreviewMacro" {
-        bail!("unknown macro {type_name}");
-    }
+    // UIKit declares `#Preview` for closures that return a view controller
+    // or a view; their body is not a SwiftUI view builder.
+    let swiftui = match type_name {
+        "PreviewMacro" => true,
+        "UIKitPreviewMacro" => false,
+        _ => bail!("unknown macro {type_name}"),
+    };
     let discriminator = m["discriminator"].as_str().unwrap_or("");
     let syntax = &m["syntax"];
     let source = syntax["source"].as_str().unwrap_or("");
@@ -133,7 +137,14 @@ fn expand_freestanding(m: &Value) -> Result<String> {
     let line = loc["line"].as_u64().unwrap_or(0);
     let column = loc["column"].as_u64().unwrap_or(0);
     let call = parse_preview(source)?;
-    Ok(expansion(discriminator, file_id, line, column, &call))
+    Ok(expansion(
+        discriminator,
+        file_id,
+        line,
+        column,
+        &call,
+        swiftui,
+    ))
 }
 
 /// The parts of `#Preview(args) { body }`.
@@ -310,8 +321,21 @@ fn expansion(
     line: u64,
     column: u64,
     call: &PreviewCall,
+    swiftui: bool,
 ) -> String {
     let name = format!("{discriminator}15PreviewRegistryfMu_");
+    let content = if swiftui {
+        format!(
+            r#"
+            func __b_buildView(@SwiftUI.ViewBuilder body: () -> any SwiftUI.View) -> any SwiftUI.View {{
+                body()
+            }}
+            return __b_buildView {{{}}}"#,
+            call.body
+        )
+    } else {
+        call.body.to_string()
+    };
     let file_id = file_id.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         r#"@available(iOS 17.0, macOS 14.0, tvOS 17.0, visionOS 1.0, watchOS 10.0, *)
@@ -327,16 +351,11 @@ nonisolated struct {name}: DeveloperToolsSupport.PreviewRegistry {{
     }}
 
     @MainActor static func makePreview() throws -> DeveloperToolsSupport.Preview {{
-        DeveloperToolsSupport.Preview{args} {{
-            func __b_buildView(@SwiftUI.ViewBuilder body: () -> any SwiftUI.View) -> any SwiftUI.View {{
-                body()
-            }}
-            return __b_buildView {{{body}}}
+        DeveloperToolsSupport.Preview{args} {{{content}
         }}
     }}
 }}"#,
         args = call.args,
-        body = call.body,
     )
 }
 
@@ -539,11 +558,21 @@ mod tests {
     #[test]
     fn expands_like_xcode() {
         let call = parse_preview("#Preview {\n    ContentView()\n}").unwrap();
-        let out = expansion("$s1A1BfMf_", "A/B.swift", 27, 1, &call);
+        let out = expansion("$s1A1BfMf_", "A/B.swift", 27, 1, &call, true);
         assert!(out.contains("nonisolated struct $s1A1BfMf_15PreviewRegistryfMu_: DeveloperToolsSupport.PreviewRegistry {"));
         assert!(out.contains("        \"A/B.swift\"\n"));
         assert!(out.contains("        DeveloperToolsSupport.Preview {\n"));
         assert!(out.contains("return __b_buildView {\n    ContentView()\n}"));
+    }
+
+    #[test]
+    fn uikit_previews_return_their_body() {
+        let call =
+            parse_preview("#Preview(\"VC\") {\n    let vc = ViewController()\n    return vc\n}")
+                .unwrap();
+        let out = expansion("$s1A1BfMf_", "A/B.swift", 27, 1, &call, false);
+        assert!(!out.contains("__b_buildView"));
+        assert!(out.contains("DeveloperToolsSupport.Preview(\"VC\") {\n    let vc = ViewController()\n    return vc\n\n        }"));
     }
 
     #[test]

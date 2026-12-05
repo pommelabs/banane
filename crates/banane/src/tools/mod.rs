@@ -12,12 +12,14 @@ pub mod ditto;
 pub mod embedded_binary;
 pub mod genstrings;
 pub mod ibtool;
+pub mod intentbuilderc;
 pub mod ld;
 pub mod libtool;
 pub mod plutil;
 pub mod posix;
 pub mod preview_macros;
 pub mod sh;
+pub mod tapi;
 pub mod tar;
 pub mod xcframework;
 pub mod xcode_select;
@@ -46,6 +48,8 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("genstrings", genstrings::main),
     ("copypng", copypng::main),
     ("embeddedBinaryValidationUtility", embedded_binary::main),
+    ("tapi", tapi::main),
+    ("intentbuilderc", intentbuilderc::main),
 ];
 
 /// Tools installed on PATH only on Windows, where the system's own don't

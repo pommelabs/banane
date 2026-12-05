@@ -318,6 +318,8 @@ fn prepare_developer_dir() -> Result<PathBuf> {
         "xcrun",
         "codesign",
         "xcode-select",
+        "tapi",
+        "intentbuilderc",
     ] {
         symlink(&exe, &bin.join(self::exe(name)))?;
     }
