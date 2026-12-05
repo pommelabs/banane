@@ -12,6 +12,7 @@ pub mod ditto;
 pub mod embedded_binary;
 pub mod genstrings;
 pub mod ibtool;
+pub mod intentbuilderc;
 pub mod ld;
 pub mod libtool;
 pub mod plutil;
@@ -48,6 +49,7 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("copypng", copypng::main),
     ("embeddedBinaryValidationUtility", embedded_binary::main),
     ("tapi", tapi::main),
+    ("intentbuilderc", intentbuilderc::main),
 ];
 
 /// Tools installed on PATH only on Windows, where the system's own don't
