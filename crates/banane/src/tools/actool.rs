@@ -33,6 +33,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--generate-objc-asset-symbols",
     "--generate-asset-symbol-index",
     "--sticker-pack-identifier-prefix",
+    "--stickers-icon-role",
     "--leaderboard-identifier-prefix",
     "--leaderboard-set-identifier-prefix",
     "--launch-image",

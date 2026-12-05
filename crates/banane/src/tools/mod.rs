@@ -18,6 +18,7 @@ pub mod plutil;
 pub mod posix;
 pub mod preview_macros;
 pub mod sh;
+pub mod tapi;
 pub mod tar;
 pub mod xcframework;
 pub mod xcode_select;
@@ -46,6 +47,7 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("genstrings", genstrings::main),
     ("copypng", copypng::main),
     ("embeddedBinaryValidationUtility", embedded_binary::main),
+    ("tapi", tapi::main),
 ];
 
 /// Tools installed on PATH only on Windows, where the system's own don't

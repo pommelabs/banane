@@ -513,6 +513,15 @@ fn walk(
                 }
             }
             "appiconset" => icons.push((name, icon_set(&p)?)),
+            // An iMessage app icon. Its Messages slots are wider than
+            // tall; the square ones (Settings, App Store) make the bundle's
+            // icon like an app icon set's.
+            "stickersiconset" => {
+                let mut images = icon_set(&p)?;
+                images.retain(|i| i.image.width == i.image.height);
+                icons.push((name, images));
+            }
+            "stickerpack" => sticker_pack(&p, &name, car, out)?,
             "symbolset" => symbol_set(&p, &name, car)?,
             // visionOS app icons; banane builds for iOS, where they don't
             // apply.
@@ -783,6 +792,50 @@ fn image_set(dir: &Path, name: &str, car: &mut CarBuilder, out: &mut Output) -> 
     if !variants.is_empty() {
         car.add_image(name, variants);
         out.images.push(name.to_string());
+    }
+    Ok(())
+}
+
+/// A sticker pack: each `.sticker` is stored as a 1x image named
+/// `<pack>/<sticker>`. Animated stickers (`.stickersequence`) are not
+/// supported yet.
+fn sticker_pack(dir: &Path, name: &str, car: &mut CarBuilder, out: &mut Output) -> Result<()> {
+    let c = contents(dir)?;
+    for e in c["stickers"].as_array().into_iter().flatten() {
+        let Some(sticker) = e["filename"].as_str() else {
+            continue;
+        };
+        let sdir = dir.join(sticker);
+        let Some((stem, ext)) = sticker.rsplit_once('.') else {
+            continue;
+        };
+        if ext != "sticker" {
+            out.unsupported.push((
+                format!("asset type .{ext}"),
+                format!(
+                    "{} (.{ext} assets are not supported by banane yet)",
+                    sdir.display()
+                ),
+            ));
+            continue;
+        }
+        let Some(file) = contents(&sdir)?["properties"]["filename"]
+            .as_str()
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let image_name = format!("{name}/{stem}");
+        car.add_image(
+            &image_name,
+            vec![ImageVariant {
+                scale: 1,
+                idiom: Idiom::Universal,
+                file_name: file.clone(),
+                image: load_image(&sdir.join(&file))?,
+            }],
+        );
+        out.images.push(image_name);
     }
     Ok(())
 }
@@ -1172,6 +1225,54 @@ mod tests {
             assets_car::Car::parse(&std::fs::read(dir.join("out/Assets.car")).unwrap()).unwrap();
         let names: Vec<&str> = car.facets.iter().map(|f| f.0.as_str()).collect();
         assert_eq!(names, vec!["Accent", "Dot"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compiles_a_sticker_catalog() {
+        let dir = std::env::temp_dir().join(format!("banane-stickers-{}", std::process::id()));
+        let cat = dir.join("Stickers.xcstickers");
+        let sticker = cat.join("Pack.stickerpack/1.sticker");
+        std::fs::create_dir_all(&sticker).unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
+            .save(sticker.join("1.png"))
+            .unwrap();
+        std::fs::write(
+            sticker.join("Contents.json"),
+            r#"{"properties":{"filename":"1.png"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cat.join("Pack.stickerpack/Contents.json"),
+            r#"{"stickers":[{"filename":"1.sticker"}]}"#,
+        )
+        .unwrap();
+        let icon = cat.join("Icon.stickersiconset");
+        std::fs::create_dir_all(&icon).unwrap();
+        image::RgbaImage::from_pixel(58, 58, image::Rgba([1, 2, 3, 255]))
+            .save(icon.join("s.png"))
+            .unwrap();
+        image::RgbaImage::from_pixel(120, 90, image::Rgba([1, 2, 3, 255]))
+            .save(icon.join("m.png"))
+            .unwrap();
+        std::fs::write(
+            icon.join("Contents.json"),
+            r#"{"images":[{"filename":"s.png","idiom":"iphone","scale":"2x","size":"29x29"},{"filename":"m.png","idiom":"iphone","scale":"2x","size":"60x45"}]}"#,
+        )
+        .unwrap();
+        let out = compile(&Options {
+            catalogs: vec![cat],
+            output_dir: dir.join("out"),
+            platform: "iphoneos".into(),
+            deployment_target: "15.0".into(),
+            app_icon: Some("Icon".into()),
+            accent_color: None,
+            widget_background_color: None,
+            target_devices: vec!["iphone".into()],
+        })
+        .unwrap();
+        assert!(out.unsupported.is_empty(), "{:?}", out.unsupported);
+        assert_eq!(out.images, vec!["Pack/1".to_string()]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
