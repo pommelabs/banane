@@ -446,7 +446,7 @@ impl<'a> Pif<'a> {
         Ok(out)
     }
 
-    fn build_file(&self, id: &str) -> Result<Option<Json>> {
+    fn build_file(&self, id: &str, in_sources: bool) -> Result<Option<Json>> {
         let b = self.obj(id)?;
         let mut d = Map::new();
         d.insert("guid".into(), self.guid(id).into());
@@ -472,10 +472,39 @@ impl<'a> Pif<'a> {
                 "Weak" => d.insert("shouldLinkWeakly".into(), flag(true)),
                 "CodeSignOnCopy" => d.insert("codeSignOnCopy".into(), flag(true)),
                 "RemoveHeadersOnCopy" => d.insert("removeHeadersOnCopy".into(), flag(true)),
+                "no_codegen" => d.insert("intentsCodegenVisibility".into(), "no_codegen".into()),
+                "codegen" => d.insert("intentsCodegenVisibility".into(), "project".into()),
+                "private_codegen" => d.insert("intentsCodegenVisibility".into(), "private".into()),
+                "public_codegen" => d.insert("intentsCodegenVisibility".into(), "public".into()),
                 _ => None,
             };
         }
+        // Xcode generates classes for an intent definition in a Sources phase
+        // unless the file says otherwise ("Intent Classes" in its target
+        // membership), and they are visible to the project only.
+        if in_sources
+            && !d.contains_key("intentsCodegenVisibility")
+            && b.get_str("fileRef")
+                .is_some_and(|f| self.is_intent_definition(f))
+        {
+            d.insert("intentsCodegenVisibility".into(), "project".into());
+        }
         Ok(Some(Json::Object(d)))
+    }
+
+    fn is_intent_definition(&self, fref: &str) -> bool {
+        let Ok(o) = self.obj(fref) else { return false };
+        if o.get_str("isa") == Some("PBXVariantGroup") {
+            return strs(o.get("children"))
+                .iter()
+                .any(|c| self.is_intent_definition(c));
+        }
+        let ty = o
+            .get_str("explicitFileType")
+            .or_else(|| o.get_str("lastKnownFileType"));
+        ty == Some("file.intentdefinition")
+            || o.get_str("path")
+                .is_some_and(|p| p.ends_with(".intentdefinition"))
     }
 
     fn phase(&self, id: &str) -> Result<Json> {
@@ -493,7 +522,7 @@ impl<'a> Pif<'a> {
         };
         let mut files = Vec::new();
         for f in strs(p.get("files")) {
-            if let Some(bf) = self.build_file(&f)? {
+            if let Some(bf) = self.build_file(&f, isa == "PBXSourcesBuildPhase")? {
                 files.push(bf);
             }
         }
@@ -770,5 +799,27 @@ mod tests {
         let copy = &t["buildPhases"][1];
         assert_eq!(copy["destinationSubfolder"], "$(FRAMEWORKS_FOLDER_PATH)");
         assert_eq!(copy["runOnlyForDeploymentPostprocessing"], "false");
+    }
+
+    #[test]
+    fn intent_definitions_generate_classes_by_default() {
+        let proj_text = PBXPROJ
+            .replace("children = (F);", "children = (F, V, W);")
+            .replace(
+                "    M = { isa",
+                "    V = { isa = PBXVariantGroup; children = (VB); name = Intents.intentdefinition; sourceTree = \"<group>\"; };\n    VB = { isa = PBXFileReference; lastKnownFileType = file.intentdefinition; name = Base; path = Base.lproj/Intents.intentdefinition; sourceTree = \"<group>\"; };\n    W = { isa = PBXFileReference; lastKnownFileType = file.intentdefinition; path = Other.intentdefinition; sourceTree = \"<group>\"; };\n    BV = { isa = PBXBuildFile; fileRef = V; };\n    BW = { isa = PBXBuildFile; fileRef = W; settings = { ATTRIBUTES = (no_codegen, ); }; };\n    M = { isa",
+            )
+            .replace("files = (BF, BM);", "files = (BF, BM, BV, BW);");
+        let dir = std::env::temp_dir().join(format!("banane-pif-intents-{}", std::process::id()));
+        let proj = dir.join("App.xcodeproj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("project.pbxproj"), proj_text).unwrap();
+        let pif = Project::open(&proj).unwrap().to_pif().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let files = &pif[2]["contents"]["buildPhases"][0]["buildFiles"];
+        assert!(files[0].get("intentsCodegenVisibility").is_none());
+        assert_eq!(files[2]["intentsCodegenVisibility"], "project");
+        assert_eq!(files[3]["intentsCodegenVisibility"], "no_codegen");
     }
 }
