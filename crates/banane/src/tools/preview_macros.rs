@@ -87,7 +87,10 @@ fn handle(msg: &Value) -> Value {
             Ok(s) => (Value::String(s), vec![]),
             Err(e) => (
                 Value::Null,
-                vec![diagnostic(m, &format!("banane can't expand this macro: {e:#}"))],
+                vec![diagnostic(
+                    m,
+                    &format!("banane can't expand this macro: {e:#}"),
+                )],
             ),
         };
         return json!({"expandMacroResult": {"expandedSource": source, "diagnostics": diagnostics}});
@@ -99,7 +102,11 @@ fn handle(msg: &Value) -> Value {
 }
 
 fn diagnostic(m: &Value, message: &str) -> Value {
-    let syntax = if m.get("syntax").is_some() { &m["syntax"] } else { &m["attributeSyntax"] };
+    let syntax = if m.get("syntax").is_some() {
+        &m["syntax"]
+    } else {
+        &m["attributeSyntax"]
+    };
     let loc = &syntax["location"];
     let file = loc["fileName"].as_str().unwrap_or("");
     let offset = loc["offset"].as_u64().unwrap_or(0);
@@ -356,14 +363,18 @@ fn expand_attached(m: &Value) -> Result<String> {
                 .unwrap_or("");
             let protocol = entry_key_protocol(context);
             let value = match (&decl.ty, &decl.value) {
-                (Some(ty), Some(v)) => format!("typealias Value = {ty}\n    static var defaultValue: Value {{ {v} }}"),
+                (Some(ty), Some(v)) => {
+                    format!("typealias Value = {ty}\n    static var defaultValue: Value {{ {v} }}")
+                }
                 (Some(ty), None) if ty.ends_with('?') => {
                     format!("typealias Value = {ty}\n    static var defaultValue: Value {{ nil }}")
                 }
                 (None, Some(v)) => format!("static let defaultValue = {v}"),
                 _ => bail!("an @Entry property needs a default value"),
             };
-            Ok(format!("private struct {key}: {protocol} {{\n    {value}\n}}"))
+            Ok(format!(
+                "private struct {key}: {protocol} {{\n    {value}\n}}"
+            ))
         }
         role => bail!("@Entry doesn't have a {role} role"),
     }
@@ -487,8 +498,14 @@ mod tests {
         let d = parse_entry("@Entry var count = 3").unwrap();
         assert_eq!(d.ty, None);
         assert_eq!(d.value.as_deref(), Some("3"));
-        assert_eq!(entry_key_protocol("extension EnvironmentValues {\n}"), "SwiftUI.EnvironmentKey");
-        assert_eq!(entry_key_protocol("extension Transaction {}"), "SwiftUI.TransactionKey");
+        assert_eq!(
+            entry_key_protocol("extension EnvironmentValues {\n}"),
+            "SwiftUI.EnvironmentKey"
+        );
+        assert_eq!(
+            entry_key_protocol("extension Transaction {}"),
+            "SwiftUI.TransactionKey"
+        );
     }
 
     use super::*;
