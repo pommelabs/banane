@@ -1,7 +1,8 @@
 # banane design
 
 > **Status: agreed design.** Nothing is built yet. Open questions at the end
-> are settled as the work reaches them.
+> are settled as the work reaches them. The reasons behind settled decisions
+> are recorded in [docs/adr/](adr/README.md).
 
 ## What banane is
 
