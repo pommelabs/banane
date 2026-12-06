@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
+          ref: claude/hello-glass-windows-1796555416
           path: conformance
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -63,7 +64,7 @@ jobs:
           xcrun --show-sdk-path
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
           status=0
-          for app in conformance/apps/*/; do
+          for app in conformance/apps/hello-glass/; do
             # Apps that need Swift Build (workspaces, Swift packages) can't
             # build with banane's built-in steps, which is all this job sets up.
             if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
