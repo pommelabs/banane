@@ -22,12 +22,43 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Bumped when the sources change, so cached archives are rebuilt.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 const VERSION_CHECK: &str = r#"
 #include <stdint.h>
 typedef struct { uint32_t platform; uint32_t version; } banane_build_version;
-extern _Bool _availability_version_check(uint32_t count, banane_build_version versions[]);
+/* libSystem has this from iOS 13; older systems (armv7's iOS 10) answer
+   from SystemVersion.plist instead, as clang's own runtime does. */
+extern _Bool _availability_version_check(uint32_t count, banane_build_version versions[])
+    __attribute__((weak_import));
+typedef struct __sFILE FILE;
+extern FILE *fopen(const char *, const char *);
+extern unsigned long fread(void *, unsigned long, unsigned long, FILE *);
+extern int fclose(FILE *);
+static uint32_t banane_os_version(void) {
+  static uint32_t cached;
+  if (cached) return cached;
+  char buf[4096];
+  unsigned long n = 0;
+  FILE *f = fopen("/System/Library/CoreServices/SystemVersion.plist", "r");
+  if (f) { n = fread(buf, 1, sizeof buf - 1, f); fclose(f); }
+  buf[n] = 0;
+  const char *key = "<key>ProductVersion</key>";
+  char *p = buf;
+  for (; *p; p++) {
+    const char *k = key, *q = p;
+    while (*k && *q == *k) { k++; q++; }
+    if (!*k) { p = (char *)q; break; }
+  }
+  while (*p && (*p < '0' || *p > '9')) p++;
+  uint32_t part[3] = {0, 0, 0};
+  for (int i = 0; i < 3 && *p >= '0' && *p <= '9'; i++) {
+    while (*p >= '0' && *p <= '9') part[i] = part[i] * 10 + (uint32_t)(*p++ - '0');
+    if (*p == '.') p++; else break;
+  }
+  cached = (part[0] << 16) | ((part[1] & 0xff) << 8) | (part[2] & 0xff);
+  return cached;
+}
 #ifdef BANANE_SIMULATOR
 #define BANANE_PLATFORM 7 /* PLATFORM_IOSSIMULATOR */
 #else
@@ -36,6 +67,7 @@ extern _Bool _availability_version_check(uint32_t count, banane_build_version ve
 int32_t __isPlatformVersionAtLeast(uint32_t platform, uint32_t major, uint32_t minor,
                                    uint32_t subminor) {
   banane_build_version v = {platform, (major << 16) | ((minor & 0xff) << 8) | (subminor & 0xff)};
+  if (!_availability_version_check) return banane_os_version() >= v.version;
   return _availability_version_check(1, &v);
 }
 int32_t __isOSVersionAtLeast(int32_t major, int32_t minor, int32_t subminor) {

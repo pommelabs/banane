@@ -448,6 +448,45 @@ fn where_(dir: &Option<PathBuf>) -> String {
     }
 }
 
+/// Apple's open-source ld64, which links 32-bit ARM (armv7); LLVM's
+/// ld64.lld cannot. On Linux it comes from cctools-port, installed as
+/// `ld64` or with a target prefix such as `arm-apple-darwin11-ld`.
+/// `BANANE_LD64` or the config's `ld64` names it; otherwise PATH is searched.
+pub fn apple_ld64() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("BANANE_LD64").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(p) = load_config().get("ld64").and_then(Value::as_str) {
+        return Some(PathBuf::from(p));
+    }
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let exe = std::env::consts::EXE_SUFFIX;
+    if let Some(p) = dirs
+        .iter()
+        .map(|d| d.join(format!("ld64{exe}")))
+        .find(|p| p.is_file())
+    {
+        return Some(p);
+    }
+    dirs.iter().find_map(|d| {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(d)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name().and_then(|f| f.to_str()).is_some_and(|f| {
+                    let f = f.strip_suffix(exe).unwrap_or(f);
+                    f.starts_with("arm-apple-darwin") && f.ends_with("-ld")
+                })
+            })
+            .collect();
+        found.sort();
+        found.pop()
+    })
+}
+
 /// An LLVM tool such as `llvm-lipo`, next to clang or on PATH, versioned or
 /// not (distributions install `llvm-lipo-18`; the highest version wins).
 pub fn llvm_tool(name: &str) -> Option<PathBuf> {

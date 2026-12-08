@@ -6,6 +6,7 @@
 //! (`banane install-tools`).
 
 mod actool;
+mod arch;
 mod archive;
 mod diag;
 mod engine;

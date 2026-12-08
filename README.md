@@ -19,6 +19,14 @@ fields and views, segmented controls, switches, progress and activity
 indicators, stack, scroll and blur views, table and collection views and
 their cells compile too, for the attributes conformance's corpus covers.
 
+Objective-C apps also build for 32-bit iPhones and iPods (armv7, iOS 10 and
+earlier): `-arch armv7`, or `ARCHS = "armv7 arm64"` for a universal binary,
+with `IPHONEOS_DEPLOYMENT_TARGET` 10.x. LLVM's ld64.lld cannot link 32-bit
+ARM, so banane links armv7 with Apple's open-source ld64, built for Linux
+from cctools-port by `scripts/build-ld64.sh`; point banane at it with
+`BANANE_LD64`. Swift for armv7 is not supported yet (iOS 10 has no Swift
+runtime), and these builds use banane's built-in steps, not Swift Build.
+
 `xcodebuild -create-xcframework` bundles static libraries, dylibs or
 frameworks into an XCFramework, reading each one's platform and
 architectures from its Mach-O load commands, as Godot iOS plugins and other
