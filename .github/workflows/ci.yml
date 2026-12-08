@@ -58,6 +58,18 @@ jobs:
           echo "$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | sort -V | tail -n 1)")" >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+      # Keep the shared module cache (the SDK modules swiftc and clang
+      # build) between runs. The compilers check a cached module against
+      # the times of the SDK files it was built from, which a fresh checkout
+      # resets, so pin those first.
+      - name: Pin cerise's file times
+        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+      - name: Restore the module cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/banane/ModuleCache.noindex
+          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-
       - name: Build conformance apps
         run: |
           target/release/banane doctor
@@ -179,6 +191,18 @@ jobs:
           echo "$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | sort -V | tail -n 1)")" >> "$GITHUB_PATH"
           target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
           target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+      # Keep the shared module cache (the SDK modules swiftc and clang
+      # build) between runs. The compilers check a cached module against
+      # the times of the SDK files it was built from, which a fresh checkout
+      # resets, so pin those first.
+      - name: Pin cerise's file times
+        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+      - name: Restore the module cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/banane/ModuleCache.noindex
+          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-
       - name: Build conformance Flutter apps
         if: env.FLUTTER_VERSION != ''
         run: |
