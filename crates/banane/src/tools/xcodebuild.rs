@@ -70,8 +70,8 @@ fn parse_args(args: &[String]) -> Result<Opts> {
             "-sdk" => o.sdk = Some(next(&mut i)?),
             "-arch" => {
                 let arch = next(&mut i)?;
-                if arch != "arm64" && arch != "x86_64" {
-                    bail!("architecture {arch} is not supported; use arm64 (or x86_64 for the simulator)");
+                if arch != "arm64" && arch != "x86_64" && arch != "armv7" {
+                    bail!("architecture {arch} is not supported; use arm64 or armv7 (or x86_64 for the simulator)");
                 }
                 o.overrides.push(("ARCHS".into(), arch));
             }
@@ -327,7 +327,19 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 }
                 println!("** CLEAN SUCCEEDED **\n");
             }
-            "build" | "archive" if crate::engine::swift_build_dir().is_some() => {
+            "build" | "archive"
+                if crate::engine::swift_build_dir().is_some()
+                    && !target_names.iter().any(|n| {
+                        project
+                            .target(n)
+                            .and_then(|t| {
+                                settings_for(&project, &t, &configuration, &sdk, &o, action)
+                            })
+                            .is_ok_and(|s| archs(&s).iter().any(|a| a == "armv7"))
+                    }) =>
+            {
+                // armv7 builds use banane's own steps: Swift Build would link
+                // with ld64.lld, which has no 32-bit ARM.
                 let dir = crate::engine::swift_build_dir().expect("checked");
                 let first = project.target(&target_names[0])?;
                 let s0 = settings_for(&project, &first, &configuration, &sdk, &o, action)?;
@@ -852,6 +864,10 @@ fn defaults(
     put("ARCHS_STANDARD", "arm64".into());
     put("CURRENT_ARCH", "arm64".into());
     put("VALID_ARCHS", "arm64".into());
+    if !simulator {
+        put("ARCHS_STANDARD_32_BIT", "armv7".into());
+        put("ARCHS_STANDARD_32_64_BIT", "armv7 arm64".into());
+    }
     put(
         "IPHONEOS_DEPLOYMENT_TARGET",
         sdk.default_deployment_target(),
@@ -1052,13 +1068,34 @@ impl<'a> Builder<'a> {
             bail!("unsupported target");
         }
         let app = PathBuf::from(s.get("CONFIGURATION_BUILD_DIR")).join(s.get("WRAPPER_NAME"));
-        let objdir = PathBuf::from(s.get("OBJECT_FILE_DIR")).join(arch(s));
+        // One pass of compiling and linking per architecture, each with its
+        // own settings (CURRENT_ARCH, so [arch=...] conditions apply), then
+        // lipo, as Xcode does for ARCHS = "armv7 arm64".
+        let arch_settings: Vec<Settings> = archs(s)
+            .into_iter()
+            .map(|a| {
+                let mut t = s.clone();
+                t.set("ARCHS", a.clone());
+                t.set("CURRENT_ARCH", a);
+                t
+            })
+            .collect();
+        let objdirs: Vec<PathBuf> = arch_settings
+            .iter()
+            .map(|t| PathBuf::from(t.get("OBJECT_FILE_DIR")).join(arch(t)))
+            .collect();
+        let objdir = objdirs[0].clone();
         std::fs::create_dir_all(&app)?;
-        std::fs::create_dir_all(&objdir)?;
+        for d in &objdirs {
+            std::fs::create_dir_all(d)?;
+        }
+        for t in &arch_settings {
+            check_arch_deployment_target(t)?;
+        }
 
         let phases = self.project.build_phases(self.target)?;
-        let mut objects = Vec::new();
-        let mut link_extra: Vec<String> = Vec::new();
+        let mut objects: Vec<Vec<PathBuf>> = vec![Vec::new(); arch_settings.len()];
+        let mut link_extra: Vec<Vec<String>> = vec![Vec::new(); arch_settings.len()];
         let mut uses_cxx = false;
         let header_dirs = self.header_dirs();
 
@@ -1085,6 +1122,15 @@ impl<'a> Builder<'a> {
             .map(|f| f.path.clone())
             .collect();
         let uses_swift = !swift_files.is_empty();
+        if uses_swift && arch_settings.iter().any(|t| arch(t) == "armv7") {
+            // iOS 10 has no Swift runtime: apps would have to bundle one.
+            self.unsupported(
+                "compile",
+                "Swift for armv7",
+                "building Swift sources for 32-bit devices (armv7)",
+            );
+            bail!("unsupported target");
+        }
         if uses_swift {
             if let Some(f) = self.asset_symbols(&phases, s, &objdir)? {
                 swift_files.push(f);
@@ -1092,7 +1138,7 @@ impl<'a> Builder<'a> {
         }
         if uses_swift {
             if let Some(obj) = self.compile_swift(s, &swift_files, &objdir, &header_dirs) {
-                objects.push(obj);
+                objects[0].push(obj);
             }
         }
 
@@ -1134,55 +1180,61 @@ impl<'a> Builder<'a> {
                             .file_stem()
                             .and_then(|x| x.to_str())
                             .unwrap_or("source");
-                        let obj = objdir.join(format!(
-                            "{stem}-{}.o",
-                            &f.id[f.id.len().saturating_sub(8)..]
-                        ));
-                        if self.compile(
-                            s,
-                            &f.path,
-                            lang,
-                            &obj,
-                            f.compiler_flags.as_deref(),
-                            &header_dirs,
-                        ) {
-                            objects.push(obj);
+                        for (i, t) in arch_settings.iter().enumerate() {
+                            let obj = objdirs[i].join(format!(
+                                "{stem}-{}.o",
+                                &f.id[f.id.len().saturating_sub(8)..]
+                            ));
+                            if self.compile(
+                                t,
+                                &f.path,
+                                lang,
+                                &obj,
+                                f.compiler_flags.as_deref(),
+                                &header_dirs,
+                            ) {
+                                objects[i].push(obj);
+                            }
                         }
                     }
                 }
                 "PBXFrameworksBuildPhase" => {
-                    for f in &phase.files {
-                        let name = f.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        if name.ends_with(".xcframework") {
-                            self.link_xcframework(f, s, &mut link_extra)?;
-                        } else if let Some(fw) = name.strip_suffix(".framework") {
-                            // Projects generated by tools (Godot's iOS export)
-                            // name system frameworks by absolute path, which
-                            // Xcode resolves inside the SDK.
-                            let in_sdk = f.path.is_absolute()
-                                && Path::new(&s.get("SDKROOT"))
-                                    .join(f.path.strip_prefix("/").unwrap_or(&f.path))
-                                    .is_dir();
-                            if f.source_tree == "SDKROOT" || in_sdk {
-                                link_extra.extend(["-framework".into(), fw.to_string()]);
-                            } else {
-                                self.unsupported(
-                                    "link",
-                                    "embedded framework",
-                                    &format!("linking non-SDK framework {}", f.path.display()),
-                                );
+                    for (i, t) in arch_settings.iter().enumerate() {
+                        let s = t;
+                        let link_extra = &mut link_extra[i];
+                        for f in &phase.files {
+                            let name = f.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                            if name.ends_with(".xcframework") {
+                                self.link_xcframework(f, s, link_extra)?;
+                            } else if let Some(fw) = name.strip_suffix(".framework") {
+                                // Projects generated by tools (Godot's iOS export)
+                                // name system frameworks by absolute path, which
+                                // Xcode resolves inside the SDK.
+                                let in_sdk = f.path.is_absolute()
+                                    && Path::new(&s.get("SDKROOT"))
+                                        .join(f.path.strip_prefix("/").unwrap_or(&f.path))
+                                        .is_dir();
+                                if f.source_tree == "SDKROOT" || in_sdk {
+                                    link_extra.extend(["-framework".into(), fw.to_string()]);
+                                } else {
+                                    self.unsupported(
+                                        "link",
+                                        "embedded framework",
+                                        &format!("linking non-SDK framework {}", f.path.display()),
+                                    );
+                                }
+                            } else if let Some(lib) = name.strip_prefix("lib").and_then(|n| {
+                                n.strip_suffix(".tbd").or_else(|| n.strip_suffix(".dylib"))
+                            }) {
+                                link_extra.push(format!("-l{lib}"));
+                            } else if name.ends_with(".a") {
+                                let p = if f.source_tree == "BUILT_PRODUCTS_DIR" {
+                                    PathBuf::from(s.get("BUILT_PRODUCTS_DIR")).join(&f.path)
+                                } else {
+                                    f.path.clone()
+                                };
+                                link_extra.push(p.display().to_string());
                             }
-                        } else if let Some(lib) = name.strip_prefix("lib").and_then(|n| {
-                            n.strip_suffix(".tbd").or_else(|| n.strip_suffix(".dylib"))
-                        }) {
-                            link_extra.push(format!("-l{lib}"));
-                        } else if name.ends_with(".a") {
-                            let p = if f.source_tree == "BUILT_PRODUCTS_DIR" {
-                                PathBuf::from(s.get("BUILT_PRODUCTS_DIR")).join(&f.path)
-                            } else {
-                                f.path.clone()
-                            };
-                            link_extra.push(p.display().to_string());
                         }
                     }
                 }
@@ -1216,13 +1268,25 @@ impl<'a> Builder<'a> {
                 std::fs::create_dir_all(&temp)?;
                 let xcent = temp.join(format!("{}-Simulated.xcent", s.get("FULL_PRODUCT_NAME")));
                 std::fs::write(&xcent, xml)?;
-                link_extra.push(format!(
-                    "-Wl,-sectcreate,__TEXT,__entitlements,{}",
-                    xcent.display()
-                ));
+                for l in &mut link_extra {
+                    l.push(format!(
+                        "-Wl,-sectcreate,__TEXT,__entitlements,{}",
+                        xcent.display()
+                    ));
+                }
             }
         }
-        self.link(s, &objects, &link_extra, uses_cxx, uses_swift, &exe)?;
+        if arch_settings.len() == 1 {
+            self.link(s, &objects[0], &link_extra[0], uses_cxx, uses_swift, &exe)?;
+        } else {
+            let mut thin = Vec::new();
+            for (i, t) in arch_settings.iter().enumerate() {
+                let out = objdirs[i].join(s.get("EXECUTABLE_NAME"));
+                self.link(t, &objects[i], &link_extra[i], uses_cxx, uses_swift, &out)?;
+                thin.push(out);
+            }
+            self.lipo(&thin, &exe)?;
+        }
         self.process_info_plist(s, &app)?;
         std::fs::write(app.join("PkgInfo"), "APPL????")?;
         if let Ok(profile) = std::env::var("BANANE_PROVISIONING_PROFILE") {
@@ -1387,9 +1451,10 @@ impl<'a> Builder<'a> {
             obj.display().to_string(),
         ]);
         self.log(format!(
-            "CompileC {} {} normal arm64 {lang} com.apple.compilers.llvm.clang.1_0.compiler",
+            "CompileC {} {} normal {} {lang} com.apple.compilers.llvm.clang.1_0.compiler",
             obj.display(),
-            src.display()
+            src.display(),
+            arch(s)
         ));
         let out = Command::new(&self.tc.clang).args(&args).output();
         let out = match out {
@@ -1425,9 +1490,10 @@ impl<'a> Builder<'a> {
             }
             self.gaps.extend(g);
             self.failed.push(format!(
-                "CompileC {} {} normal arm64 {lang}",
+                "CompileC {} {} normal {} {lang}",
                 obj.display(),
-                src.display()
+                src.display(),
+                arch(s)
             ));
             return false;
         }
@@ -1662,10 +1728,27 @@ impl<'a> Builder<'a> {
         exe: &Path,
     ) -> Result<()> {
         let mut args = self.base_clang_args(s);
-        args.push("-fuse-ld=lld".into());
-        let (ld, ld_pre) = &self.tc.ld;
-        if ld_pre.is_empty() {
-            args.push(format!("--ld-path={}", ld.display()));
+        if arch(s) == "armv7" {
+            // LLVM's ld64.lld has no 32-bit ARM support; Apple's
+            // open-source ld64 (cctools-port on Linux) links it.
+            let Some(ld64) = env::apple_ld64() else {
+                self.unsupported(
+                    "link",
+                    "armv7 linker",
+                    "linking armv7 needs Apple's ld64 (cctools-port); set BANANE_LD64 to it",
+                );
+                bail!("linking failed");
+            };
+            args.push(format!("-fuse-ld={}", ld64.display()));
+            // clang tells ld64 only the deployment target; give it the SDK
+            // version too, as Xcode does.
+            args.push(format!("-Wl,-sdk_version,{}", s.get("SDK_VERSION")));
+        } else {
+            args.push("-fuse-ld=lld".into());
+            let (ld, ld_pre) = &self.tc.ld;
+            if ld_pre.is_empty() {
+                args.push(format!("--ld-path={}", ld.display()));
+            }
         }
         args.extend(objects.iter().map(|o| o.display().to_string()));
         args.extend(extra.iter().cloned());
@@ -1716,8 +1799,9 @@ impl<'a> Builder<'a> {
         args.extend(s.list("OTHER_LDFLAGS"));
         args.extend(["-o".into(), exe.display().to_string()]);
         self.log(format!(
-            "Ld {} normal (in target '{}' from project '{}')",
+            "Ld {} normal {} (in target '{}' from project '{}')",
             exe.display(),
+            arch(s),
             self.target.name,
             self.project.name
         ));
@@ -1747,6 +1831,27 @@ impl<'a> Builder<'a> {
             self.gaps.extend(g);
             self.failed.push(format!("Ld {} normal", exe.display()));
             bail!("linking failed");
+        }
+        Ok(())
+    }
+
+    /// Combines per-architecture executables into one universal binary.
+    fn lipo(&mut self, thin: &[PathBuf], exe: &Path) -> Result<()> {
+        let lipo = env::llvm_tool("llvm-lipo")
+            .ok_or_else(|| anyhow!("llvm-lipo was not found; install LLVM"))?;
+        self.log(format!("CreateUniversalBinary {} normal", exe.display()));
+        let out = Command::new(&lipo)
+            .arg("-create")
+            .args(thin)
+            .arg("-output")
+            .arg(exe)
+            .output()
+            .with_context(|| format!("running {}", lipo.display()))?;
+        if !out.status.success() {
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            self.failed
+                .push(format!("CreateUniversalBinary {}", exe.display()));
+            bail!("lipo failed");
         }
         Ok(())
     }
@@ -2337,13 +2442,41 @@ fn entitlements_xml(s: &Settings) -> Result<Option<String>> {
     Ok(Some(String::from_utf8(buf)?))
 }
 
-/// The architecture to build: the first of `ARCHS` (banane builds one at a time).
+/// The architecture of one build pass: the first of `ARCHS`.
 fn arch(s: &Settings) -> String {
     s.list("ARCHS")
         .into_iter()
         .next()
-        .filter(|a| a == "x86_64")
+        .filter(|a| a == "x86_64" || a == "armv7")
         .unwrap_or_else(|| "arm64".into())
+}
+
+/// The architectures to build, one pass each. Device builds honour
+/// `ARCHS = "armv7 arm64"` (a universal binary for 32- and 64-bit
+/// iPhones); otherwise banane builds one architecture, as before.
+fn archs(s: &Settings) -> Vec<String> {
+    let listed = s.list("ARCHS");
+    if s.get("PLATFORM_NAME") == "iphoneos" && listed.iter().any(|a| a == "armv7") {
+        return ["armv7", "arm64"]
+            .into_iter()
+            .filter(|a| listed.iter().any(|l| l == a))
+            .map(String::from)
+            .collect();
+    }
+    vec![arch(s)]
+}
+
+/// 32-bit iOS ends at iOS 10: clang refuses armv7 with a later deployment
+/// target, so say so in Xcode's terms first.
+fn check_arch_deployment_target(s: &Settings) -> Result<()> {
+    let target = s.get("IPHONEOS_DEPLOYMENT_TARGET");
+    if arch(s) == "armv7" && env::version_key(&target) >= vec![11] {
+        bail!(
+            "armv7 needs IPHONEOS_DEPLOYMENT_TARGET 10.3 or earlier (it is {target}); \
+             32-bit iOS ends at iOS 10"
+        );
+    }
+    Ok(())
 }
 
 /// Converts an `INFOPLIST_KEY_*` setting value to a plist value.
