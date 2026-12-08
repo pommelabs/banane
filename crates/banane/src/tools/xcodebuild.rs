@@ -2041,8 +2041,8 @@ impl<'a> Builder<'a> {
         // xcode_backend.sh uses `set -o pipefail`). Where /bin/sh is another
         // shell, such as dash on Debian and Ubuntu, use bash instead, for the
         // phase and for `/bin/sh` commands in it.
-        let (shell, script) = match bash_for_sh(&shell) {
-            Some(bash) => (bash.clone(), sh_to_bash(&script, &bash)),
+        let (shell, script) = match xcodeproj::shell::bash_for_sh(&shell) {
+            Some(bash) => (bash.clone(), xcodeproj::shell::sh_to_bash(&script, &bash)),
             None => (shell, script),
         };
         std::fs::write(&file, format!("#!{shell}\n{script}"))?;
@@ -2546,38 +2546,6 @@ fn export_archive(o: &Opts) -> Result<u8> {
     Ok(0)
 }
 
-/// bash, when `shell` is `/bin/sh` and this system's /bin/sh is not bash.
-fn bash_for_sh(shell: &str) -> Option<String> {
-    if shell != "/bin/sh" || cfg!(windows) {
-        return None;
-    }
-    let target = std::fs::canonicalize("/bin/sh").ok()?;
-    if target.file_name().is_some_and(|n| n == "bash") {
-        return None;
-    }
-    ["/bin/bash", "/usr/bin/bash"]
-        .into_iter()
-        .find(|p| Path::new(p).exists())
-        .map(str::to_string)
-}
-
-/// Replaces `/bin/sh` where it is run as a command in `script` with `bash`.
-fn sh_to_bash(script: &str, bash: &str) -> String {
-    let mut out = String::with_capacity(script.len());
-    let mut rest = script;
-    while let Some(i) = rest.find("/bin/sh") {
-        let before = rest[..i].chars().last().or_else(|| out.chars().last());
-        let after = rest[i + 7..].chars().next();
-        let starts = before.is_none_or(|c| c.is_whitespace() || ";&|(`\"'".contains(c));
-        let ends = after.is_none_or(|c| c.is_whitespace() || ";&|)`\"'".contains(c));
-        out.push_str(&rest[..i]);
-        out.push_str(if starts && ends { bash } else { "/bin/sh" });
-        rest = &rest[i + 7..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// The library in an XCFramework for a platform (`ios`), variant
 /// (`simulator`, or `None` for devices) and architecture, from its Info.plist.
 fn xcframework_library(
@@ -2860,28 +2828,6 @@ mod strings_tests {
         std::fs::write(&src, "\"unterminated").unwrap();
         assert!(compile_strings_file(&src, &out, "").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod sh_tests {
-    use super::sh_to_bash;
-
-    #[test]
-    fn replaces_sh_commands_only() {
-        let b = "/usr/bin/bash";
-        assert_eq!(
-            sh_to_bash("/bin/sh \"$FLUTTER_ROOT/x.sh\" build", b),
-            "/usr/bin/bash \"$FLUTTER_ROOT/x.sh\" build"
-        );
-        assert_eq!(
-            sh_to_bash("a && /bin/sh -c x", b),
-            "a && /usr/bin/bash -c x"
-        );
-        assert_eq!(
-            sh_to_bash("ls /bin/shells /x/bin/sh", b),
-            "ls /bin/shells /x/bin/sh"
-        );
     }
 }
 

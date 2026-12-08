@@ -189,6 +189,11 @@ jobs:
             if python3 -c "import json,sys; sys.exit('flutter' in json.load(open('$app/app.json')).get('requires', []))"; then
               continue
             fi
+            # Flutter apps with plugins (CocoaPods) need Swift Build, which
+            # this job doesn't set up.
+            if python3 -c "import json,sys; sys.exit('swift-build' not in json.load(open('$app/app.json')).get('requires', []))"; then
+              echo "SKIP: $(basename "$app") requires Swift Build"; continue
+            fi
             name=$(basename "$app")
             conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$name" || status=1
             scheme=$(python3 -c "import json; print(json.load(open('$app/app.json'))['scheme'])")

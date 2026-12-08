@@ -105,6 +105,9 @@ pub const INTERNAL_TOOLS: &[(&str, ToolMain)] = &[
     ("cp", posix::cp),
     ("rsync", posix::rsync),
     ("banane-preview-macros", preview_macros::main),
+    // What `xcrun --find clang` reports; see xcrun::clang_main.
+    ("clang", xcrun::clang_main),
+    ("clang++", xcrun::clang_main),
 ];
 
 pub fn lookup(name: &str) -> Option<ToolMain> {

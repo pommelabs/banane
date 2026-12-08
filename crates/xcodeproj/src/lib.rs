@@ -4,6 +4,7 @@
 pub mod packages;
 pub mod pif;
 pub mod settings;
+pub mod shell;
 mod sync;
 
 use anyhow::{anyhow, bail, Context, Result};

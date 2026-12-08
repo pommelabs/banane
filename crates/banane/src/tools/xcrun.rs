@@ -50,7 +50,12 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 let Some(tool) = args.get(i + 1) else {
                     bail!("--find needs a tool name")
                 };
-                println!("{}", find_tool(tool)?.display());
+                let path = match tool.as_str() {
+                    "clang" | "cc" => clang_shim("clang")?,
+                    "clang++" | "c++" => clang_shim("clang++")?,
+                    _ => find_tool(tool)?,
+                };
+                println!("{}", path.display());
                 return Ok(0);
             }
             "-h" | "--help" => {
@@ -109,7 +114,9 @@ pub fn main(args: Vec<String>) -> Result<u8> {
 
 /// Finds a tool: banane's own tools, then the toolchain, then PATH.
 pub fn find_tool(name: &str) -> Result<PathBuf> {
-    if crate::tools::lookup(name).is_some() {
+    // The toolchain's clang, not banane's `clang` shim (see clang_shim).
+    let shim = matches!(name, "clang" | "clang++");
+    if !shim && crate::tools::lookup(name).is_some() {
         return Ok(std::env::current_exe()?);
     }
     let tc = env::toolchain()?;
@@ -162,10 +169,29 @@ fn apple_clang_args(
     sdk_name: Option<&str>,
     ld: &std::path::Path,
 ) -> Vec<String> {
-    if args
-        .iter()
-        .any(|a| a == "-target" || a.starts_with("--target="))
-    {
+    let target = args.iter().enumerate().find_map(|(i, a)| {
+        if a == "-target" {
+            args.get(i + 1).cloned()
+        } else {
+            a.strip_prefix("--target=").map(str::to_string)
+        }
+    });
+    if let Some(target) = target {
+        // A Darwin target already named, as Dart's native_toolchain_c does
+        // (`clang -target arm64-apple-ios ... -shared`): the link still needs
+        // ld64.lld, where LLVM's clang would otherwise run the host's ld.
+        if target.contains("-apple-")
+            && links(&args)
+            && !args.iter().any(|a| a.starts_with("-fuse-ld"))
+        {
+            args.splice(
+                0..0,
+                [
+                    "-fuse-ld=lld".to_string(),
+                    format!("--ld-path={}", ld.display()),
+                ],
+            );
+        }
         return args;
     }
     let archs: Vec<String> = args
@@ -224,15 +250,67 @@ fn apple_clang_args(
         ""
     };
     let mut out = vec![format!("--target={arch}-apple-{os}{version}{env}")];
-    let compile_only = args
-        .iter()
-        .any(|a| a == "-c" || a == "-S" || a == "-E" || a == "-M" || a == "-MM");
-    if !compile_only {
+    if links(&args) {
         out.push("-fuse-ld=lld".into());
         out.push(format!("--ld-path={}", ld.display()));
     }
     out.extend(args);
     out
+}
+
+/// Whether a clang command line links, rather than only compiling,
+/// preprocessing or printing something.
+fn links(args: &[String]) -> bool {
+    !args.iter().any(|a| {
+        a == "-c"
+            || a == "-S"
+            || a == "-E"
+            || a == "-M"
+            || a == "-MM"
+            || a == "--version"
+            || a == "-v"
+    })
+}
+
+/// `clang` and `clang++` as `xcrun --find` reports them: banane, under those
+/// names, in its developer directory's default toolchain, where Xcode's are.
+/// Tools that look clang up with `xcrun --find clang` and then run it
+/// themselves (Flutter's native-asset builds, through Dart's
+/// native_toolchain_c) get the Apple target and linker defaults that
+/// `xcrun clang` adds.
+fn clang_shim(name: &str) -> Result<PathBuf> {
+    let dir = env::home().join("developer/Toolchains/XcodeDefault.xctoolchain/usr/bin");
+    std::fs::create_dir_all(&dir)?;
+    let shim = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let exe = env::canonicalize(&std::env::current_exe()?)?;
+    if env::canonicalize(&shim).ok().as_deref() != Some(exe.as_path()) {
+        let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&exe, &tmp)?;
+        #[cfg(not(unix))]
+        if std::fs::hard_link(&exe, &tmp).is_err() {
+            std::fs::copy(&exe, &tmp)?;
+        }
+        std::fs::rename(&tmp, &shim)?;
+    }
+    Ok(shim)
+}
+
+/// The shim's entry point: runs the toolchain's clang (or clang++) as
+/// `xcrun clang` would.
+pub fn clang_main(args: Vec<String>) -> Result<u8> {
+    let name = if args
+        .first()
+        .is_some_and(|a| a.trim_end_matches(".exe").ends_with("++"))
+    {
+        "clang++"
+    } else {
+        "clang"
+    };
+    let mut sub = vec!["xcrun".to_string(), name.to_string()];
+    sub.extend(args.into_iter().skip(1));
+    main(sub)
 }
 
 #[cfg(test)]
@@ -271,6 +349,19 @@ mod tests {
         assert_eq!(
             apple_clang_args(v("-target x -c a.c"), None, ld),
             v("-target x -c a.c")
+        );
+        assert_eq!(
+            apple_clang_args(v("-target arm64-apple-ios -c a.c"), None, ld),
+            v("-target arm64-apple-ios -c a.c")
+        );
+        // An Apple target that links: ld64.lld, not the host's ld.
+        assert_eq!(
+            apple_clang_args(v("-shared -target arm64-apple-ios a.o -o a.dylib"), None, ld),
+            v("-fuse-ld=lld --ld-path=/llvm/bin/ld64.lld -shared -target arm64-apple-ios a.o -o a.dylib")
+        );
+        assert_eq!(
+            apple_clang_args(v("--target=x86_64-linux-gnu a.o -o a"), None, ld),
+            v("--target=x86_64-linux-gnu a.o -o a")
         );
         assert_eq!(apple_clang_args(v("--version"), None, ld), v("--version"));
         // No -arch but an SDK: arm64 for that SDK's platform.

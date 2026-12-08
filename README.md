@@ -114,8 +114,16 @@ xcodebuild -project ios/Runner.xcodeproj -scheme Runner -configuration Release \
   -archivePath build/Runner.xcarchive archive
 ```
 
-Flutter's scripts need `rsync`. Apps with plugins (CocoaPods or Flutter's
-Swift Package Manager integration) and Windows hosts aren't covered yet.
+Flutter's scripts need `rsync`. Apps with plugins build with Swift Build
+(above) after `pod install` in `ios/`, as conformance's `tdesign-flutter`
+does: CocoaPods builds the plugins (Objective-C and Swift) as frameworks,
+and Flutter's native-asset build hooks (such as Dart's `objective_c`
+package, which `shared_preferences` uses) compile and link their C and
+Objective-C with the `clang` that `xcrun --find clang` reports, a banane
+shim that adds the iOS linker. CocoaPods' script phases run their scripts
+by path, so where `/bin/sh` isn't bash (`banane doctor` warns), point it at
+bash. Flutter's Swift Package Manager integration and Windows hosts aren't
+covered yet.
 
 React Native's bundle phase runs the Hermes compiler from the macOS folder
 by default. Point it at the Linux build that `hermes-compiler` also ships,
