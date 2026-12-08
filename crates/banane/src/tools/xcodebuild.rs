@@ -343,7 +343,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                             .is_ok_and(|s| archs(&s).iter().any(|a| a.linker() != Linker::Lld))
                     }) =>
             {
-                // Architectures ld64.lld can't link (armv7) build with
+                // Architectures ld64.lld can't link (armv6, armv7) build with
                 // banane's own steps, which pick the linker per architecture;
                 // Swift Build always links with ld64.lld.
                 let dir = crate::engine::swift_build_dir().expect("checked");
@@ -1089,6 +1089,12 @@ impl<'a> Builder<'a> {
                 let mut t = s.clone();
                 t.set("ARCHS", a.name());
                 t.set("CURRENT_ARCH", a.name());
+                if let Some((major, minor)) = a.first_ios() {
+                    let target = t.get("IPHONEOS_DEPLOYMENT_TARGET");
+                    if env::version_key(&target) < vec![major, minor] {
+                        t.set("IPHONEOS_DEPLOYMENT_TARGET", format!("{major}.{minor}"));
+                    }
+                }
                 t
             })
             .collect();
@@ -1292,6 +1298,7 @@ impl<'a> Builder<'a> {
             }
         }
         if arch_settings.len() == 1 {
+            let s = &arch_settings[0];
             self.link(s, &objects[0], &link_extra[0], uses_cxx, uses_swift, &exe)?;
         } else {
             let mut thin = Vec::new();
@@ -1769,7 +1776,26 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        let deployment = env::version_key(&s.get("IPHONEOS_DEPLOYMENT_TARGET"));
+        let arc = s.bool("CLANG_ENABLE_OBJC_ARC");
+        // Before iOS 6, executables start through LC_UNIXTHREAD at `start`,
+        // which Xcode's SDKs have in crt1.o; banane builds its own.
+        if deployment < vec![6] && !arch(s).is_64_bit() {
+            args.push("-nostartfiles".into());
+            match crate::rt::startup(&self.tc.clang, &args[1], &s.get("SDKROOT")) {
+                Ok(a) => args.push(format!("-Wl,-force_load,{}", a.display())),
+                Err(e) => bail!("banane's startup code: {e:#}"),
+            }
+        }
         args.extend(objects.iter().map(|o| o.display().to_string()));
+        // Before iOS 5, libobjc has no ARC entry points; Xcode links
+        // libarclite for them, banane its own.
+        if arc && deployment < vec![5] {
+            match crate::rt::arclite(&self.tc.clang, &args[1], &s.get("SDKROOT")) {
+                Ok(a) => args.push(format!("-Wl,-force_load,{}", a.display())),
+                Err(e) => bail!("banane's ARC runtime: {e:#}"),
+            }
+        }
         args.extend(extra.iter().cloned());
         // What Xcode's toolchain links implicitly (clang's builtins for
         // availability checks, Swift's back-deployment libraries).
@@ -1812,7 +1838,9 @@ impl<'a> Builder<'a> {
         if cxx {
             args.push("-lc++".into());
         }
-        if s.bool("CLANG_ENABLE_OBJC_ARC") {
+        // -fobjc-arc has clang link its libarclite before iOS 9, which a
+        // Linux LLVM doesn't have; before iOS 5 banane links its own.
+        if arc && deployment >= vec![9] {
             args.push("-fobjc-arc".into());
         }
         args.extend(s.list("OTHER_LDFLAGS"));

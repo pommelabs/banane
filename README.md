@@ -27,6 +27,17 @@ from cctools-port by `scripts/build-ld64.sh`; point banane at it with
 `BANANE_LD64`. Swift for armv7 is not supported yet (iOS 10 has no Swift
 runtime), and these builds use banane's built-in steps, not Swift Build.
 
+The first iPhones and iPods (armv6: the original iPhone, iPhone 3G and the
+first two iPod touches) build the same way, with `-arch armv6` or
+`ARCHS = "armv6 armv7"` and an `IPHONEOS_DEPLOYMENT_TARGET` from 3.1 to
+4.2. Objective-C only. In a universal binary each slice gets at least its
+architecture's first deployment target (3.1 for armv6, 7.0 for arm64, as
+Xcode raised arm64's). For deployment targets before iOS 6 banane links
+its own `start` entry point (executables start through `LC_UNIXTHREAD`,
+not `LC_MAIN`; Xcode's SDKs have crt1.o), and for ARC code before iOS 5
+its own ARC entry points (`objc_retain` and the rest, which libobjc
+gained in iOS 5; Xcode links libarclite). `__weak` needs iOS 5.
+
 `xcodebuild -create-xcframework` bundles static libraries, dylibs or
 frameworks into an XCFramework, reading each one's platform and
 architectures from its Mach-O load commands, as Godot iOS plugins and other
