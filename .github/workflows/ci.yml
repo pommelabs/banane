@@ -126,8 +126,9 @@ jobs:
           if-no-files-found: ignore
 
   # Builds hello-objc for 32-bit and 64-bit iPhones (ARCHS = "armv7 arm64",
-  # iOS 10), linking armv7 with ld64 from cctools-port (cached), and checks
-  # the universal binary's slices and minimum iOS version.
+  # iOS 10) and for the first iPhones (armv6, iOS 3.1 and 4.2), linking
+  # 32-bit ARM with ld64 from cctools-port (cached), and checks each
+  # binary's slices, minimum iOS version and entry point.
   armv7:
     runs-on: ubuntu-24.04
     steps:
@@ -176,6 +177,20 @@ jobs:
           xcodebuild -project HelloObjC.xcodeproj -sdk iphoneos -configuration Release -arch armv7 \
             IPHONEOS_DEPLOYMENT_TARGET=10.0 CODE_SIGNING_ALLOWED=NO build
           "$GITHUB_WORKSPACE/scripts/check-armv7.sh" build/Release-iphoneos/HelloObjC.app/HelloObjC armv7 10.0
+      - name: Build hello-objc for armv6 and armv7 (iOS 4.2)
+        run: |
+          cd conformance/apps/hello-objc
+          rm -rf build
+          xcodebuild -project HelloObjC.xcodeproj -sdk iphoneos -configuration Release \
+            ARCHS="armv6 armv7" IPHONEOS_DEPLOYMENT_TARGET=4.2 CODE_SIGNING_ALLOWED=NO build
+          "$GITHUB_WORKSPACE/scripts/check-armv7.sh" build/Release-iphoneos/HelloObjC.app/HelloObjC "armv6 armv7" 4.2
+      - name: -arch armv6 builds a thin armv6 app (iPhone OS 3.1)
+        run: |
+          cd conformance/apps/hello-objc
+          rm -rf build
+          xcodebuild -project HelloObjC.xcodeproj -sdk iphoneos -configuration Release -arch armv6 \
+            IPHONEOS_DEPLOYMENT_TARGET=3.1 CODE_SIGNING_ALLOWED=NO build
+          "$GITHUB_WORKSPACE/scripts/check-armv7.sh" build/Release-iphoneos/HelloObjC.app/HelloObjC armv6 3.1
 
   # Builds the conformance Flutter apps: a release .ipa, which needs a Linux
   # gen_snapshot (scripts/flutter-gen-snapshot.sh, cached per Dart revision),

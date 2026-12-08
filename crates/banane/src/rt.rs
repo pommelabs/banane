@@ -13,6 +13,14 @@
 //!   runtime of OS versions older than any cerise targets, so here they
 //!   are empty.
 //!
+//! - For deployment targets before iOS 6, the program's entry point,
+//!   `start` (`crt1.o` in Xcode's SDKs, which cerise doesn't ship): those
+//!   systems start executables through `LC_UNIXTHREAD` rather than
+//!   `LC_MAIN`. See [`startup`].
+//! - For deployment targets before iOS 5, the ARC entry points
+//!   (`objc_retain`, `objc_storeStrong`, ...), which libobjc gained in
+//!   iOS 5; Xcode links `libarclite` for them. See [`arclite`].
+//!
 //! Each helper is its own archive member, so an app links only what it
 //! references, as with Xcode. The archive is built once per target triple
 //! into banane's home.
@@ -22,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Bumped when the sources change, so cached archives are rebuilt.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 const VERSION_CHECK: &str = r#"
 #include <stdint.h>
@@ -76,6 +84,121 @@ int32_t __isOSVersionAtLeast(int32_t major, int32_t minor, int32_t subminor) {
 }
 "#;
 
+/// The entry point for executables that start through `LC_UNIXTHREAD`
+/// (deployment targets before iOS 6). dyld jumps to `start` with the
+/// stack pointer at argc, then argv, envp and the "apple" strings, each
+/// list ending in NULL. It records them where libSystem finds them (the
+/// `__program_vars` section dyld hands libSystem's initializer) and calls
+/// exit(main(...)). 32-bit ARM only: every architecture that runs iOS 5 or
+/// earlier.
+const START_ASM: &str = r#"
+	.text
+	.align 2
+	.globl start
+	.code 32
+start:
+	ldr	r0, [sp]		@ argc
+	add	r1, sp, #4		@ argv
+	add	r2, r1, r0, lsl #2
+	add	r2, r2, #4		@ envp, past argv's NULL
+	mov	r3, r2
+1:	ldr	r12, [r3], #4		@ apple, past envp's NULL
+	cmp	r12, #0
+	bne	1b
+	bic	sp, sp, #7		@ the AAPCS wants an 8-byte aligned stack
+	bl	_banane_start
+2:	b	2b
+"#;
+
+const START_C: &str = r#"
+struct banane_mach_header;
+extern const struct banane_mach_header _mh_execute_header;
+int NXArgc;
+const char **NXArgv;
+const char **environ;
+const char *__progname;
+struct banane_program_vars {
+  const void *mh;
+  int *argc;
+  const char ***argv;
+  const char ***envp;
+  const char **progname;
+};
+__attribute__((used, section("__DATA,__program_vars")))
+static struct banane_program_vars banane_vars = {
+  &_mh_execute_header, &NXArgc, &NXArgv, &environ, &__progname,
+};
+extern int main(int, const char **, const char **, const char **);
+extern void exit(int) __attribute__((noreturn));
+__attribute__((noreturn, used))
+void banane_start(int argc, const char **argv, const char **envp, const char **apple) {
+  NXArgc = argc;
+  NXArgv = argv;
+  environ = envp;
+  const char *name = argv[0] ? argv[0] : "";
+  for (const char *p = name; *p; p++)
+    if (*p == '/') __progname = p + 1;
+  if (!__progname) __progname = name;
+  exit(main(argc, argv, envp, apple));
+}
+"#;
+
+/// ARC's entry points, for systems whose libobjc predates them (before
+/// iOS 5), written with plain messages as manual retain/release code would
+/// send them. `__weak` needs the runtime's help and clang refuses it for
+/// these targets, so there is nothing for it here.
+///
+/// clang 18 also leaves undefined references to the `llvm.objc.*`
+/// intrinsics' own names in objects built for these targets (nothing
+/// calls them); defining those names keeps ld64 from failing on them.
+const ARCLITE: &str = r#"
+typedef struct banane_objc_object *id;
+typedef struct banane_objc_selector *SEL;
+extern id objc_msgSend(id, SEL, ...);
+extern SEL sel_registerName(const char *);
+extern id objc_getClass(const char *);
+extern void *_Block_copy(const void *) __attribute__((weak_import));
+#define SEND(o, name) ({ static SEL s; if (!s) s = sel_registerName(name); \
+  ((id (*)(id, SEL))objc_msgSend)((o), s); })
+
+id objc_retain(id o) { return o ? SEND(o, "retain") : o; }
+void objc_release(id o) { if (o) SEND(o, "release"); }
+id objc_autorelease(id o) { return o ? SEND(o, "autorelease") : o; }
+id objc_retainAutorelease(id o) { return objc_autorelease(objc_retain(o)); }
+id objc_autoreleaseReturnValue(id o) { return objc_autorelease(o); }
+id objc_retainAutoreleaseReturnValue(id o) { return objc_autorelease(objc_retain(o)); }
+id objc_retainAutoreleasedReturnValue(id o) { return objc_retain(o); }
+id objc_claimAutoreleasedReturnValue(id o) { return objc_retain(o); }
+id objc_unsafeClaimAutoreleasedReturnValue(id o) { return o; }
+void objc_storeStrong(id *p, id o) {
+  id old = *p;
+  *p = objc_retain(o);
+  objc_release(old);
+}
+id objc_retainBlock(id b) { return b ? (id)_Block_copy(b) : b; }
+void *objc_autoreleasePoolPush(void) {
+  return SEND(SEND(objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+}
+void objc_autoreleasePoolPop(void *pool) { SEND((id)pool, "drain"); }
+
+#define INTRINSIC(ret, name, params, args) \
+  ret banane_llvm_##name params __asm("_llvm.objc." #name); \
+  ret banane_llvm_##name params { return objc_##name args; }
+INTRINSIC(id, retain, (id o), (o))
+INTRINSIC(void, release, (id o), (o))
+INTRINSIC(id, autorelease, (id o), (o))
+INTRINSIC(id, retainAutorelease, (id o), (o))
+INTRINSIC(id, autoreleaseReturnValue, (id o), (o))
+INTRINSIC(id, retainAutoreleaseReturnValue, (id o), (o))
+INTRINSIC(id, retainAutoreleasedReturnValue, (id o), (o))
+INTRINSIC(id, claimAutoreleasedReturnValue, (id o), (o))
+INTRINSIC(id, unsafeClaimAutoreleasedReturnValue, (id o), (o))
+INTRINSIC(void, storeStrong, (id *p, id o), (p, o))
+INTRINSIC(id, retainBlock, (id b), (b))
+INTRINSIC(void *, autoreleasePoolPush, (void), ())
+INTRINSIC(void, autoreleasePoolPop, (void *p), (p))
+"#;
+
 /// Swift's back-deployment libraries, by the name their force-load symbol
 /// carries.
 const SWIFT_COMPAT: &[&str] = &[
@@ -91,33 +214,72 @@ const SWIFT_COMPAT: &[&str] = &[
 /// The runtime archive for `target` (a clang target triple such as
 /// `arm64-apple-ios27.0-simulator`), building it if needed.
 pub fn archive(clang: &Path, target: &str, sdk: &str) -> Result<PathBuf> {
-    // The deployment version doesn't change the code; key on the rest.
-    let key: String = target
-        .chars()
-        .filter(|c| !c.is_ascii_digit() && *c != '.')
-        .collect();
+    let mut sources = vec![("version_check.c".to_string(), VERSION_CHECK.to_string())];
+    for lib in SWIFT_COMPAT {
+        sources.push((
+            format!("{lib}.c"),
+            format!("char banane_{lib} __asm(\"__swift_FORCE_LOAD_$_{lib}\") = 0;\n"),
+        ));
+    }
+    build(clang, target, sdk, "libbanane_rt.a", &sources)
+}
+
+/// An archive with the entry point `start`, for executables whose
+/// deployment target predates iOS 6 (see [`START_ASM`]). Link it with
+/// `-force_load` and clang's `-nostartfiles`.
+pub fn startup(clang: &Path, target: &str, sdk: &str) -> Result<PathBuf> {
+    build(
+        clang,
+        target,
+        sdk,
+        "libbanane_start.a",
+        &[
+            ("start.s".into(), START_ASM.into()),
+            ("start_main.c".into(), START_C.into()),
+        ],
+    )
+}
+
+/// An archive with ARC's entry points, for ARC code whose deployment
+/// target predates iOS 5 (see [`ARCLITE`]). Link it with `-force_load`, as
+/// Xcode links libarclite, so its definitions win over libobjc's.
+pub fn arclite(clang: &Path, target: &str, sdk: &str) -> Result<PathBuf> {
+    build(
+        clang,
+        target,
+        sdk,
+        "libbanane_arclite.a",
+        &[("arclite.c".into(), ARCLITE.into())],
+    )
+}
+
+/// Compiles `sources` (named with their extension, `.c` or `.s`) for
+/// `target` into the archive `name` in banane's home, once per target.
+fn build(
+    clang: &Path,
+    target: &str,
+    sdk: &str,
+    name: &str,
+    sources: &[(String, String)],
+) -> Result<PathBuf> {
+    // Keyed on the whole triple: ld64 warns about objects built for a
+    // later deployment target than the link's.
+    let key = target;
     let dir = crate::env::home()
         .join("rt")
         .join(format!("v{VERSION}-{key}"));
-    let out = dir.join("libbanane_rt.a");
+    let out = dir.join(name);
     if out.is_file() {
         return Ok(out);
     }
     let ar = crate::env::llvm_tool("llvm-ar")
         .ok_or_else(|| anyhow!("llvm-ar was not found; install LLVM"))?;
-    let work = dir.join(format!("work-{}", std::process::id()));
+    let work = dir.join(format!("work-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
-    let mut sources = vec![("version_check".to_string(), VERSION_CHECK.to_string())];
-    for lib in SWIFT_COMPAT {
-        sources.push((
-            lib.to_string(),
-            format!("char banane_{lib} __asm(\"__swift_FORCE_LOAD_$_{lib}\") = 0;\n"),
-        ));
-    }
     let mut objects = Vec::new();
-    for (name, text) in &sources {
-        let src = work.join(format!("{name}.c"));
-        let obj = work.join(format!("{name}.o"));
+    for (file, text) in sources {
+        let src = work.join(file);
+        let obj = src.with_extension("o");
         std::fs::write(&src, text)?;
         let mut cmd = Command::new(clang);
         cmd.args(["-target", target, "-isysroot", sdk, "-O2", "-c"]);
@@ -132,13 +294,13 @@ pub fn archive(clang: &Path, target: &str, sdk: &str) -> Result<PathBuf> {
             .with_context(|| format!("running {}", clang.display()))?;
         if !o.status.success() {
             bail!(
-                "compiling banane's runtime ({name}): {}",
+                "compiling banane's runtime ({file}): {}",
                 String::from_utf8_lossy(&o.stderr)
             );
         }
         objects.push(obj);
     }
-    let tmp = work.join("libbanane_rt.a");
+    let tmp = work.join(name);
     let o = Command::new(&ar)
         .args(["rcs", "--format=darwin"])
         .arg(&tmp)

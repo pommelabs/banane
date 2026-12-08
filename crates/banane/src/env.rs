@@ -448,7 +448,7 @@ fn where_(dir: &Option<PathBuf>) -> String {
     }
 }
 
-/// Apple's open-source ld64, which links 32-bit ARM (armv7); LLVM's
+/// Apple's open-source ld64, which links 32-bit ARM (armv6, armv7); LLVM's
 /// ld64.lld cannot. On Linux it comes from cctools-port, installed as
 /// `ld64` or with a target prefix such as `arm-apple-darwin11-ld`.
 /// `BANANE_LD64` or the config's `ld64` names it; otherwise PATH is searched.
