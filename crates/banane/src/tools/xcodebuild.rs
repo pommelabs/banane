@@ -1458,6 +1458,12 @@ impl<'a> Builder<'a> {
             args.push("-include".into());
             args.push(p.display().to_string());
         }
+        // Xcode's YES_AGGRESSIVE warns about every API newer than the
+        // deployment target, not only those from iOS 11 on (clang's
+        // default), which is what catches iOS 4 to 10 APIs in armv6 builds.
+        if s.get("CLANG_WARN_UNGUARDED_AVAILABILITY") == "YES_AGGRESSIVE" {
+            args.push("-Wunguarded-availability".into());
+        }
         args.extend(s.list("WARNING_CFLAGS"));
         args.extend(s.list("OTHER_CFLAGS"));
         if lang.contains("++") {

@@ -36,7 +36,10 @@ Xcode raised arm64's). For deployment targets before iOS 6 banane links
 its own `start` entry point (executables start through `LC_UNIXTHREAD`,
 not `LC_MAIN`; Xcode's SDKs have crt1.o), and for ARC code before iOS 5
 its own ARC entry points (`objc_retain` and the rest, which libobjc
-gained in iOS 5; Xcode links libarclite). `__weak` needs iOS 5.
+gained in iOS 5; Xcode links libarclite). `__weak` needs iOS 5. Set
+`CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE` to have clang warn
+about every API newer than the deployment target (by default it warns only
+about those from iOS 11 on).
 
 `xcodebuild -create-xcframework` bundles static libraries, dylibs or
 frameworks into an XCFramework, reading each one's platform and
