@@ -60,6 +60,18 @@ jobs:
           swiftc=$(find "$LOCALAPPDATA/Programs/Swift" "/c/Program Files/Swift" "/c/Library" -name swiftc.exe 2>/dev/null | head -n 1 || true)
           echo "swiftc: $swiftc"; ls "$LOCALAPPDATA/Programs/Swift/Platforms"/*/ || true
           target/release/banane toolchain use-swift "$(dirname "$(dirname "$swiftc")")"
+      # Keep the shared module cache (the SDK modules swiftc and clang
+      # build) between runs. The compilers check a cached module against
+      # the times of the SDK files it was built from, which a fresh checkout
+      # resets, so pin those first.
+      - name: Pin cerise's file times
+        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+      - name: Restore the module cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/banane/ModuleCache.noindex
+          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-
       - name: Build conformance apps
         run: |
           # The Swift installer sets SDKROOT to its Windows SDK for new shells.
@@ -301,6 +313,18 @@ jobs:
         env:
           PYTHONUTF8: "1"
         run: BANANE_GEN_SNAPSHOT="$RUNNER_TEMP/gen_snapshot.exe" scripts/flutter-gen-snapshot.sh "$RUNNER_TEMP/flutter"
+      # Keep the shared module cache (the SDK modules swiftc and clang
+      # build) between runs. The compilers check a cached module against
+      # the times of the SDK files it was built from, which a fresh checkout
+      # resets, so pin those first.
+      - name: Pin cerise's file times
+        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+      - name: Restore the module cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/banane/ModuleCache.noindex
+          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
