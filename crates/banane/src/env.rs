@@ -34,6 +34,18 @@ pub fn home() -> PathBuf {
     PathBuf::from(user).join(".banane")
 }
 
+/// The module cache every build shares: the Swift and Clang modules built
+/// from the SDK (Foundation, UIKit, SwiftUI and so on), which take most of a
+/// small Swift app's build. Xcode shares one across projects in its default
+/// DerivedData folder; banane shares one across all builds, including those
+/// given their own `-derivedDataPath`, as conformance and App Centre run
+/// them. The compilers key each module by its flags and SDK, lock it while
+/// building it, and prune modules unused for four days. A project or a
+/// command-line `MODULE_CACHE_DIR` still wins.
+pub fn module_cache_dir() -> PathBuf {
+    home().join("ModuleCache.noindex")
+}
+
 /// The banane home a tool was run from: the nearest directory above the
 /// program, as invoked (not with links resolved), that has a `config.json`.
 fn invoked_home() -> Option<PathBuf> {

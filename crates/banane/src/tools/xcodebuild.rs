@@ -885,7 +885,10 @@ fn defaults(
         "$(TARGET_TEMP_DIR)/DerivedSources".into(),
     );
     put("OBJECT_FILE_DIR", "$(TARGET_TEMP_DIR)/Objects".into());
-    put("MODULE_CACHE_DIR", "$(OBJROOT)/ModuleCache.noindex".into());
+    put(
+        "MODULE_CACHE_DIR",
+        crate::env::module_cache_dir().display().to_string(),
+    );
     put("WRAPPER_EXTENSION", "app".into());
     put("WRAPPER_SUFFIX", ".app".into());
     put("WRAPPER_NAME", "$(PRODUCT_NAME).app".into());
@@ -954,10 +957,6 @@ fn defaults(
         l.insert(
             "OBJROOT".to_string(),
             format!("{}/Build/Intermediates.noindex", dd.display()),
-        );
-        l.insert(
-            "MODULE_CACHE_DIR".to_string(),
-            format!("{}/ModuleCache.noindex", dd.display()),
         );
         s.push_layer(l);
     }

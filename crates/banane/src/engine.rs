@@ -114,6 +114,12 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
                 .display()
                 .to_string(),
         ),
+        // Shared across builds (see env::module_cache_dir); Swift Build
+        // would otherwise keep one per derived data folder.
+        (
+            "MODULE_CACHE_DIR".into(),
+            crate::env::module_cache_dir().display().to_string(),
+        ),
         ("LM_SKIP_METADATA_EXTRACTION".into(), "YES".into()),
         ("DONT_RUN_SWIFT_STDLIB_TOOL".into(), "YES".into()),
         ("SWIFT_PRECOMPILE_BRIDGING_HEADER".into(), "NO".into()),
