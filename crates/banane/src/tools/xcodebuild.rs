@@ -7,6 +7,7 @@
 //! application targets, and `-create-xcframework` (in `xcframework.rs`).
 //! Anything else is reported as a gap.
 
+use crate::arch::{Arch, Linker};
 use crate::diag::{gaps_from_clang, gaps_from_linker, gaps_from_swiftc};
 use crate::env::{self, Sdk, Toolchain};
 use crate::sign::{sign, SignRequest};
@@ -70,8 +71,12 @@ fn parse_args(args: &[String]) -> Result<Opts> {
             "-sdk" => o.sdk = Some(next(&mut i)?),
             "-arch" => {
                 let arch = next(&mut i)?;
-                if arch != "arm64" && arch != "x86_64" && arch != "armv7" {
-                    bail!("architecture {arch} is not supported; use arm64 or armv7 (or x86_64 for the simulator)");
+                if Arch::parse(&arch).is_none() {
+                    let names: Vec<&str> = Arch::ALL.iter().map(|a| a.name()).collect();
+                    bail!(
+                        "architecture {arch} is not supported; use one of {}",
+                        names.join(", ")
+                    );
                 }
                 o.overrides.push(("ARCHS".into(), arch));
             }
@@ -335,11 +340,12 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                             .and_then(|t| {
                                 settings_for(&project, &t, &configuration, &sdk, &o, action)
                             })
-                            .is_ok_and(|s| archs(&s).iter().any(|a| a == "armv7"))
+                            .is_ok_and(|s| archs(&s).iter().any(|a| a.linker() != Linker::Lld))
                     }) =>
             {
-                // armv7 builds use banane's own steps: Swift Build would link
-                // with ld64.lld, which has no 32-bit ARM.
+                // Architectures ld64.lld can't link (armv7) build with
+                // banane's own steps, which pick the linker per architecture;
+                // Swift Build always links with ld64.lld.
                 let dir = crate::engine::swift_build_dir().expect("checked");
                 let first = project.target(&target_names[0])?;
                 let s0 = settings_for(&project, &first, &configuration, &sdk, &o, action)?;
@@ -864,10 +870,15 @@ fn defaults(
     put("ARCHS_STANDARD", "arm64".into());
     put("CURRENT_ARCH", "arm64".into());
     put("VALID_ARCHS", "arm64".into());
-    if !simulator {
-        put("ARCHS_STANDARD_32_BIT", "armv7".into());
-        put("ARCHS_STANDARD_32_64_BIT", "armv7 arm64".into());
-    }
+    let names = |v: Vec<Arch>| v.iter().map(|a| a.name()).collect::<Vec<_>>().join(" ");
+    put(
+        "ARCHS_STANDARD_32_BIT",
+        names(Arch::standard(simulator, false)),
+    );
+    put(
+        "ARCHS_STANDARD_32_64_BIT",
+        names(Arch::standard(simulator, true)),
+    );
     put(
         "IPHONEOS_DEPLOYMENT_TARGET",
         sdk.default_deployment_target(),
@@ -1070,19 +1081,20 @@ impl<'a> Builder<'a> {
         let app = PathBuf::from(s.get("CONFIGURATION_BUILD_DIR")).join(s.get("WRAPPER_NAME"));
         // One pass of compiling and linking per architecture, each with its
         // own settings (CURRENT_ARCH, so [arch=...] conditions apply), then
-        // lipo, as Xcode does for ARCHS = "armv7 arm64".
+        // lipo, as Xcode does for ARCHS = "armv7 arm64". What differs per
+        // architecture is in crate::arch.
         let arch_settings: Vec<Settings> = archs(s)
             .into_iter()
             .map(|a| {
                 let mut t = s.clone();
-                t.set("ARCHS", a.clone());
-                t.set("CURRENT_ARCH", a);
+                t.set("ARCHS", a.name());
+                t.set("CURRENT_ARCH", a.name());
                 t
             })
             .collect();
         let objdirs: Vec<PathBuf> = arch_settings
             .iter()
-            .map(|t| PathBuf::from(t.get("OBJECT_FILE_DIR")).join(arch(t)))
+            .map(|t| PathBuf::from(t.get("OBJECT_FILE_DIR")).join(arch(t).name()))
             .collect();
         let objdir = objdirs[0].clone();
         std::fs::create_dir_all(&app)?;
@@ -1122,12 +1134,15 @@ impl<'a> Builder<'a> {
             .map(|f| f.path.clone())
             .collect();
         let uses_swift = !swift_files.is_empty();
-        if uses_swift && arch_settings.iter().any(|t| arch(t) == "armv7") {
-            // iOS 10 has no Swift runtime: apps would have to bundle one.
+        if let Some(a) = arch_settings
+            .iter()
+            .map(arch)
+            .find(|a| uses_swift && !a.supports_swift())
+        {
             self.unsupported(
                 "compile",
-                "Swift for armv7",
-                "building Swift sources for 32-bit devices (armv7)",
+                &format!("Swift for {a}"),
+                &format!("building Swift sources for {a}"),
             );
             bail!("unsupported target");
         }
@@ -1313,7 +1328,7 @@ impl<'a> Builder<'a> {
     ) -> Result<()> {
         let dir = abs(&f.path);
         let variant = (s.get("PLATFORM_NAME") == "iphonesimulator").then_some("simulator");
-        let lib = xcframework_library(&dir, "ios", variant, &arch(s))
+        let lib = xcframework_library(&dir, "ios", variant, arch(s).name())
             .with_context(|| format!("reading {}", dir.join("Info.plist").display()))?;
         let Some(lib) = lib else {
             self.unsupported(
@@ -1728,26 +1743,30 @@ impl<'a> Builder<'a> {
         exe: &Path,
     ) -> Result<()> {
         let mut args = self.base_clang_args(s);
-        if arch(s) == "armv7" {
-            // LLVM's ld64.lld has no 32-bit ARM support; Apple's
-            // open-source ld64 (cctools-port on Linux) links it.
-            let Some(ld64) = env::apple_ld64() else {
-                self.unsupported(
-                    "link",
-                    "armv7 linker",
-                    "linking armv7 needs Apple's ld64 (cctools-port); set BANANE_LD64 to it",
-                );
-                bail!("linking failed");
-            };
-            args.push(format!("-fuse-ld={}", ld64.display()));
-            // clang tells ld64 only the deployment target; give it the SDK
-            // version too, as Xcode does.
-            args.push(format!("-Wl,-sdk_version,{}", s.get("SDK_VERSION")));
-        } else {
-            args.push("-fuse-ld=lld".into());
-            let (ld, ld_pre) = &self.tc.ld;
-            if ld_pre.is_empty() {
-                args.push(format!("--ld-path={}", ld.display()));
+        match arch(s).linker() {
+            Linker::AppleLd64 => {
+                let Some(ld64) = env::apple_ld64() else {
+                    self.unsupported(
+                        "link",
+                        &format!("{} linker", arch(s)),
+                        &format!(
+                            "linking {} needs Apple's ld64 (scripts/build-ld64.sh); set BANANE_LD64 to it",
+                            arch(s)
+                        ),
+                    );
+                    bail!("linking failed");
+                };
+                args.push(format!("-fuse-ld={}", ld64.display()));
+                // clang tells ld64 only the deployment target; give it the
+                // SDK version too, as Xcode does.
+                args.push(format!("-Wl,-sdk_version,{}", s.get("SDK_VERSION")));
+            }
+            Linker::Lld => {
+                args.push("-fuse-ld=lld".into());
+                let (ld, ld_pre) = &self.tc.ld;
+                if ld_pre.is_empty() {
+                    args.push(format!("--ld-path={}", ld.display()));
+                }
             }
         }
         args.extend(objects.iter().map(|o| o.display().to_string()));
@@ -2442,39 +2461,47 @@ fn entitlements_xml(s: &Settings) -> Result<Option<String>> {
     Ok(Some(String::from_utf8(buf)?))
 }
 
-/// The architecture of one build pass: the first of `ARCHS`.
-fn arch(s: &Settings) -> String {
+/// The architecture of one build pass: the first of `ARCHS` that banane
+/// knows, or arm64.
+fn arch(s: &Settings) -> Arch {
     s.list("ARCHS")
-        .into_iter()
-        .next()
-        .filter(|a| a == "x86_64" || a == "armv7")
-        .unwrap_or_else(|| "arm64".into())
+        .iter()
+        .find_map(|a| Arch::parse(a))
+        .unwrap_or(Arch::Arm64)
 }
 
-/// The architectures to build, one pass each. Device builds honour
-/// `ARCHS = "armv7 arm64"` (a universal binary for 32- and 64-bit
-/// iPhones); otherwise banane builds one architecture, as before.
-fn archs(s: &Settings) -> Vec<String> {
-    let listed = s.list("ARCHS");
-    if s.get("PLATFORM_NAME") == "iphoneos" && listed.iter().any(|a| a == "armv7") {
-        return ["armv7", "arm64"]
-            .into_iter()
-            .filter(|a| listed.iter().any(|l| l == a))
-            .map(String::from)
-            .collect();
+/// The architectures to build, one pass each. Device builds build every
+/// device architecture in `ARCHS` into one universal binary
+/// (`ARCHS = "armv7 arm64"`); the simulator builds one, as with Xcode's
+/// ONLY_ACTIVE_ARCH.
+fn archs(s: &Settings) -> Vec<Arch> {
+    if s.get("PLATFORM_NAME") != "iphoneos" {
+        return vec![arch(s)];
     }
-    vec![arch(s)]
+    let listed = s.list("ARCHS");
+    let v: Vec<Arch> = Arch::ALL
+        .into_iter()
+        .filter(|a| a.runs_on(false) && listed.iter().any(|l| l == a.name()))
+        .collect();
+    if v.is_empty() {
+        vec![Arch::Arm64]
+    } else {
+        v
+    }
 }
 
-/// 32-bit iOS ends at iOS 10: clang refuses armv7 with a later deployment
-/// target, so say so in Xcode's terms first.
+/// An architecture an iOS release dropped can't target later releases
+/// (clang refuses armv7 after iOS 10): say so in Xcode's terms first.
 fn check_arch_deployment_target(s: &Settings) -> Result<()> {
     let target = s.get("IPHONEOS_DEPLOYMENT_TARGET");
-    if arch(s) == "armv7" && env::version_key(&target) >= vec![11] {
-        bail!(
-            "armv7 needs IPHONEOS_DEPLOYMENT_TARGET 10.3 or earlier (it is {target}); \
-             32-bit iOS ends at iOS 10"
-        );
+    let a = arch(s);
+    if let Some(last) = a.last_ios() {
+        if env::version_key(&target) > vec![last, 99] {
+            bail!(
+                "{a} needs IPHONEOS_DEPLOYMENT_TARGET {last}.x or earlier (it is {target}); \
+                 iOS {last} is the last to run {a}"
+            );
+        }
     }
     Ok(())
 }
