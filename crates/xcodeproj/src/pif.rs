@@ -535,8 +535,19 @@ impl<'a> Pif<'a> {
         match isa {
             "PBXShellScriptBuildPhase" => {
                 d["name"] = p.get_str("name").unwrap_or("Run Script").into();
-                d["shellPath"] = p.get_str("shellPath").unwrap_or("/bin/sh").into();
-                d["scriptContents"] = p.get_str("shellScript").unwrap_or("").into();
+                let shell = p.get_str("shellPath").unwrap_or("/bin/sh");
+                let script = p.get_str("shellScript").unwrap_or("");
+                // bash where /bin/sh is dash, as the native engine does.
+                match crate::shell::bash_for_sh(shell) {
+                    Some(bash) => {
+                        d["shellPath"] = bash.as_str().into();
+                        d["scriptContents"] = crate::shell::sh_to_bash(script, &bash).into();
+                    }
+                    None => {
+                        d["shellPath"] = shell.into();
+                        d["scriptContents"] = script.into();
+                    }
+                }
                 d["inputFilePaths"] = strs(p.get("inputPaths")).into();
                 d["outputFilePaths"] = strs(p.get("outputPaths")).into();
                 d["inputFileListPaths"] = strs(p.get("inputFileListPaths")).into();
