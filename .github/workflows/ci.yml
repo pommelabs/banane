@@ -192,13 +192,43 @@ jobs:
             IPHONEOS_DEPLOYMENT_TARGET=3.1 CODE_SIGNING_ALLOWED=NO build
           "$GITHUB_WORKSPACE/scripts/check-armv7.sh" build/Release-iphoneos/HelloObjC.app/HelloObjC armv6 3.1
 
-  # armv7 through Swift Build (from iOS 6, see needs_own_steps in
-  # tools/xcodebuild.rs): a single-project app, and a CocoaPods app
-  # (React Native 0.63) as a universal armv7 and arm64 build. Linked with
-  # Apple's ld64, as in the armv7 job.
-  armv7-swift-build:
+  # The conformance apps that need Swift Build (CocoaPods workspaces,
+  # Swift packages, upstream apps), one job each, with every variant an app
+  # lists (hello-expo40's ios10-armv7: React Native 0.63 for armv7 and
+  # arm64). Plus hello-objc for armv7 and arm64 through Swift Build.
+  swift-build-apps:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/conformance
+      - id: list
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import glob, json, os
+          include = [{"app": "hello-objc", "variant": "armv7-swift-build", "flutter": False}]
+          for p in sorted(glob.glob("apps/*/app.json")):
+              d = json.load(open(p))
+              req = d.get("requires", [])
+              if "swift-build" not in req:
+                  continue
+              app = os.path.basename(os.path.dirname(p))
+              for v in [""] + [v["name"] for v in d.get("variants", [])]:
+                  include.append({"app": app, "variant": v, "flutter": "flutter" in req})
+          print("matrix=" + json.dumps({"include": include}))
+          PY
+          cat "$GITHUB_OUTPUT"
+
+  swift-build:
+    needs: swift-build-apps
+    name: swift-build (${{ matrix.app }}${{ matrix.variant && format(', {0}', matrix.variant) || '' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.swift-build-apps.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -209,6 +239,8 @@ jobs:
         with:
           repository: pommelabs/conformance
           path: conformance
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install clang, lld, ld64's dependencies and CocoaPods
@@ -243,9 +275,40 @@ jobs:
         run: scripts/build-swift-build.sh "$PWD/swift-build"
       - uses: actions/cache/save@v4
         if: steps.swbuild-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         with:
           path: swift-build/.build
           key: swbuild-linux-swift-6.4.3-RELEASE-${{ hashFiles('patches/swift-build/**', 'scripts/build-swift-build.sh') }}
+      - name: Find the Flutter version
+        if: matrix.flutter
+        run: |
+          version=$(python3 -c "import json; print(json.load(open('conformance/apps/${{ matrix.app }}/app.json'))['flutter_version'])")
+          echo "FLUTTER_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install Flutter
+        if: matrix.flutter
+        run: |
+          curl -sSfL "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
+          echo "DART_REVISION=$(grep -oP "'dart_revision': '\\K[0-9a-f]{40}" "$RUNNER_TEMP/flutter/DEPS")" >> "$GITHUB_ENV"
+      # Built by the flutter job, which shares this cache key.
+      - name: Restore gen_snapshot
+        if: matrix.flutter
+        id: gen-snapshot
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/gen_snapshot
+          key: gen-snapshot-ios-arm64-${{ env.DART_REVISION }}-${{ hashFiles('scripts/flutter-gen-snapshot.sh') }}
+      - name: Build gen_snapshot for iOS
+        if: matrix.flutter && steps.gen-snapshot.outputs.cache-hit != 'true'
+        run: |
+          scripts/flutter-gen-snapshot.sh "$RUNNER_TEMP/flutter" "$RUNNER_TEMP/gen-snapshot-work"
+          cp "$RUNNER_TEMP/gen-snapshot-work/out/$DART_REVISION/gen_snapshot" "$RUNNER_TEMP/gen_snapshot"
+          rm -rf "$RUNNER_TEMP/gen-snapshot-work"
+      - name: Install gen_snapshot
+        if: matrix.flutter
+        run: BANANE_GEN_SNAPSHOT="$RUNNER_TEMP/gen_snapshot" scripts/flutter-gen-snapshot.sh "$RUNNER_TEMP/flutter"
       - name: Build and install banane
         run: |
           cargo build --release
@@ -254,6 +317,9 @@ jobs:
           echo "BANANE_LD64=$RUNNER_TEMP/ld64/bin/arm-apple-darwin11-ld" >> "$GITHUB_ENV"
           target/release/banane install-tools "$BANANE_HOME/bin"
           echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
+          # Script phases run /usr/libexec/PlistBuddy by path (install-tools
+          # says so).
+          sudo ln -sf "$PWD/target/release/banane" /usr/libexec/PlistBuddy
           # LLVM's clang and lld before the Swift toolchain's, whose lld
           # doesn't link for iOS.
           llvm=$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | sort -V | tail -n 1)")
@@ -263,21 +329,34 @@ jobs:
           target/release/banane toolchain use-swift "$RUNNER_TEMP/swift-6.4.3-RELEASE-ubuntu24.04/usr"
           target/release/banane toolchain use-swift-build swift-build/.build/release
           target/release/banane doctor
+      - name: Pin cerise's file times
+        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+      - name: Restore the module cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/banane/ModuleCache.noindex
+          key: module-cache-${{ runner.os }}-swift-build-${{ matrix.app }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-swift-build-${{ matrix.app }}-
       - name: Build hello-objc for armv7 and arm64 with Swift Build
+        if: matrix.variant == 'armv7-swift-build'
         run: |
           cd conformance/apps/hello-objc
           xcodebuild -project HelloObjC.xcodeproj -sdk iphoneos -configuration Release \
             ARCHS="armv7 arm64" IPHONEOS_DEPLOYMENT_TARGET=10.0 CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/objc.log"
           grep -q SwiftBuild "$RUNNER_TEMP/objc.log" || { echo "did not build with Swift Build" >&2; exit 1; }
           "$GITHUB_WORKSPACE/scripts/check-armv7.sh" build/Release-iphoneos/HelloObjC.app/HelloObjC "armv7 arm64" 10.0
-      - name: Build hello-expo40 for armv7 and arm64 (CocoaPods)
+      - name: Build ${{ matrix.app }}
+        if: matrix.variant != 'armv7-swift-build'
         env:
           LANG: C.UTF-8
           LC_ALL: C.UTF-8
+          CHECK_APP_VARIANT: ${{ matrix.variant }}
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
-          CHECK_APP_VARIANT=ios10-armv7 conformance/scripts/check-app.sh conformance/apps/hello-expo40 "$RUNNER_TEMP/out/hello-expo40" ||
-            { [ -s "$BANANE_GAPS_FILE" ] && cat "$BANANE_GAPS_FILE"; exit 1; }
+          status=0
+          conformance/scripts/check-app.sh "conformance/apps/${{ matrix.app }}" "$RUNNER_TEMP/out" || status=1
+          if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
+          exit $status
 
   # Builds the conformance Flutter apps: a release .ipa, which needs a Linux
   # gen_snapshot (scripts/flutter-gen-snapshot.sh, cached per Dart revision),
