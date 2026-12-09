@@ -10,6 +10,11 @@
 #         without Darwin's headers
 #   0002  on Windows, survive sharing violations when writing and reading
 #         clang scan results (.scan, .o.scan)
+#   0003  ask an external tool (SWBUILD_PROVISIONING_INPUTS_TOOL) for a
+#         target's signing identity, profile and entitlements, as Xcode's IDE
+#         answers them, so swbuild can sign with real certificates
+#   0004  find derq (DER entitlements) on the executable search paths,
+#         not only in /usr/bin
 #
 # The patches are meant for upstream; once a Swift Build release has them,
 # this script needs no patches for it.

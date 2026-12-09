@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: banane <banane@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 +0000
+Subject: [PATCH] swbuild: ask an external tool for provisioning inputs
+
+swbuild answers Swift Build's provisioning-inputs request itself only for
+ad hoc signing ("-") and fails for any other CODE_SIGN_IDENTITY. On a Mac
+the IDE answers it. With SWBUILD_PROVISIONING_INPUTS_TOOL set, swbuild runs
+that tool with the path of an XML plist holding the target's provisioning
+source data and reads the inputs (identity hash and name, profile name,
+UUID and path, signed and simulated entitlements, prefixes, errors and
+warnings) from its stdout as an XML plist, so command-line builds can sign
+with real certificates and profiles.
+---
+diff --git a/Sources/SwiftBuild/ConsoleCommands/SWBServiceConsoleBuildCommand.swift b/Sources/SwiftBuild/ConsoleCommands/SWBServiceConsoleBuildCommand.swift
+index bfd26de..95458e2 100644
+--- a/Sources/SwiftBuild/ConsoleCommands/SWBServiceConsoleBuildCommand.swift
++++ b/Sources/SwiftBuild/ConsoleCommands/SWBServiceConsoleBuildCommand.swift
+@@ -502,11 +502,95 @@ private final class PlanningOperationDelegate: SWBPlanningOperationDelegate, Sen
+             return SWBProvisioningTaskInputs(identityHash: "-", identityName: "-", profileName: nil, profileUUID: nil, profilePath: nil, designatedRequirements: nil, signedEntitlements: signedEntitlements.merging(provisioningSourceData.sdkRoot.contains("simulator") ? ["get-task-allow": .plBool(true)] : [:], uniquingKeysWith: { _, new  in new }), simulatedEntitlements: simulatedEntitlements, appIdentifierPrefix: nil, teamIdentifierPrefix: nil, isEnterpriseTeam: nil, keychainPath: nil, errors: [], warnings: [])
+         } else if identity.isEmpty {
+             return SWBProvisioningTaskInputs()
++        } else if let tool = getEnvironmentVariable("SWBUILD_PROVISIONING_INPUTS_TOOL"), !tool.isEmpty {
++            return externalProvisioningInputs(tool: tool, targetGUID: targetGUID, sourceData: provisioningSourceData)
+         } else {
+             return SWBProvisioningTaskInputs(identityHash: "-", errors: [["description": "unable to supply accurate provisioning inputs for CODE_SIGN_IDENTITY=\(identity)\""]])
+         }
+     }
+ 
++    /// Asks an external tool for the provisioning inputs, as an IDE answers
++    /// them: which identity, which profile, which entitlements. The tool is
++    /// run with the path of an XML property list describing the target (the
++    /// provisioning source data) and prints an XML property list with the
++    /// inputs (`identityHash`, `identityName`, `profileName`, `profileUUID`,
++    /// `profilePath`, `designatedRequirements`, `signedEntitlements`,
++    /// `simulatedEntitlements`, `appIdentifierPrefix`,
++    /// `teamIdentifierPrefix`, `isEnterpriseTeam`, `keychainPath`, and
++    /// `errors` and `warnings` as arrays of strings).
++    private func externalProvisioningInputs(tool: String, targetGUID: String, sourceData data: SWBProvisioningTaskInputsSourceData) -> SWBProvisioningTaskInputs {
++        func dict(_ d: [String: SWBPropertyListItem]?) -> SWBPropertyListItem { .plDict(d ?? [:]) }
++        let request: SWBPropertyListItem = .plDict([
++            "targetGUID": .plString(targetGUID),
++            "configurationName": .plString(data.configurationName),
++            "bundleIdentifier": .plString(data.bundleIdentifier),
++            "signingCertificateIdentifier": .plString(data.signingCertificateIdentifier),
++            "signingRequiresTeam": .plBool(data.signingRequiresTeam),
++            "teamID": .plString(data.teamID ?? ""),
++            "provisioningProfileSpecifier": .plString(data.provisioningProfileSpecifier),
++            "provisioningProfileUUID": .plString(data.provisioningProfileUUID),
++            "provisioningStyle": .plString(data.provisioningStyle == .manual ? "manual" : "automatic"),
++            "provisioningProfileSupport": .plString({
++                switch data.provisioningProfileSupport {
++                case .unsupported: return "unsupported"
++                case .optional: return "optional"
++                case .required: return "required"
++                }
++            }()),
++            "productTypeIdentifier": .plString(data.productTypeIdentifier),
++            "productTypeEntitlements": dict(data.productTypeEntitlements),
++            "projectEntitlementsFile": .plString(data.projectEntitlementsFile ?? ""),
++            "projectEntitlements": dict(data.projectEntitlements),
++            "sdkRoot": .plString(data.sdkRoot),
++            "sdkVariant": .plString(data.sdkVariant ?? ""),
++            "supportsEntitlements": .plBool(data.supportsEntitlements),
++            "wantsBaseEntitlementInjection": .plBool(data.wantsBaseEntitlementInjection),
++            "entitlementsDestination": .plString(data.entitlementsDestination),
++        ])
++        func failure(_ message: String) -> SWBProvisioningTaskInputs {
++            SWBProvisioningTaskInputs(identityHash: "-", errors: [["description": message]])
++        }
++        do {
++            let bytes = try PropertyListSerialization.data(fromPropertyList: request.unsafePropertyList, format: .xml, options: 0)
++            let input = FileManager.default.temporaryDirectory.appendingPathComponent("swbuild-provisioning-\(UUID().uuidString).plist")
++            try bytes.write(to: input)
++            defer { try? FileManager.default.removeItem(at: input) }
++            let process = Process()
++            process.executableURL = URL(fileURLWithPath: tool)
++            process.arguments = [input.path]
++            let output = Pipe()
++            process.standardOutput = output
++            try process.run()
++            let reply = output.fileHandleForReading.readDataToEndOfFile()
++            process.waitUntilExit()
++            guard process.terminationStatus == 0 else {
++                return failure("\(tool) exited with status \(process.terminationStatus)")
++            }
++            guard case let .plDict(r) = try SWBPropertyListItem(unsafePropertyList: PropertyListSerialization.propertyList(from: reply, options: [], format: nil)) else {
++                return failure("\(tool) did not print a dictionary")
++            }
++            func string(_ key: String) -> String? {
++                if case let .plString(v)? = r[key], !v.isEmpty { return v }
++                return nil
++            }
++            func dictionary(_ key: String) -> [String: SWBPropertyListItem]? {
++                if case let .plDict(v)? = r[key] { return v }
++                return nil
++            }
++            func strings(_ key: String) -> [String] {
++                if case let .plArray(v)? = r[key] {
++                    return v.compactMap { if case let .plString(s) = $0 { return s } else { return nil } }
++                }
++                return []
++            }
++            var enterprise = false
++            if case let .plBool(v)? = r["isEnterpriseTeam"] { enterprise = v }
++            return SWBProvisioningTaskInputs(identityHash: string("identityHash"), identityName: string("identityName"), profileName: string("profileName"), profileUUID: string("profileUUID"), profilePath: string("profilePath"), designatedRequirements: string("designatedRequirements"), signedEntitlements: dictionary("signedEntitlements"), simulatedEntitlements: dictionary("simulatedEntitlements"), appIdentifierPrefix: string("appIdentifierPrefix"), teamIdentifierPrefix: string("teamIdentifierPrefix"), isEnterpriseTeam: enterprise, keychainPath: string("keychainPath"), errors: strings("errors").map { ["description": $0] }, warnings: strings("warnings"))
++        } catch {
++            return failure("\(tool): \(error)")
++        }
++    }
++
+     public func executeExternalTool(commandLine: [String], workingDirectory: String?, environment: [String : String]) async throws -> SWBExternalToolResult {
+         .deferred
+     }

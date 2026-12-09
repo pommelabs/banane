@@ -485,6 +485,8 @@ pub struct Request {
     pub profile_uuid: String,
     /// The kind of profile wanted, when exporting.
     pub kind: Option<ProfileKind>,
+    /// The product takes no profile (a framework): only the identity.
+    pub no_profile: bool,
 }
 
 /// What to sign with.
@@ -524,7 +526,11 @@ pub fn choose<'a>(req: &Request, ids: &'a [Identity], profiles: &[Profile]) -> R
             req.team
         );
     }
-    let profile = find_profile(req, &want, profiles)?;
+    let profile = if req.no_profile {
+        None
+    } else {
+        find_profile(req, &want, profiles)?
+    };
     let identity = match &profile {
         Some(p) => *want
             .iter()

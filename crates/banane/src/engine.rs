@@ -50,6 +50,7 @@ const APPLE_ONLY: &[&str] = &[
     "ALTERNATE_LINKER_PATH",
     "LIPO",
     "LIBTOOL",
+    "CODESIGN",
     "SWIFT_RESOURCE_DIR",
     "OTHER_SWIFT_FLAGS",
 ];
@@ -66,7 +67,9 @@ const APPLE_ONLY: &[&str] = &[
 /// - Steps that run Apple-only tools are skipped: App Intents metadata
 ///   extraction, and copying Swift libraries into the app (apps for iOS
 ///   12.2 and later use the OS's).
-/// - banane signs the product afterwards, as its own steps do.
+/// - Device builds are signed by Swift Build, with the identity, profile
+///   and entitlements banane-provisioning-inputs chooses; simulator builds
+///   are signed by banane afterwards.
 /// - Swift code that uses C++ types in a library-evolution module's public
 ///   API builds, as with Xcode's Swift 6.3: Swift 6.4 rejects it unless
 ///   AssumeResilientCxxTypes is on (expo-modules-jsi extends a C++ error
@@ -86,7 +89,24 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
                 .display()
                 .to_string(),
         ),
-        ("CODE_SIGNING_ALLOWED".into(), "NO".into()),
+        // Device builds sign as Xcode's do: Swift Build plans the steps and
+        // asks banane-provisioning-inputs for the identity, profile and
+        // entitlements (patches/swift-build/0003), and runs banane's
+        // codesign. Simulator builds are signed by banane afterwards, and
+        // host tools (Swift macros) aren't signed.
+        (
+            "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]".into(),
+            "NO".into(),
+        ),
+        ("CODE_SIGNING_ALLOWED[sdk=linux*]".into(), "NO".into()),
+        ("CODE_SIGNING_ALLOWED[sdk=windows*]".into(), "NO".into()),
+        (
+            "CODESIGN".into(),
+            dev.join("usr/bin")
+                .join(exe("codesign"))
+                .display()
+                .to_string(),
+        ),
         (
             "LIPO".into(),
             dev.join("usr/bin").join(exe("lipo")).display().to_string(),
@@ -346,6 +366,8 @@ fn prepare_developer_dir() -> Result<PathBuf> {
     // and stands in for `ld -r`.
     symlink(&exe, &bin.join(self::exe("ld64.lld")))?;
     symlink(&exe, &bin.join(self::exe("libtool")))?;
+    symlink(&exe, &bin.join(self::exe("banane-provisioning-inputs")))?;
+    symlink(&exe, &bin.join(self::exe("derq")))?;
     if cfg!(windows) {
         // Swift Build's touch step, through ComSpec (see tools/cmd.rs).
         symlink(&exe, &bin.join(self::exe("cmd")))?;
@@ -602,6 +624,10 @@ fn build_once(dir: &Path, tc: &Toolchain, r: &Request) -> Result<(Outcome, bool)
         .env("XCODE_ONLY_EXTRA_PLATFORM_FOLDERS", "YES")
         .env("BANANE_REAL_LD", &tc.ld.0)
         .env("BANANE_REAL_LD_ARGS", tc.ld.1.join("\u{1f}"))
+        .env(
+            "SWBUILD_PROVISIONING_INPUTS_TOOL",
+            dev.join("usr/bin").join(exe("banane-provisioning-inputs")),
+        )
         .env(
             "BANANE_SIMULATOR_ENTITLEMENTS",
             r.simulator_entitlements.unwrap_or(Path::new("")),

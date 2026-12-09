@@ -428,7 +428,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                             app.display()
                         );
                     }
-                    if settings.bool("CODE_SIGNING_ALLOWED") {
+                    // Swift Build signs device builds itself (see engine.rs).
+                    if settings.bool("CODE_SIGNING_ALLOWED")
+                        && settings.get("PLATFORM_NAME") == "iphonesimulator"
+                    {
                         let mut b = Builder {
                             project: &project,
                             target: &target,
@@ -2585,6 +2588,7 @@ fn plan_signing<'a>(
             s.get("PROVISIONING_PROFILE")
         },
         kind: None,
+        no_profile: false,
     };
     let choice = provisioning::choose(&req, ids, profiles)
         .with_context(|| format!("signing \"{}\"", s.get("TARGET_NAME")))?;
@@ -3050,6 +3054,7 @@ fn resign_for_export(app: &Path, options: &plist::Dictionary) -> Result<Option<p
                 .to_string(),
             profile_uuid: String::new(),
             kind: Some(kind),
+            no_profile: false,
         };
         let choice = provisioning::choose(&req, &ids, &profiles)
             .with_context(|| format!("exporting {bundle_id} for {method}"))?;

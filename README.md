@@ -241,7 +241,11 @@ options' `method` (`app-store-connect`, `release-testing`, `debugging`,
 entitlements (no `get-task-allow`, production push, `beta-reports-active`
 for TestFlight), and writes `DistributionSummary.plist`. Signatures are
 made by [apple-codesign](https://github.com/indygreg/apple-platform-rs)
-(rcodesign's library).
+(rcodesign's library). With Swift Build, device builds sign through Swift
+Build's own steps, as in Xcode: Swift Build asks banane for the identity,
+profile and entitlements (patches/swift-build/0003; rebuild swbuild with
+`scripts/build-swift-build.sh` after upgrading banane) and runs banane's
+`codesign` and `derq` for each product.
 
 Linux and Windows have no keychain, so identities live in a folder,
 `BANANE_HOME/keychain` (or `BANANE_KEYCHAIN`), and profiles in Xcode's

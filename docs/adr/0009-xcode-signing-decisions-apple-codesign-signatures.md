@@ -30,11 +30,13 @@ C++ with OpenSSL; ldid is aimed at jailbreak use). Identities live in a
 folder (Linux and Windows have no keychain) that also reads fastlane
 match's layout; profiles live where Xcode keeps them.
 
-With Swift Build, the next step is for banane to answer Swift Build's
-provisioning-inputs request, so Swift Build plans Xcode's own signing
-steps (ProcessProductEntitlements, the profile copy, a CodeSign per
-embedded product) and banane's `codesign` signs. Until then banane signs
-the finished app, as its own build steps do.
+With Swift Build, banane answers Swift Build's provisioning-inputs
+request (`banane-provisioning-inputs`, through a small swbuild patch), so
+Swift Build plans Xcode's own signing steps (ProcessProductEntitlements,
+the profile copy, DER entitlements, a CodeSign per embedded product,
+inside-out) and runs banane's `codesign` with the certificate's SHA-1, as
+Xcode runs `/usr/bin/codesign`. banane's own build steps sign the finished
+app with the same decisions.
 
 fastlane stays outside: it drives `xcodebuild`, so conformance runs it
 against banane to check that the results match Xcode's.

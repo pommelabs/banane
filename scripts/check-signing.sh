@@ -29,7 +29,7 @@ scheme=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['scheme
 cp -R "$app" "$work/src"
 cd "$work/src"
 xcodebuild -project "$project" -scheme "$scheme" -sdk iphoneos -configuration Release \
-  archive -archivePath "$work/App.xcarchive" -quiet \
+  archive -archivePath "$work/App.xcarchive" \
   DEVELOPMENT_TEAM=AB12CD34EF PRODUCT_BUNDLE_IDENTIFIER=dev.banane.hello \
   CODE_SIGN_IDENTITY="Apple Development"
 
