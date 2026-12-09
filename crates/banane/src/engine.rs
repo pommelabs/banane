@@ -129,6 +129,11 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
             "OTHER_CFLAGS".into(),
             "$(inherited) -Wno-unused-command-line-argument".into(),
         ),
+        // Swift Build drops armv7 and armv7s from ARCHS with "the armv7
+        // architecture is deprecated", as Xcode does since iOS 11's SDK.
+        // banane links them with Apple's ld64 (see tools/ld.rs), so a
+        // project that asks for them gets them.
+        ("__DIAGNOSE_DEPRECATED_ARCHS".into(), "NO".into()),
         ("LM_SKIP_METADATA_EXTRACTION".into(), "YES".into()),
         ("DONT_RUN_SWIFT_STDLIB_TOOL".into(), "YES".into()),
         ("SWIFT_PRECOMPILE_BRIDGING_HEADER".into(), "NO".into()),

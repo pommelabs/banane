@@ -17,7 +17,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     if rest.iter().any(|a| a == "-r") {
         return relocatable(rest);
     }
-    let (ld, lead) = real_linker()?;
+    let (ld, lead) = match apple_ld64_for(rest)? {
+        Some(ld64) => (ld64, Vec::new()),
+        None => real_linker()?,
+    };
     let mut out: Vec<String> = lead;
     let mut force: Vec<String> = Vec::new();
     let mut i = 0;
@@ -408,6 +411,26 @@ fn simulator_entitlements(args: &[String]) -> Option<PathBuf> {
     let name = Path::new(output).file_name()?.to_str()?;
     let xcent = Path::new(&dir).join(format!("{name}.xcent"));
     xcent.is_file().then_some(xcent)
+}
+
+/// Apple's ld64, when the link is for an architecture ld64.lld can't link
+/// (32-bit ARM). Swift Build links every architecture through clang with
+/// `-fuse-ld=lld`; clang passes ld64-style arguments, which ld64 takes too.
+fn apple_ld64_for(args: &[String]) -> Result<Option<PathBuf>> {
+    let arch = args
+        .iter()
+        .position(|a| a == "-arch")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|a| crate::arch::Arch::parse(a));
+    let Some(arch) = arch.filter(|a| a.linker() == crate::arch::Linker::AppleLd64) else {
+        return Ok(None);
+    };
+    match crate::env::apple_ld64() {
+        Some(ld64) => Ok(Some(ld64)),
+        None => bail!(
+            "linking {arch} needs Apple's ld64 (scripts/build-ld64.sh); set BANANE_LD64 to it"
+        ),
+    }
 }
 
 /// The real ld64.lld: from `BANANE_REAL_LD`, which the engine sets, else

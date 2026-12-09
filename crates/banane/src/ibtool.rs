@@ -213,6 +213,10 @@ fn legacy_white(name: &str) -> Option<(f64, f64)> {
         "darkGrayColor" => (1.0 / 3.0, 1.0),
         "lightGrayColor" => (2.0 / 3.0, 1.0),
         "grayColor" => (0.5, 1.0),
+        // The text colours of UIColor's "System colors for text" section:
+        // black, and white at 60% opacity.
+        "darkTextColor" => (0.0, 1.0),
+        "lightTextColor" => (1.0, 0.6),
         _ => return None,
     })
 }
@@ -430,6 +434,18 @@ impl Builder<'_, '_, '_> {
                     format!("named colour {name} has no value in the storyboard's resources"),
                 )
             })?;
+        }
+        // Storyboards from before iOS 13 (React Native 0.63's launch screen)
+        // name a UIColor class colour with no value beside it.
+        if c.attribute("systemColor").is_none() && c.attribute("name").is_none() {
+            if let Some((n, f)) = c
+                .attribute("cocoaTouchSystemColor")
+                .and_then(|n| legacy_white(n).map(|f| (n, f)))
+            {
+                let s = self.a.string(n);
+                self.a.set(id, "UISystemColorName", Value::Object(s));
+                fixed = Some(f);
+            }
         }
         // IB names a grey that is exactly one of UIColor's class colours.
         if c.attribute("systemColor").is_none()
@@ -3982,6 +3998,46 @@ mod tests {
             .find(|o| o.class == "UITableViewCellContentView")
             .unwrap();
         assert!(content.get("UIAutoresizingMask").is_none());
+    }
+
+    #[test]
+    fn compiles_pre_ios_13_text_colours() {
+        // React Native 0.63's launch screen names UIColor's text colours
+        // with no value beside them.
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0">
+  <objects>
+    <placeholder placeholderIdentifier="IBFilesOwner" id="-1"/>
+    <placeholder placeholderIdentifier="IBFirstResponder" id="-2"/>
+    <view contentMode="scaleToFill" id="root">
+      <rect key="frame" x="0.0" y="0.0" width="320" height="480"/>
+      <subviews>
+        <label text="Dark" id="dark">
+          <rect key="frame" x="20" y="20" width="100" height="20"/>
+          <color key="textColor" cocoaTouchSystemColor="darkTextColor"/>
+        </label>
+        <label text="Light" id="light">
+          <rect key="frame" x="20" y="60" width="100" height="20"/>
+          <color key="textColor" cocoaTouchSystemColor="lightTextColor"/>
+        </label>
+      </subviews>
+    </view>
+  </objects>
+</document>"#;
+        let a = Archive::parse(&compile_xib(xib, "App").unwrap()).unwrap();
+        let named: Vec<_> = a
+            .objects
+            .iter()
+            .filter(|o| o.class == "UIColor" && o.get("UISystemColorName").is_some())
+            .collect();
+        assert_eq!(named.len(), 2);
+        assert!(named
+            .iter()
+            .any(|o| o.get("UIWhite") == Some(&Value::Float(0.0))));
+        assert!(named
+            .iter()
+            .any(|o| o.get("UIWhite") == Some(&Value::Float(1.0))
+                && o.get("UIAlpha") == Some(&Value::Float(0.6))));
     }
 
     #[test]

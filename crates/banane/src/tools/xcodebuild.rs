@@ -340,12 +340,11 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                             .and_then(|t| {
                                 settings_for(&project, &t, &configuration, &sdk, &o, action)
                             })
-                            .is_ok_and(|s| archs(&s).iter().any(|a| a.linker() != Linker::Lld))
+                            .is_ok_and(|s| needs_own_steps(&s))
                     }) =>
             {
-                // Architectures ld64.lld can't link (armv6, armv7) build with
-                // banane's own steps, which pick the linker per architecture;
-                // Swift Build always links with ld64.lld.
+                // Swift Build, also for armv6 and armv7 from iOS 6 (see
+                // needs_own_steps).
                 let dir = crate::engine::swift_build_dir().expect("checked");
                 let first = project.target(&target_names[0])?;
                 let s0 = settings_for(&project, &first, &configuration, &sdk, &o, action)?;
@@ -2502,6 +2501,16 @@ fn arch(s: &Settings) -> Arch {
         .iter()
         .find_map(|a| Arch::parse(a))
         .unwrap_or(Arch::Arm64)
+}
+
+/// Whether a target must build with banane's own steps rather than Swift
+/// Build: it has an architecture only Apple's ld64 links (armv6, armv7) and
+/// a deployment target before iOS 6, where banane's steps link their own
+/// `start` and ARC entry points. From iOS 6, Swift Build links them through
+/// banane's linker, which hands them to ld64 (or says how to get it).
+fn needs_own_steps(s: &Settings) -> bool {
+    archs(s).iter().any(|a| a.linker() != Linker::Lld)
+        && env::version_key(&s.get("IPHONEOS_DEPLOYMENT_TARGET")) < vec![6]
 }
 
 /// The architectures to build, one pass each. Device builds build every
