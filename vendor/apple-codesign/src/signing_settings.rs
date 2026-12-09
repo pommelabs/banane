@@ -311,7 +311,9 @@ pub struct SigningSettings<'key> {
     digest_type: BTreeMap<SettingsScope, DigestType>,
     team_id: BTreeMap<SettingsScope, String>,
     identifiers: BTreeMap<SettingsScope, String>,
-    entitlements: BTreeMap<SettingsScope, plist::Value>,
+    // banane: the parsed value and the XML exactly as given, which is what
+    // Apple's codesign embeds in the entitlements blob.
+    entitlements: BTreeMap<SettingsScope, (plist::Value, String)>,
     designated_requirement: BTreeMap<SettingsScope, DesignatedRequirementMode>,
     code_signature_flags: BTreeMap<SettingsScope, CodeSignatureFlags>,
     runtime_version: BTreeMap<SettingsScope, semver::Version>,
@@ -579,7 +581,7 @@ impl<'key> SigningSettings<'key> {
     ///
     /// The value should be a [plist::Value::Dictionary] variant.
     pub fn entitlements_plist(&self, scope: impl AsRef<SettingsScope>) -> Option<&plist::Value> {
-        self.entitlements.get(scope.as_ref())
+        self.entitlements.get(scope.as_ref()).map(|(value, _)| value)
     }
 
     /// Obtain the entitlements XML string for a given scope.
@@ -587,19 +589,12 @@ impl<'key> SigningSettings<'key> {
         &self,
         scope: impl AsRef<SettingsScope>,
     ) -> Result<Option<String>, AppleCodesignError> {
-        if let Some(value) = self.entitlements_plist(scope) {
-            let mut buffer = vec![];
-            let writer = std::io::Cursor::new(&mut buffer);
-            value
-                .to_writer_xml(writer)
-                .map_err(AppleCodesignError::PlistSerializeXml)?;
-
-            Ok(Some(
-                String::from_utf8(buffer).expect("plist XML serialization should produce UTF-8"),
-            ))
-        } else {
-            Ok(None)
-        }
+        // banane: the XML as given, not re-serialized from the parsed value,
+        // so the entitlements blob matches Apple's byte for byte.
+        Ok(self
+            .entitlements
+            .get(scope.as_ref())
+            .map(|(_, xml)| xml.clone()))
     }
 
     /// Set the entitlements to sign via an XML string.
@@ -611,11 +606,12 @@ impl<'key> SigningSettings<'key> {
         scope: SettingsScope,
         value: impl ToString,
     ) -> Result<(), AppleCodesignError> {
-        let cursor = std::io::Cursor::new(value.to_string().into_bytes());
+        let xml = value.to_string();
+        let cursor = std::io::Cursor::new(xml.clone().into_bytes());
         let value =
             plist::Value::from_reader_xml(cursor).map_err(AppleCodesignError::PlistParseXml)?;
 
-        self.entitlements.insert(scope, value);
+        self.entitlements.insert(scope, (value, xml));
 
         Ok(())
     }
@@ -1670,7 +1666,7 @@ mod tests {
         settings.set_entitlements_xml(SettingsScope::Main, ENTITLEMENTS_XML)?;
 
         let s = settings.entitlements_xml(SettingsScope::Main)?;
-        assert_eq!(s, Some("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>application-identifier</key>\n\t<string>appid</string>\n\t<key>com.apple.developer.team-identifier</key>\n\t<string>ABCDEF</string>\n</dict>\n</plist>".into()));
+        assert_eq!(s.as_deref(), Some(ENTITLEMENTS_XML));
 
         Ok(())
     }
