@@ -231,6 +231,7 @@ const RETURN_KEY: [&str; 11] = [
 const AUTOCAP: [&str; 4] = ["none", "words", "sentences", "allCharacters"];
 const AUTOCORRECT: [&str; 3] = ["default", "no", "yes"];
 const ACTIVITY: [&str; 3] = ["whiteLarge", "white", "gray"];
+const CELL_SELECTION: [&str; 3] = ["none", "blue", "gray"];
 const BAR_STYLE: [&str; 3] = ["default", "black", "blackTranslucent"];
 const ITEM_STYLE: [&str; 3] = ["plain", "bordered", "done"];
 /// `UIBarButtonSystemItem`, by its name in the document format.
@@ -670,8 +671,15 @@ impl<'a, 'i> Converter<'a, 'i> {
     }
 
     fn view(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
+        self.view_as(o, out, None)
+    }
+
+    /// A view; `content` writes it as a table view cell's content view.
+    fn view_as(&self, o: Node<'a, 'i>, out: &mut Vec<String>, content: Option<&str>) -> Result<()> {
         let cls = o.attribute("class").unwrap_or("");
         let tag = match cls {
+            _ if content.is_some() => "tableViewCellContentView",
+            "IBUITableViewCell" => "tableViewCell",
             "IBUIView" => "view",
             "IBUIImageView" => "imageView",
             "IBUILabel" => "label",
@@ -1009,7 +1017,26 @@ impl<'a, 'i> Converter<'a, 'i> {
                     body.push("</items>".into());
                 }
             }
+            "IBUITableViewCell" => {
+                if let Some(r) = self.string(o, "IBUIReuseIdentifier") {
+                    a.push(("reuseIdentifier", r));
+                }
+                // IB 3 leaves out the default, blue.
+                a.push((
+                    "selectionStyle",
+                    pick(
+                        &CELL_SELECTION,
+                        self.int(o, "IBUISelectionStyle").unwrap_or(1),
+                        "selection style",
+                    )?
+                    .into(),
+                ));
+                a.push(("indentationWidth", "10".into()));
+            }
             _ => {}
+        }
+        if let Some(k) = content {
+            a.push(("key", k.into()));
         }
         a.push(("id", self.new_id(o)));
 
@@ -1036,12 +1063,32 @@ impl<'a, 'i> Converter<'a, 'i> {
         }
         m.push_str("/>");
         out.push(m);
+        // A cell's content view is its own element; IB 3 lists it with the
+        // cell's subviews.
+        let content_view = (cls == "IBUITableViewCell")
+            .then(|| self.key(o, "IBUIContentView"))
+            .flatten();
+        if let Some(c) = content_view {
+            self.view_as(c, out, Some("contentView"))?;
+        } else if cls == "IBUITableViewCell" {
+            return Err(unsupported(
+                "legacy xib cell without content view",
+                "an Interface Builder 3 table view cell without a content view",
+            ));
+        }
         if let Some(subs) = self.key(o, "NSSubviews") {
-            out.push("<subviews>".into());
-            for s in self.items(subs) {
-                self.view(s, out)?;
+            let subs: Vec<_> = self
+                .items(subs)
+                .into_iter()
+                .filter(|s| content_view.is_none_or(|c| node_id(*s) != node_id(c)))
+                .collect();
+            if !subs.is_empty() {
+                out.push("<subviews>".into());
+                for s in subs {
+                    self.view(s, out)?;
+                }
+                out.push("</subviews>".into());
             }
-            out.push("</subviews>".into());
         }
         if let Some(bg) = self.color(self.key(o, "IBUIBackgroundColor"), "backgroundColor")? {
             out.push(bg);
@@ -1290,6 +1337,68 @@ mod tests {
             2
         );
         assert!(a.objects.iter().any(|o| o.class == "UISlider"));
+    }
+
+    #[test]
+    fn translates_table_view_cells() {
+        // Cut down from the cookbook's Basic IB Cell recipe.
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<archive type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="7.03">
+	<data>
+		<object class="NSMutableArray" key="IBDocument.RootObjects" id="1000">
+			<object class="IBProxyObject" id="1">
+				<string key="IBProxiedObjectIdentifier">IBFilesOwner</string>
+			</object>
+			<object class="IBUITableViewCell" id="2">
+				<int key="NSvFlags">292</int>
+				<object class="NSMutableArray" key="NSSubviews">
+					<object class="IBUIView" id="3">
+						<int key="NSvFlags">256</int>
+						<object class="NSMutableArray" key="NSSubviews">
+							<object class="IBUILabel" id="4">
+								<int key="NSvFlags">292</int>
+								<string key="NSFrame">{{15, 12}, {280, 21}}</string>
+								<int key="IBUITag">101</int>
+								<string key="IBUIText">Text Label</string>
+							</object>
+						</object>
+						<string key="NSFrameSize">{320, 47}</string>
+					</object>
+				</object>
+				<string key="NSFrameSize">{320, 48}</string>
+				<int key="IBUISeparatorStyle">1</int>
+				<reference key="IBUIContentView" ref="3"/>
+				<string key="IBUIReuseIdentifier">BaseCell</string>
+			</object>
+		</object>
+		<object class="IBObjectContainer" key="IBDocument.Objects">
+			<object class="NSMutableArray" key="connectionRecords"/>
+		</object>
+	</data>
+</archive>"#;
+        let doc = to_document(xib).unwrap();
+        assert!(
+            doc.contains("reuseIdentifier=\"BaseCell\" selectionStyle=\"blue\""),
+            "{doc}"
+        );
+        assert!(
+            doc.contains(
+                "<tableViewCellContentView contentMode=\"scaleToFill\" key=\"contentView\""
+            ),
+            "{doc}"
+        );
+        assert!(
+            !doc.contains("<subviews>\n<tableViewCellContentView"),
+            "{doc}"
+        );
+        let a =
+            nib_archive::Archive::parse(&crate::ibtool::compile_xib(&doc, "App").unwrap()).unwrap();
+        assert!(a.objects.iter().any(|o| o.class == "UITableViewCell"));
+        assert!(a
+            .objects
+            .iter()
+            .any(|o| o.class == "UITableViewCellContentView"));
+        assert!(a.objects.iter().any(|o| o.class == "UILabel"));
     }
 
     #[test]
