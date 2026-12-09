@@ -11,8 +11,11 @@
 //! what a schema type leaves out (a title, a type display representation).
 //! `@AppIntent(schema:)` also makes the intent's stored properties
 //! parameters (`@Parameter`), so that the intent has the `init()` that
-//! `AppIntent` requires. `@UnionValue` adds a `Cases` enum, one case per
-//! case of the union, and the members `_IntentValueRepresentable` needs.
+//! `AppIntent` requires, and `@AppEntity(schema:)` wraps an entity's
+//! plain stored properties in cerise's `_AppSchemaEntityProperty`, so that
+//! its initializer can set them in any order. `@UnionValue` adds a `Cases`
+//! enum, one case per case of the union, and the members
+//! `_IntentValueRepresentable` needs.
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
@@ -33,9 +36,16 @@ pub fn expand(m: &Value) -> Result<String> {
     let role = m["macroRole"].as_str().unwrap_or("");
     let decl = m["declSyntax"]["source"].as_str().unwrap_or("");
     match (type_name, role) {
-        // Entities keep their properties as they are.
-        ("AppEntityMacro", "memberAttribute") => Ok(String::new()),
-        ("AppIntentMacro", "memberAttribute") => Ok(if is_parameter(decl) {
+        // An entity's plain stored properties get cerise's
+        // `_AppSchemaEntityProperty` storage, which starts without a value,
+        // so its initializer can set them in any order (VLC's SongEntity
+        // sets its `@Property(indexingKey:)` ones before its plain ones).
+        ("AppEntityMacro", "memberAttribute") => Ok(if is_plain_stored_var(decl) {
+            "@AppIntents._AppSchemaEntityProperty".to_string()
+        } else {
+            String::new()
+        }),
+        ("AppIntentMacro", "memberAttribute") => Ok(if is_plain_stored_var(decl) {
             "@AppIntents.IntentParameter".to_string()
         } else {
             String::new()
@@ -147,10 +157,11 @@ fn leading_words(source: &str) -> Result<(Vec<&str>, usize)> {
     }
 }
 
-/// Whether a member of an `@AppIntent(schema:)` struct is one of its
-/// parameters: a stored instance `var` without attributes of its own,
-/// without an initial value and without accessors or observers.
-fn is_parameter(source: &str) -> bool {
+/// Whether a member of an `@AppIntent(schema:)` or `@AppEntity(schema:)`
+/// struct becomes one of its parameters or properties: a stored instance
+/// `var` without attributes of its own, without an initial value and
+/// without accessors or observers.
+fn is_plain_stored_var(source: &str) -> bool {
     let Ok((words, keyword)) = leading_words(source) else {
         return false;
     };
@@ -362,25 +373,25 @@ mod tests {
 
     #[test]
     fn intent_parameters() {
-        assert!(is_parameter("var audioEntity: AudioItem"));
-        assert!(is_parameter(
+        assert!(is_plain_stored_var("var audioEntity: AudioItem"));
+        assert!(is_plain_stored_var(
             "    var playbackAttributes: Set<PlaybackAttributes>"
         ));
-        assert!(is_parameter(
+        assert!(is_plain_stored_var(
             "var queueLocation: QueueInsertionLocation? // where"
         ));
-        assert!(is_parameter("public var target: [String: Int]"));
-        assert!(!is_parameter("@Parameter var target: AudioItem"));
-        assert!(!is_parameter(
+        assert!(is_plain_stored_var("public var target: [String: Int]"));
+        assert!(!is_plain_stored_var("@Parameter var target: AudioItem"));
+        assert!(!is_plain_stored_var(
             "static var title: LocalizedStringResource = \"Play\""
         ));
-        assert!(!is_parameter("var count: Int = 0"));
-        assert!(!is_parameter("let id: Int"));
-        assert!(!is_parameter("var name: String { \"a\" }"));
-        assert!(!is_parameter(
+        assert!(!is_plain_stored_var("var count: Int = 0"));
+        assert!(!is_plain_stored_var("let id: Int"));
+        assert!(!is_plain_stored_var("var name: String { \"a\" }"));
+        assert!(!is_plain_stored_var(
             "func perform() async throws -> some IntentResult { .result() }"
         ));
-        assert!(!is_parameter("var a: Int, b: Int"));
+        assert!(!is_plain_stored_var("var a: Int, b: Int"));
     }
 
     #[test]
