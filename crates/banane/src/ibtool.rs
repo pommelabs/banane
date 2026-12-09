@@ -1201,14 +1201,8 @@ impl Builder<'_, '_, '_> {
         Ok(ni)
     }
 
+    /// A bar button item: a system item, or one with a title (Bars.xib).
     fn bar_button_item(&mut self, n: Node) -> Result<ObjId> {
-        let Some(system) = n.attribute("systemItem") else {
-            return Err(unsupported(
-                "bar button item without a system item",
-                "bar button items with a title or image are not supported by banane yet",
-            ));
-        };
-        let system = lookup(SYSTEM_ITEMS, "system item", system)?;
         for c in n.children().filter(Node::is_element) {
             if !c.has_tag_name("connections") {
                 return Err(unsupported(
@@ -1220,18 +1214,60 @@ impl Builder<'_, '_, '_> {
                 ));
             }
         }
+        for attr in [
+            "image",
+            "landscapeImage",
+            "tag",
+            "customClass",
+            "springLoaded",
+        ] {
+            if n.attribute(attr).is_some() {
+                return Err(unsupported(
+                    format!("bar button item {attr}"),
+                    format!("bar button items with {attr} are not supported by banane yet"),
+                ));
+            }
+        }
+        let system = match n.attribute("systemItem") {
+            Some(s) => Some(lookup(SYSTEM_ITEMS, "system item", s)?),
+            None if n.attribute("title").is_some() => None,
+            None => return Err(unsupported(
+                "bar button item without a system item or title",
+                "bar button items without a system item or title are not supported by banane yet",
+            )),
+        };
+        // Without a style attribute an item is bordered (UIStyle 1); plain
+        // (0) is not written.
+        let style = lookup(
+            &[("plain", 0), ("bordered", 1), ("done", 2)],
+            "bar button item style",
+            n.attribute("style").unwrap_or("bordered"),
+        )?;
         let item = self.a.add("UIBarButtonItem");
         if let Some(id) = n.attribute("id") {
             self.ids.insert(id.to_string(), item);
         }
-        self.a.set(
-            item,
-            "UIEnabled",
-            Value::Bool(yes(n, "enabled") != Some(false)),
-        );
-        self.a.set(item, "UIIsSystemItem", Value::Bool(true));
-        self.a.set(item, "UISystemItem", Value::Int(system));
-        self.a.set(item, "UIStyle", Value::Int(1));
+        if yes(n, "enabled") != Some(false) {
+            self.a.set(item, "UIEnabled", Value::Bool(true));
+        }
+        if let Some(system) = system {
+            self.a.set(item, "UIIsSystemItem", Value::Bool(true));
+            self.a.set(item, "UISystemItem", Value::Int(system));
+        }
+        if style != 0 {
+            self.a.set(item, "UIStyle", Value::Int(style));
+        }
+        // Flexible and fixed spaces.
+        if matches!(system, Some(5 | 6)) {
+            self.a.set(item, "UIHidesSharedBG", Value::Bool(true));
+        }
+        if let Some(w) = num(n, "width").filter(|&w| w != 0.0) {
+            self.a.set(item, "UIWidth", Value::Float(w as f32));
+        }
+        if let Some(t) = n.attribute("title").filter(|_| system.is_none()) {
+            let t = self.a.string(t);
+            self.a.set(item, "UITitle", Value::Object(t));
+        }
         Ok(item)
     }
 
@@ -1441,6 +1477,8 @@ impl Builder<'_, '_, '_> {
             "progressView" => "UIProgressView",
             "activityIndicatorView" => "UIActivityIndicatorView",
             "switch" => "UISwitch",
+            "slider" => "UISlider",
+            "toolbar" => "UIToolbar",
             "textView" => "UITextView",
             "label" => "UILabel",
             "stackView" => "UIStackView",
@@ -1591,7 +1629,7 @@ impl Builder<'_, '_, '_> {
             "UIProgressView" => Some(("250", "750")),
             "UIActivityIndicatorView" | "UISwitch" => Some(("750", "750")),
             // Not 250/250, value not yet observed: always written.
-            "UISegmentedControl" => None,
+            "UISegmentedControl" | "UISlider" | "UIToolbar" => None,
             _ => Some(("250", "250")),
         };
         if class_hugging != Some((hh, vh)) {
@@ -1771,6 +1809,12 @@ impl Builder<'_, '_, '_> {
             "progressView" => self.progress_view(n, id)?,
             "activityIndicatorView" => self.activity_indicator(n, id)?,
             "switch" => self.switch(n, id, (x, y, w, h))?,
+            "slider" => self.slider(n, id)?,
+            "toolbar" => {
+                for item in self.toolbar(n, id)? {
+                    extra.push(Item::Leaf(item));
+                }
+            }
             "textView" => self.text_view(n, id)?,
             "stackView" => self.stack_view(n, id, &sub_out)?,
             "scrollView" => self.scroll_view(n, id)?,
@@ -3463,6 +3507,146 @@ impl Builder<'_, '_, '_> {
         Ok(())
     }
 
+    /// UISlider (Bars.xib): the range and value, written when not 0 to 1
+    /// and 0, then the track and thumb colours.
+    fn slider(&mut self, n: Node, id: ObjId) -> Result<()> {
+        for (attr, default) in [
+            ("contentHorizontalAlignment", "center"),
+            ("contentVerticalAlignment", "center"),
+        ] {
+            if n.attribute(attr).is_some_and(|v| v != default) {
+                return Err(unsupported(
+                    format!("slider {attr}"),
+                    format!(
+                        "sliders with a {attr} other than center are not supported by banane yet"
+                    ),
+                ));
+            }
+        }
+        for c in n.children().filter(Node::is_element) {
+            let ok = match c.tag_name().name() {
+                "rect" | "autoresizingMask" | "connections" | "constraints" => true,
+                "color" => matches!(
+                    c.attribute("key"),
+                    Some(
+                        "backgroundColor"
+                            | "tintColor"
+                            | "minimumTrackTintColor"
+                            | "maximumTrackTintColor"
+                            | "thumbTintColor"
+                    )
+                ),
+                _ => false,
+            };
+            if !ok {
+                return Err(unsupported(
+                    format!("slider {}", c.tag_name().name()),
+                    format!(
+                        "slider <{} key=\"{}\"> is not supported by banane yet",
+                        c.tag_name().name(),
+                        c.attribute("key").unwrap_or("")
+                    ),
+                ));
+            }
+        }
+        for attr in ["minimumValueImage", "maximumValueImage"] {
+            if n.attribute(attr).is_some() {
+                return Err(unsupported(
+                    format!("slider {attr}"),
+                    format!("sliders with a {attr} are not supported by banane yet"),
+                ));
+            }
+        }
+        if yes(n, "enabled") == Some(false) {
+            self.a.set(id, "UIDisabled", Value::Bool(true));
+        }
+        let value = num(n, "value").unwrap_or(0.0);
+        if value != 0.0 {
+            self.a.set(id, "UIValue", Value::Float(value as f32));
+        }
+        let min = num(n, "minValue").unwrap_or(0.0);
+        if min != 0.0 {
+            self.a.set(id, "UIMinValue", Value::Float(min as f32));
+        }
+        let max = num(n, "maxValue").unwrap_or(1.0);
+        if max != 1.0 {
+            self.a.set(id, "UIMaxValue", Value::Float(max as f32));
+        }
+        if yes(n, "continuous") == Some(false) {
+            self.a.set(id, "UIContinuous", Value::Bool(false));
+        }
+        for (key, out) in [
+            ("minimumTrackTintColor", "UIMinimumTintColor"),
+            ("maximumTrackTintColor", "UIMaximumTintColor"),
+            ("thumbTintColor", "UIThumbTintColor"),
+        ] {
+            if let Some(c) = keyed(n, "color", key) {
+                let c = self.color(c)?;
+                self.a.set(id, out, Value::Object(c));
+            }
+        }
+        self.a.set(id, "UIBehavioralStyle", Value::Int(0));
+        Ok(())
+    }
+
+    /// UIToolbar (Bars.xib): the bar style and the items, which follow the
+    /// toolbar's subviews in the objects list.
+    fn toolbar(&mut self, n: Node, id: ObjId) -> Result<Vec<ObjId>> {
+        for attr in ["translucent", "barTintColor"] {
+            if n.attribute(attr).is_some() {
+                return Err(unsupported(
+                    format!("toolbar {attr}"),
+                    format!("toolbars with {attr} are not supported by banane yet"),
+                ));
+            }
+        }
+        for c in n.children().filter(Node::is_element) {
+            let ok = match c.tag_name().name() {
+                "rect" | "autoresizingMask" | "items" | "constraints" | "connections" => true,
+                "color" => matches!(c.attribute("key"), Some("backgroundColor" | "tintColor")),
+                _ => false,
+            };
+            if !ok {
+                return Err(unsupported(
+                    format!("toolbar {}", c.tag_name().name()),
+                    format!(
+                        "toolbar <{} key=\"{}\"> is not supported by banane yet",
+                        c.tag_name().name(),
+                        c.attribute("key").unwrap_or("")
+                    ),
+                ));
+            }
+        }
+        let style = lookup(
+            &[("default", 0), ("black", 1), ("blackTranslucent", 2)],
+            "bar style",
+            n.attribute("barStyle").unwrap_or("default"),
+        )?;
+        if style != 0 {
+            self.a.set(id, "UIBarStyle", Value::Int(style));
+        }
+        let mut items = Vec::new();
+        if let Some(list) = child(n, "items") {
+            for c in list.children().filter(Node::is_element) {
+                if !c.has_tag_name("barButtonItem") {
+                    return Err(unsupported(
+                        format!("toolbar item {}", c.tag_name().name()),
+                        format!(
+                            "toolbar items <{}> are not supported by banane yet",
+                            c.tag_name().name()
+                        ),
+                    ));
+                }
+                items.push(self.bar_button_item(c)?);
+            }
+        }
+        let arr = self.a.array("NSArray", &items);
+        self.a.set(id, "UIItems", Value::Object(arr));
+        self.a.set(id, "UIBarPosition", Value::Int(1));
+        self.a.set(id, "UIBarTranslucence", Value::Int(1));
+        Ok(items)
+    }
+
     fn switch(&mut self, n: Node, id: ObjId, frame: (f64, f64, f64, f64)) -> Result<()> {
         if n.children().any(|c| c.has_tag_name("color")) {
             return Err(unsupported(
@@ -3579,7 +3763,7 @@ enum ConnKind {
     /// The collection class (`NSArray` or `NSMutableArray`).
     Collection(String),
     /// The UIControlEvents mask.
-    Event(i64),
+    Event(Option<i64>),
 }
 
 fn event_mask(s: &str) -> Result<i64> {
@@ -3632,7 +3816,11 @@ fn connections(objects: Node) -> Result<Vec<Conn>> {
                     c.attribute("property"),
                 ),
                 "action" => (
-                    ConnKind::Event(event_mask(c.attribute("eventType").unwrap_or(""))?),
+                    // A bar button item's action has no event.
+                    ConnKind::Event(match c.attribute("eventType") {
+                        Some(e) => Some(event_mask(e)?),
+                        None => None,
+                    }),
                     c.attribute("selector"),
                 ),
                 other => {
@@ -3731,14 +3919,15 @@ pub fn compile_xib(xml: &str, module: &str) -> Result<Vec<u8>> {
         all.push(v.id);
     }
     all.extend(breadth_first(&views.iter().collect::<Vec<_>>()));
-    // IB orders connections: outlet collections, outlets, then actions,
-    // each by label.
+    // IB orders connections: outlet collections, outlets, then actions;
+    // outlets by label, actions by event mask (none first), then label
+    // (Buttons.xib, Bars.xib).
     let mut conns = connections(objects)?;
     conns.sort_by(|x, y| {
         let rank = |k: &ConnKind| match k {
-            ConnKind::Collection(_) => 0,
-            ConnKind::Outlet => 1,
-            ConnKind::Event(_) => 2,
+            ConnKind::Collection(_) => (0, 0),
+            ConnKind::Outlet => (1, 0),
+            ConnKind::Event(mask) => (2, mask.unwrap_or(0)),
         };
         (rank(&x.kind), &x.label).cmp(&(rank(&y.kind), &y.label))
     });
@@ -3789,7 +3978,9 @@ pub fn compile_xib(xml: &str, module: &str) -> Result<Vec<u8>> {
                 b.a.set(k, "UILabel", Value::Object(l));
                 b.a.set(k, "UISource", Value::Object(source));
                 b.a.set(k, "UIDestination", Value::Object(destination));
-                b.a.set(k, "UIEventMask", Value::Int(*mask));
+                if let Some(mask) = mask {
+                    b.a.set(k, "UIEventMask", Value::Int(*mask));
+                }
                 out.push(k);
             }
         }
@@ -4010,6 +4201,76 @@ mod tests {
             .find(|o| o.class == "UITableViewCellContentView")
             .unwrap();
         assert!(content.get("UIAutoresizingMask").is_none());
+    }
+
+    #[test]
+    fn compiles_sliders_and_toolbars() {
+        // A cut-down conformance corpus/ibtool/Bars.xib.
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0" targetRuntime="iOS.CocoaTouch">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" userLabel="File's Owner">
+            <connections>
+                <outlet property="doneItem" destination="BI3" id="O1"/>
+            </connections>
+        </placeholder>
+        <view contentMode="scaleToFill" id="VW0">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="416"/>
+            <subviews>
+                <slider opaque="NO" contentMode="scaleToFill" enabled="NO" contentHorizontalAlignment="center" contentVerticalAlignment="center" value="0.2" minValue="-1" maxValue="2" continuous="NO" id="SL1">
+                    <rect key="frame" x="18" y="20" width="284" height="31"/>
+                    <connections>
+                        <action selector="scrub:" destination="-1" eventType="valueChanged" id="A1"/>
+                        <action selector="scrubbingDone:" destination="-1" eventType="touchUpInside" id="A2"/>
+                    </connections>
+                </slider>
+                <toolbar opaque="NO" contentMode="scaleToFill" barStyle="black" id="TB1">
+                    <rect key="frame" x="0.0" y="200" width="320" height="44"/>
+                    <items>
+                        <barButtonItem systemItem="play" id="BI1"/>
+                        <barButtonItem style="plain" systemItem="flexibleSpace" id="BI2"/>
+                        <barButtonItem style="done" title="Done" id="BI3">
+                            <connections>
+                                <action selector="done:" destination="-1" id="A3"/>
+                            </connections>
+                        </barButtonItem>
+                        <barButtonItem enabled="NO" title="Off" id="BI4"/>
+                    </items>
+                </toolbar>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+        let a = Archive::parse(&compile_xib(xib, "App").unwrap()).unwrap();
+        let slider = a.objects.iter().find(|o| o.class == "UISlider").unwrap();
+        assert_eq!(slider.get("UIDisabled"), Some(&Value::Bool(true)));
+        assert_eq!(slider.get("UIValue"), Some(&Value::Float(0.2)));
+        assert_eq!(slider.get("UIMinValue"), Some(&Value::Float(-1.0)));
+        assert_eq!(slider.get("UIMaxValue"), Some(&Value::Float(2.0)));
+        assert_eq!(slider.get("UIContinuous"), Some(&Value::Bool(false)));
+        let toolbar = a.objects.iter().find(|o| o.class == "UIToolbar").unwrap();
+        assert_eq!(toolbar.get("UIBarStyle"), Some(&Value::Int(1)));
+        assert_eq!(class_count(&a, "UIBarButtonItem"), 4);
+        let items: Vec<_> = a
+            .objects
+            .iter()
+            .filter(|o| o.class == "UIBarButtonItem")
+            .collect();
+        assert_eq!(items[0].get("UISystemItem"), Some(&Value::Int(17)));
+        assert_eq!(items[0].get("UIStyle"), Some(&Value::Int(1)));
+        assert_eq!(items[1].get("UIStyle"), None);
+        assert_eq!(items[1].get("UIHidesSharedBG"), Some(&Value::Bool(true)));
+        assert_eq!(items[2].get("UIStyle"), Some(&Value::Int(2)));
+        assert!(items[2].get("UITitle").is_some());
+        assert_eq!(items[3].get("UIEnabled"), None);
+        // Actions: the bar button item's, without an event, then by event.
+        let masks: Vec<_> = a
+            .objects
+            .iter()
+            .filter(|o| o.class == "UIRuntimeEventConnection")
+            .map(|o| o.get("UIEventMask").cloned())
+            .collect();
+        assert_eq!(masks, [None, Some(Value::Int(64)), Some(Value::Int(4096))]);
     }
 
     #[test]

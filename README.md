@@ -15,8 +15,8 @@ signed `.ipa`. Simulator builds (`-sdk iphonesimulator`, arm64 or x86_64)
 work. Asset catalogs (images, colours, app icons) compile to `Assets.car`, and
 storyboards built from views, image views and labels with Auto Layout compile
 to nibs, which covers typical launch screens. Xibs with buttons, text
-fields and views, segmented controls, switches, progress and activity
-indicators, stack, scroll and blur views, table and collection views and
+fields and views, segmented controls, switches, sliders, toolbars, progress
+and activity indicators, stack, scroll and blur views, table and collection views and
 their cells compile too, for the attributes conformance's corpus covers,
 with Swift Build or banane's built-in steps (each `.xib` in a target's
 resources becomes `<name>.nib` in the app, as Xcode's CompileXIB step does).
