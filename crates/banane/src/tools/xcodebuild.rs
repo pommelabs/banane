@@ -462,9 +462,12 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                             app.display()
                         );
                     }
-                    // Swift Build signs device builds itself (see engine.rs).
+                    // Swift Build signs device builds itself (see engine.rs)
+                    // once an identity is installed; without one they are
+                    // signed ad hoc here, as before.
                     if settings.bool("CODE_SIGNING_ALLOWED")
-                        && settings.get("PLATFORM_NAME") == "iphonesimulator"
+                        && (settings.get("PLATFORM_NAME") == "iphonesimulator"
+                            || crate::provisioning::identities().is_empty())
                     {
                         let mut b = Builder {
                             project: &project,

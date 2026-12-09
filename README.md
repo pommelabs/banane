@@ -265,8 +265,7 @@ banane signing list                                       # or: security find-id
 `BANANE_PROVISIONING_PROFILE` still name one identity and one profile to use
 whatever the project says. Simulator builds are signed ad hoc, with their
 entitlements in the executable, as Xcode's are. With no identities
-installed at all, device builds are signed ad hoc too, with a warning (with
-Swift Build, they're left unsigned, as before). Build phases that sign with
+installed at all, device builds are signed ad hoc too, with a warning. Build phases that sign with
 `/usr/bin/codesign` themselves, such as React Native's, need banane's
 `codesign` linked there once an identity is installed; `banane
 install-tools` prints the command.
