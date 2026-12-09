@@ -96,6 +96,7 @@ jobs:
       - name: Build conformance apps for the simulator
         run: |
           mkdir -p "$RUNNER_TEMP/sim"
+          status=0
           for app in conformance/apps/*/; do
             # Apps that need Swift Build (workspaces, Swift packages) can't
             # build with banane's built-in steps, which is all this job sets up.
@@ -116,12 +117,15 @@ jobs:
               echo "SKIP: $(basename "$app") is device-only"; continue
             fi
             # Keyed by the app's folder: the cookbook-* apps share a scheme.
+            # One failed build doesn't stop the rest, so the artifact still
+            # holds every app that builds.
             name=$(basename "$app")
             scheme=$(python3 -c "import json; print(json.load(open('$app/app.json'))['scheme'])")
             (cd "$app" && xcodebuild -scheme "$scheme" -destination 'generic/platform=iOS Simulator' \
-              -configuration Debug -derivedDataPath "$RUNNER_TEMP/sim-dd/$name" build)
-            (cd "$RUNNER_TEMP/sim-dd/$name/Build/Products/Debug-iphonesimulator" && zip -qry "$RUNNER_TEMP/sim/$name-simulator.zip" "$scheme.app")
+              -configuration Debug -derivedDataPath "$RUNNER_TEMP/sim-dd/$name" build) || { status=1; continue; }
+            (cd "$RUNNER_TEMP/sim-dd/$name/Build/Products/Debug-iphonesimulator" && zip -qry "$RUNNER_TEMP/sim/$name-simulator.zip" "$scheme.app") || status=1
           done
+          exit $status
       - uses: actions/upload-artifact@v4
         if: always()
         with:
