@@ -1214,13 +1214,9 @@ impl Builder<'_, '_, '_> {
                 ));
             }
         }
-        for attr in [
-            "image",
-            "landscapeImage",
-            "tag",
-            "customClass",
-            "springLoaded",
-        ] {
+        // Tags and custom classes were never compiled (vlc-ios's ADAL
+        // storyboard has a tagged item); images would be silently lost.
+        for attr in ["image", "landscapeImage"] {
             if n.attribute(attr).is_some() {
                 return Err(unsupported(
                     format!("bar button item {attr}"),
