@@ -114,6 +114,13 @@ fn install_tools(dir: Option<PathBuf>) -> Result<u8> {
             exe.display()
         );
     }
+    // fastlane's gym runs /usr/bin/xcrun by its macOS path.
+    if cfg!(unix) && !Path::new("/usr/bin/xcrun").exists() {
+        println!(
+            "fastlane (gym) also needs:\n  sudo ln -s {} /usr/bin/xcrun",
+            dir.join("xcrun").display()
+        );
+    }
     Ok(0)
 }
 

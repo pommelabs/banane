@@ -40,6 +40,7 @@ struct Opts {
     list: bool,
     dump_pif: Option<PathBuf>,
     show_build_settings: bool,
+    resolve_packages: bool,
     show_sdks: bool,
     version: bool,
     quiet: bool,
@@ -94,6 +95,7 @@ fn parse_args(args: &[String]) -> Result<Opts> {
             "-exportOptionsPlist" => o.export_options = Some(next(&mut i)?.into()),
             "-list" => o.list = true,
             "-showBuildSettings" => o.show_build_settings = true,
+            "-resolvePackageDependencies" => o.resolve_packages = true,
             "-dumpPIF" => o.dump_pif = Some(next(&mut i)?.into()),
             "-showsdks" => o.show_sdks = true,
             "-version" => o.version = true,
@@ -307,6 +309,38 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 println!();
             }
         }
+        return Ok(0);
+    }
+
+    // As Xcode does before a build (fastlane's gym runs it first): fetch the
+    // workspace's Swift packages and write Package.resolved.
+    if o.resolve_packages {
+        let (ws_path, _, others) = workspace_of(&o, &project)?;
+        let mut projects: Vec<&Project> = vec![&project];
+        projects.extend(others.iter().filter(|p| p.path != project.path));
+        let any = projects
+            .iter()
+            .any(|p| p.package_references().is_ok_and(|r| !r.is_empty()));
+        if any {
+            let tc = env::toolchain()?;
+            let derived = o.derived_data.clone().map(|d| abs(&d)).unwrap_or_else(|| {
+                let first = project.target(&target_names[0]).ok();
+                first
+                    .and_then(|t| {
+                        settings_for(&project, &t, &configuration, &sdk, &o, "build").ok()
+                    })
+                    .map(|s| PathBuf::from(s.get("OBJROOT")).join("SwiftBuild"))
+                    .unwrap_or_else(|| PathBuf::from("build/SwiftBuild"))
+            });
+            crate::spm::resolve(
+                &projects,
+                &ws_path.join("xcshareddata/swiftpm/Package.resolved"),
+                &derived.join("SourcePackages"),
+                &tc,
+                o.quiet,
+            )?;
+        }
+        println!("Resolved source packages:");
         return Ok(0);
     }
 
@@ -971,6 +1005,8 @@ fn defaults(
     put("CLANG_CXX_LANGUAGE_STANDARD", "gnu++20".into());
     put("CODE_SIGN_IDENTITY", "-".into());
     put("CODE_SIGNING_ALLOWED", "YES".into());
+    // fastlane reads it to tell iOS projects from macOS ones.
+    put("SUPPORTED_PLATFORMS", "iphonesimulator iphoneos".into());
     put(
         "LD_RUNPATH_SEARCH_PATHS",
         "@executable_path/Frameworks".into(),
