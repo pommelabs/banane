@@ -2046,6 +2046,38 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Compiles a `.xib` to `<name>.nib` in the app, as Xcode's
+    /// CompileXIB step does.
+    fn compile_xib(&mut self, input: &Path, s: &Settings, app: &Path) -> Result<()> {
+        let name = input.file_stem().and_then(|n| n.to_str()).unwrap_or("View");
+        let out = app.join(format!("{name}.nib"));
+        self.log(format!("CompileXIB {}", input.display()));
+        let module = s.get("PRODUCT_MODULE_NAME");
+        if let Err(e) = crate::ibtool::compile_xib_file(input, &out, &module) {
+            match crate::ibtool::as_unsupported(&e) {
+                Some(u) => {
+                    let g = Gap::new(
+                        Kind::UnsupportedFeature,
+                        "ibtool",
+                        "compile-interface",
+                        "banane:ibtool",
+                        &u.0,
+                        &u.1,
+                    );
+                    eprintln!(
+                        "{}: error: {} (not supported by banane yet)",
+                        input.display(),
+                        u.1
+                    );
+                    self.gaps.push(g);
+                    self.failed.push(format!("CompileXIB {}", input.display()));
+                }
+                None => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     fn copy_resources(&mut self, phase: &BuildPhase, s: &Settings, app: &Path) -> Result<()> {
         let catalogs: Vec<PathBuf> = phase
             .files
@@ -2071,11 +2103,7 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 "xib" => {
-                    self.unsupported(
-                        "compile-interface",
-                        &format!("interface builder .{ext}"),
-                        &format!("compiling {}", f.path.display()),
-                    );
+                    self.compile_xib(&f.path, s, app)?;
                     continue;
                 }
                 "xcstrings" | "xcprivacy" => {

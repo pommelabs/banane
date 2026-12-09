@@ -17,7 +17,9 @@ storyboards built from views, image views and labels with Auto Layout compile
 to nibs, which covers typical launch screens. Xibs with buttons, text
 fields and views, segmented controls, switches, progress and activity
 indicators, stack, scroll and blur views, table and collection views and
-their cells compile too, for the attributes conformance's corpus covers.
+their cells compile too, for the attributes conformance's corpus covers,
+with Swift Build or banane's built-in steps (each `.xib` in a target's
+resources becomes `<name>.nib` in the app, as Xcode's CompileXIB step does).
 
 Objective-C apps also build for 32-bit iPhones and iPods (armv7, iOS 10 and
 earlier): `-arch armv7`, or `ARCHS = "armv7 arm64"` for a universal binary,
