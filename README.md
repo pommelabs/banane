@@ -25,7 +25,12 @@ with `IPHONEOS_DEPLOYMENT_TARGET` 10.x. LLVM's ld64.lld cannot link 32-bit
 ARM, so banane links armv7 with Apple's open-source ld64, built for Linux
 from cctools-port by `scripts/build-ld64.sh`; point banane at it with
 `BANANE_LD64`. Swift for armv7 is not supported yet (iOS 10 has no Swift
-runtime), and these builds use banane's built-in steps, not Swift Build.
+runtime). With Swift Build installed, armv7 builds from iOS 6 on go through
+it like any other build, so CocoaPods workspaces build for armv7 too
+(conformance's hello-expo40, React Native 0.63, builds for `armv7 arm64`);
+banane turns off Swift Build's "the armv7 architecture is deprecated"
+check, since a project that lists armv7 means it. Without Swift Build, or
+before iOS 6, they use banane's built-in steps.
 
 The first iPhones and iPods (armv6: the original iPhone, iPhone 3G and the
 first two iPod touches) build the same way, with `-arch armv6` or
