@@ -2,6 +2,7 @@
 //! returns a process exit code.
 
 pub mod actool;
+pub mod app_intents_macros;
 pub mod banane;
 pub mod cctools;
 pub mod cmd;

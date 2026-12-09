@@ -56,7 +56,10 @@ Milestone 2 has started: Xcode's SwiftUI app template (conformance's
 banane reads Xcode 16+ synchronized folders, expands `#Preview` with its own
 compiler plugin (`banane-preview-macros`, passed to swiftc as
 `-load-plugin-executable`), and writes `GeneratedAssetSymbols.swift` in
-Xcode's layout, including the UIKit, AppKit and SwiftUI extensions.
+Xcode's layout, including the UIKit, AppKit and SwiftUI extensions. The same
+plugin expands SwiftUI's `@Entry` and App Intents' schema macros
+(`@AppEntity(schema:)`, `@AppIntent(schema:)`, `@AppEnum(schema:)`) and
+`@UnionValue`, which VLC for iOS's iOS 27 intents use.
 
 Milestone 3 has started: Flutter's app template without plugins (conformance's
 `hello-flutter`) builds on Linux, as a release `.ipa` and for the simulator.
