@@ -461,8 +461,9 @@ impl Builder<'_, '_, '_> {
                 || c.attribute("colorSpace") == Some("calibratedWhite"))
         {
             let (w, a) = (num(c, "white"), num(c, "alpha").unwrap_or(1.0));
-            // Seen for white and clear; a 0.5 grey stays unnamed.
-            let named = ["whiteColor", "clearColor"]
+            // Seen for white, clear and black (Pages.xib); a 0.5 grey stays
+            // unnamed.
+            let named = ["whiteColor", "clearColor", "blackColor"]
                 .into_iter()
                 .find(|n| w.is_some() && legacy_white(n) == Some((w.unwrap(), a)));
             if let Some(n) = named {
@@ -1173,8 +1174,13 @@ impl Builder<'_, '_, '_> {
                 ));
             }
         }
-        // Only the left item has been observed (conformance's
-        // Navigation.storyboard); the right one is written the same way.
+        if let Some(p) = n.attribute("prompt") {
+            let p = self.a.string(p);
+            self.a.set(ni, "UIPrompt", Value::Object(p));
+        }
+        // IB writes the single items, then the left items, the centre
+        // groups and the right items (Navigation.storyboard, Pages.xib).
+        let mut lists = Vec::new();
         for (key, one, many) in [
             (
                 "leftBarButtonItem",
@@ -1191,12 +1197,24 @@ impl Builder<'_, '_, '_> {
                 let item = self.bar_button_item(c)?;
                 objects.push(item);
                 self.a.set(ni, one, Value::Object(item));
-                let arr = self.a.array("NSArray", &[item]);
-                self.a.set(ni, many, Value::Object(arr));
+                lists.push((many, item));
             }
+        }
+        for (many, item) in &lists {
+            if *many == "UIRightBarButtonItems" {
+                continue;
+            }
+            let arr = self.a.array("NSArray", &[*item]);
+            self.a.set(ni, many, Value::Object(arr));
         }
         let groups = self.a.array("NSArray", &[]);
         self.a.set(ni, "UICenterItemGroups", Value::Object(groups));
+        for (many, item) in &lists {
+            if *many == "UIRightBarButtonItems" {
+                let arr = self.a.array("NSArray", &[*item]);
+                self.a.set(ni, many, Value::Object(arr));
+            }
+        }
         self.a.set(ni, "UILargeTitleDisplayMode", Value::Int(0));
         Ok(ni)
     }
@@ -1484,6 +1502,8 @@ impl Builder<'_, '_, '_> {
             "switch" => "UISwitch",
             "slider" => "UISlider",
             "toolbar" => "UIToolbar",
+            "navigationBar" => "UINavigationBar",
+            "pageControl" => "UIPageControl",
             "textView" => "UITextView",
             "label" => "UILabel",
             "stackView" => "UIStackView",
@@ -1495,6 +1515,7 @@ impl Builder<'_, '_, '_> {
             "tableView" => "UITableView",
             "collectionView" => "UICollectionView",
             "webView" => "UIWebView",
+            "window" => "UIWindow",
             other => {
                 return Err(unsupported(
                     format!("view {other}"),
@@ -1565,7 +1586,13 @@ impl Builder<'_, '_, '_> {
             self.a.set(id, "UIBackgroundColor", Value::Object(c));
         }
         self.a.set(id, "UIDeepDrawRect", Value::Bool(true));
-        if yes(n, "opaque") != Some(false) || cell_content {
+        // A navigation bar without an opaque attribute is opaque only when
+        // it isn't translucent (Pages.xib).
+        let opaque = match (tag, yes(n, "opaque")) {
+            ("navigationBar", None) => yes(n, "translucent") == Some(false),
+            (_, o) => o != Some(false),
+        };
+        if opaque || cell_content {
             self.a.set(id, "UIOpaque", Value::Bool(true));
         }
         // A stopped activity indicator that hides when stopped starts
@@ -1598,7 +1625,7 @@ impl Builder<'_, '_, '_> {
         if mask != 0 && !cell_content {
             self.a.set(id, "UIAutoresizingMask", Value::Int(mask));
         }
-        if tag == "visualEffectView" || effect_content {
+        if tag == "visualEffectView" || effect_content || tag == "window" {
             self.a
                 .set(id, "UIShouldNotAdaptToMaterials", Value::Bool(true));
         }
@@ -1634,7 +1661,8 @@ impl Builder<'_, '_, '_> {
             "UIProgressView" => Some(("250", "750")),
             "UIActivityIndicatorView" | "UISwitch" => Some(("750", "750")),
             // Not 250/250, value not yet observed: always written.
-            "UISegmentedControl" | "UISlider" | "UIToolbar" => None,
+            "UISegmentedControl" | "UISlider" | "UIToolbar" | "UINavigationBar"
+            | "UIPageControl" => None,
             _ => Some(("250", "250")),
         };
         if class_hugging != Some((hh, vh)) {
@@ -1820,6 +1848,25 @@ impl Builder<'_, '_, '_> {
                     extra.push(Item::Leaf(item));
                 }
             }
+            "navigationBar" => {
+                for item in self.navigation_bar(n, id)? {
+                    extra.push(item);
+                }
+            }
+            "pageControl" => self.page_control(n, id)?,
+            "window" => {
+                // Xcode 3's "Visible at Launch" lists the window in the
+                // nib's visible windows, not yet observed.
+                if yes(n, "visibleAtLaunch") == Some(true) {
+                    return Err(unsupported(
+                        "window visible at launch",
+                        "windows visible at launch are not supported by banane yet",
+                    ));
+                }
+                if yes(n, "resizesToFullScreen") != Some(false) {
+                    self.a.set(id, "UIResizesToFullScreen", Value::Bool(true));
+                }
+            }
             "textView" => self.text_view(n, id)?,
             "stackView" => self.stack_view(n, id, &sub_out)?,
             "scrollView" => self.scroll_view(n, id)?,
@@ -1934,7 +1981,9 @@ impl Builder<'_, '_, '_> {
                 if let Some(c) = keyed(n, "color", "textColor") {
                     let c = self.color(c)?;
                     self.a.set(id, "UITextColor", Value::Object(c));
-                } else if default_color {
+                } else {
+                    // No colour at all is written as the label colour too,
+                    // but fixed (Tabs.xib).
                     let c = self.label_color();
                     self.a.set(id, "UITextColor", Value::Object(c));
                 }
@@ -3652,6 +3701,153 @@ impl Builder<'_, '_, '_> {
         Ok(items)
     }
 
+    /// A standalone navigation bar, as iPhone OS 3 views have, with its
+    /// stack of navigation items (conformance's Pages.xib). IB lists the
+    /// items after the bar's subviews, each followed by its bar button items.
+    fn navigation_bar(&mut self, n: Node, id: ObjId) -> Result<Vec<Item>> {
+        for c in n.children().filter(Node::is_element) {
+            let ok = match c.tag_name().name() {
+                "rect" | "autoresizingMask" | "items" | "constraints" | "connections" => true,
+                "color" => matches!(c.attribute("key"), Some("backgroundColor" | "tintColor")),
+                _ => false,
+            };
+            if !ok {
+                return Err(unsupported(
+                    format!("navigation bar {}", c.tag_name().name()),
+                    format!(
+                        "navigation bar <{} key=\"{}\"> is not supported by banane yet",
+                        c.tag_name().name(),
+                        c.attribute("key").unwrap_or("")
+                    ),
+                ));
+            }
+        }
+        for attr in ["barTintColor", "prefersLargeTitles"] {
+            if n.attribute(attr).is_some() {
+                return Err(unsupported(
+                    format!("navigation bar {attr}"),
+                    format!("navigation bars with {attr} are not supported by banane yet"),
+                ));
+            }
+        }
+        self.a
+            .set(id, "UIViewLayoutMargins", geometry(&[0.0, 0.0, 0.0, 0.0]));
+        self.a
+            .set(id, "UIViewLayoutMarginsAreDirectional", Value::Bool(true));
+        let style = lookup(
+            &[("default", 0), ("black", 1), ("blackTranslucent", 2)],
+            "bar style",
+            n.attribute("barStyle").unwrap_or("default"),
+        )?;
+        if style != 0 {
+            self.a.set(id, "UIBarStyle", Value::Int(style));
+        }
+        let mut out = Vec::new();
+        let mut items = Vec::new();
+        if let Some(list) = child(n, "items") {
+            for c in list.children().filter(Node::is_element) {
+                if !c.has_tag_name("navigationItem") {
+                    return Err(unsupported(
+                        format!("navigation bar item {}", c.tag_name().name()),
+                        format!(
+                            "navigation bar items <{}> are not supported by banane yet",
+                            c.tag_name().name()
+                        ),
+                    ));
+                }
+                let mut objs = Vec::new();
+                let ni = self.navigation_item(c, &mut objs)?;
+                self.a.set(ni, "UINavigationBar", Value::Object(id));
+                items.push(ni);
+                out.push(Item::View(ViewOut {
+                    id: ni,
+                    items: objs[1..].iter().map(|&o| Item::Leaf(o)).collect(),
+                }));
+            }
+        }
+        let arr = self.a.array("NSMutableArray", &items);
+        self.a.set(id, "UIItems", Value::Object(arr));
+        self.a.set(id, "UIBarPosition", Value::Int(2));
+        let translucence = if yes(n, "translucent") == Some(false) {
+            2
+        } else {
+            1
+        };
+        self.a
+            .set(id, "UIBarTranslucence", Value::Int(translucence));
+        Ok(out)
+    }
+
+    /// A page control (conformance's Pages.xib).
+    fn page_control(&mut self, n: Node, id: ObjId) -> Result<()> {
+        for c in n.children().filter(Node::is_element) {
+            let ok = match c.tag_name().name() {
+                "rect" | "autoresizingMask" | "constraints" | "connections" => true,
+                "color" => matches!(
+                    c.attribute("key"),
+                    Some(
+                        "backgroundColor"
+                            | "pageIndicatorTintColor"
+                            | "currentPageIndicatorTintColor"
+                    )
+                ),
+                _ => false,
+            };
+            if !ok {
+                return Err(unsupported(
+                    format!("page control {}", c.tag_name().name()),
+                    format!(
+                        "page control <{} key=\"{}\"> is not supported by banane yet",
+                        c.tag_name().name(),
+                        c.attribute("key").unwrap_or("")
+                    ),
+                ));
+            }
+        }
+        for attr in [
+            "backgroundStyle",
+            "allowsContinuousInteraction",
+            "preferredIndicatorImage",
+        ] {
+            if n.attribute(attr).is_some() {
+                return Err(unsupported(
+                    format!("page control {attr}"),
+                    format!("page controls with {attr} are not supported by banane yet"),
+                ));
+            }
+        }
+        let pages = n
+            .attribute("numberOfPages")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(3);
+        let current = n
+            .attribute("currentPage")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        self.a.set(id, "UINumberOfPages", Value::Int(pages));
+        self.a.set(id, "UICurrentPage", Value::Int(current));
+        if yes(n, "hidesForSinglePage") == Some(true) {
+            self.a.set(id, "UIHideForSinglePage", Value::Bool(true));
+        }
+        if yes(n, "defersCurrentPageDisplay") == Some(true) {
+            self.a
+                .set(id, "UIDefersCurrentPageDisplay", Value::Bool(true));
+        }
+        for (key, k) in [
+            (
+                "currentPageIndicatorTintColor",
+                "UICurrentPageIndicatorTintColor",
+            ),
+            ("pageIndicatorTintColor", "UIPageIndicatorTintColor"),
+        ] {
+            if let Some(c) = keyed(n, "color", key) {
+                let c = self.color(c)?;
+                self.a.set(id, k, Value::Object(c));
+            }
+        }
+        Ok(())
+    }
+
     fn switch(&mut self, n: Node, id: ObjId, frame: (f64, f64, f64, f64)) -> Result<()> {
         if n.children().any(|c| c.has_tag_name("color")) {
             return Err(unsupported(
@@ -3847,6 +4043,477 @@ fn connections(objects: Node) -> Result<Vec<Conn>> {
 }
 
 /// Writes `<output>`, the `.nib` file compiled from the `.xib` at `input`.
+/// The tab bar system items, as `UITabBarSystemItem` numbers them.
+const TAB_BAR_SYSTEM_ITEMS: &[(&str, i64)] = &[
+    ("more", 0),
+    ("favorites", 1),
+    ("featured", 2),
+    ("topRated", 3),
+    ("recents", 4),
+    ("contacts", 5),
+    ("history", 6),
+    ("bookmarks", 7),
+    ("search", 8),
+    ("downloads", 9),
+    ("mostRecent", 10),
+    ("mostViewed", 11),
+];
+
+/// The elements a controller in a xib may hold that don't change its nib:
+/// IB's canvas position and its simulated metrics.
+fn design_only(c: Node) -> bool {
+    let name = c.tag_name().name();
+    matches!(name, "point" | "extendedEdge" | "nil")
+        || name.starts_with("simulated")
+        || name.ends_with("SimulatedSizeMetrics")
+}
+
+impl Builder<'_, '_, '_> {
+    /// IB sizes a top-level view, window or view controller's view to the
+    /// document's device, unless it has a freeform size.
+    fn size_to_device(&mut self, n: Node, id: ObjId, root: Node) {
+        if child(n, "freeformSimulatedSizeMetrics").is_some() {
+            return;
+        }
+        if let Some((w, h)) = device_size(root) {
+            self.a.replace(id, "UIBounds", geometry(&[0.0, 0.0, w, h]));
+            self.a
+                .replace(id, "UICenter", geometry(&[w / 2.0, h / 2.0]));
+        }
+    }
+
+    /// A top-level object of a custom class, such as an iPhone OS 3 app
+    /// delegate in MainWindow.xib (conformance's Window.xib): a class
+    /// swapper with no keys of its own, or a plain UICustomObject for
+    /// NSObject.
+    fn custom_object(&mut self, n: Node) -> Result<ViewOut> {
+        if let Some(c) = n
+            .children()
+            .find(|c| c.is_element() && !c.has_tag_name("connections"))
+        {
+            return Err(unsupported(
+                format!("custom object {}", c.tag_name().name()),
+                format!(
+                    "custom object <{}> is not supported by banane yet",
+                    c.tag_name().name()
+                ),
+            ));
+        }
+        let id = match n.attribute("customClass").filter(|&c| c != "NSObject") {
+            Some(c) => {
+                let id = self.a.add("UIClassSwapper");
+                let name = runtime_class_name(c, n, &self.module);
+                let s = self.a.string(&name);
+                self.a.set(id, "UIClassName", Value::Object(s));
+                let o = self.a.string("UICustomObject");
+                self.a.set(id, "UIOriginalClassName", Value::Object(o));
+                id
+            }
+            None => self.a.add("UICustomObject"),
+        };
+        if let Some(i) = n.attribute("id") {
+            self.ids.insert(i.to_string(), id);
+        }
+        Ok(ViewOut {
+            id,
+            items: Vec::new(),
+        })
+    }
+
+    /// A tab bar item (Tabs.xib): a system item, or a title, tag and image.
+    fn tab_bar_item(&mut self, n: Node) -> Result<ObjId> {
+        if let Some(c) = n.children().find(Node::is_element) {
+            return Err(unsupported(
+                format!("tab bar item {}", c.tag_name().name()),
+                format!(
+                    "tab bar item <{}> is not supported by banane yet",
+                    c.tag_name().name()
+                ),
+            ));
+        }
+        for attr in [
+            "badgeValue",
+            "selectedImage",
+            "landscapeImage",
+            "largeContentSizeImage",
+        ] {
+            if n.attribute(attr).is_some() {
+                return Err(unsupported(
+                    format!("tab bar item {attr}"),
+                    format!("tab bar items with {attr} are not supported by banane yet"),
+                ));
+            }
+        }
+        let item = self.a.add("UITabBarItem");
+        if let Some(i) = n.attribute("id") {
+            self.ids.insert(i.to_string(), item);
+        }
+        if let Some(s) = n.attribute("systemItem") {
+            let v = lookup(TAB_BAR_SYSTEM_ITEMS, "tab bar system item", s)?;
+            self.a.set(item, "UISystemItem", Value::Int(v));
+        }
+        if yes(n, "enabled") != Some(false) {
+            self.a.set(item, "UIEnabled", Value::Bool(true));
+        }
+        if let Some(t) = n
+            .attribute("tag")
+            .and_then(|t| t.parse::<i64>().ok())
+            .filter(|&t| t != 0)
+        {
+            self.a.set(item, "UITag", Value::Int(t));
+        }
+        if n.attribute("systemItem").is_none() {
+            if let Some(t) = n.attribute("title") {
+                let t = self.a.string(t);
+                self.a.set(item, "UITitle", Value::Object(t));
+            }
+            if let Some(name) = n.attribute("image") {
+                let p = self.image(name, n.attribute("catalog"));
+                self.a.set(item, "UIImage", Value::Object(p));
+            }
+        }
+        Ok(item)
+    }
+
+    /// A view controller in a xib, top-level or inside a navigation or tab
+    /// bar controller (`parent`): its view, if the xib holds it, or the nib
+    /// it loads its view from (Window.xib, Tabs.xib).
+    fn xib_view_controller(
+        &mut self,
+        n: Node,
+        parent: Option<ObjId>,
+        root: Node,
+    ) -> Result<ViewOut> {
+        for c in n.children().filter(Node::is_element) {
+            let ok = match (c.tag_name().name(), c.attribute("key")) {
+                ("view", Some("view"))
+                | ("navigationItem", Some("navigationItem"))
+                | ("tabBarItem", Some("tabBarItem"))
+                | ("connections", _) => true,
+                _ => design_only(c),
+            };
+            if !ok {
+                return Err(unsupported(
+                    format!("view controller {}", c.tag_name().name()),
+                    format!(
+                        "view controller <{} key=\"{}\"> in a xib is not supported by banane yet",
+                        c.tag_name().name(),
+                        c.attribute("key").unwrap_or("")
+                    ),
+                ));
+            }
+        }
+        let custom = n
+            .attribute("customClass")
+            .map(|c| runtime_class_name(c, n, &self.module));
+        let id = self.a.add(if custom.is_some() {
+            "UIClassSwapper"
+        } else {
+            "UIViewController"
+        });
+        if let Some(i) = n.attribute("id") {
+            self.ids.insert(i.to_string(), id);
+        }
+        let mut items = Vec::new();
+        if let Some(v) = keyed(n, "view", "view") {
+            let mut out = self.view(v, None)?;
+            self.size_to_device(v, out.id, root);
+            // IB adds a safe area placeholder for a view controller's view
+            // that declares none (Tabs.xib).
+            if !v.children().any(|c| c.has_tag_name("viewLayoutGuide")) {
+                let g = self.a.add("UILayoutGuide");
+                self.a.set(g, "UILayoutGuideOwningView", Value::Nil);
+                let s = self.a.string("");
+                self.a.set(g, "UILayoutGuideIdentifier", Value::Object(s));
+                self.a
+                    .set(g, "UILayoutGuideOwningViewIsLocked", Value::Bool(false));
+                self.a
+                    .set(g, "UILayoutGuideShouldBeArchived", Value::Bool(false));
+                self.a.set(
+                    g,
+                    "UILayoutGuideAllowsNegativeDimensions",
+                    Value::Bool(false),
+                );
+                out.items.insert(0, Item::Leaf(g));
+            }
+            self.a.set(id, "UIView", Value::Object(out.id));
+            items.push(out);
+        }
+        let mut leading = Vec::new();
+        if let Some(t) = keyed(n, "tabBarItem", "tabBarItem") {
+            let t = self.tab_bar_item(t)?;
+            self.a.set(id, "UITabBarItem", Value::Object(t));
+            leading.push(Item::Leaf(t));
+        }
+        if let Some(ni) = keyed(n, "navigationItem", "navigationItem") {
+            let mut objs = Vec::new();
+            let item = self.navigation_item(ni, &mut objs)?;
+            self.a.set(id, "UINavigationItem", Value::Object(item));
+            leading.push(Item::View(ViewOut {
+                id: item,
+                items: objs[1..].iter().map(|&o| Item::Leaf(o)).collect(),
+            }));
+        }
+        if let Some(name) = n.attribute("nibName") {
+            let s = self.a.string(name);
+            self.a.set(id, "UINibName", Value::Object(s));
+        }
+        if let Some(p) = parent {
+            self.a.set(id, "UIParentViewController", Value::Object(p));
+        }
+        if let Some(name) = custom {
+            let s = self.a.string(&name);
+            self.a.set(id, "UIClassName", Value::Object(s));
+            let o = self.a.string("UIViewController");
+            self.a.set(id, "UIOriginalClassName", Value::Object(o));
+        }
+        // IB lists the bar items before the view.
+        leading.extend(items.into_iter().map(Item::View));
+        Ok(ViewOut { id, items: leading })
+    }
+
+    /// The child view controllers of a navigation or tab bar controller in
+    /// a xib.
+    fn xib_children(&mut self, n: Node, parent: ObjId, root: Node) -> Result<Vec<ViewOut>> {
+        let mut out = Vec::new();
+        if let Some(list) = child(n, "viewControllers") {
+            for c in list.children().filter(Node::is_element) {
+                if !c.has_tag_name("viewController") {
+                    return Err(unsupported(
+                        format!("child controller {}", c.tag_name().name()),
+                        format!(
+                            "<{}> inside a container controller in a xib is not supported by banane yet",
+                            c.tag_name().name()
+                        ),
+                    ));
+                }
+                out.push(self.xib_view_controller(c, Some(parent), root)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// A container controller's class: a swapper for a custom class.
+    fn container(&mut self, n: Node, class: &str) -> (ObjId, Option<String>) {
+        let custom = n
+            .attribute("customClass")
+            .map(|c| runtime_class_name(c, n, &self.module));
+        let id = self.a.add(if custom.is_some() {
+            "UIClassSwapper"
+        } else {
+            class
+        });
+        if let Some(i) = n.attribute("id") {
+            self.ids.insert(i.to_string(), id);
+        }
+        (id, custom)
+    }
+
+    fn container_class(&mut self, id: ObjId, custom: Option<String>, class: &str) {
+        if let Some(name) = custom {
+            let s = self.a.string(&name);
+            self.a.set(id, "UIClassName", Value::Object(s));
+            let o = self.a.string(class);
+            self.a.set(id, "UIOriginalClassName", Value::Object(o));
+        }
+    }
+
+    /// A container's bar (a navigation or tab bar): Xcode writes it 0 wide
+    /// and 54 high, centred 27 below the document's top edge (Window.xib,
+    /// Tabs.xib).
+    fn container_bar(&mut self, bar: Node, class: &str) -> ObjId {
+        let y = keyed(bar, "rect", "frame")
+            .and_then(|r| num(r, "y"))
+            .unwrap_or(0.0);
+        let nb = self.a.add(class);
+        if let Some(i) = bar.attribute("id") {
+            self.ids.insert(i.to_string(), nb);
+        }
+        self.a.set(nb, "UIBounds", geometry(&[0.0, 0.0, 0.0, 54.0]));
+        self.a.set(nb, "UICenter", geometry(&[0.0, y + 27.0]));
+        nb
+    }
+
+    fn container_children_check(n: Node, bar: &str) -> Result<()> {
+        for c in n.children().filter(Node::is_element) {
+            let ok = match c.tag_name().name() {
+                t if t == bar => c.attribute("key") == Some(bar),
+                "viewControllers" | "connections" => true,
+                _ => design_only(c),
+            };
+            if !ok {
+                return Err(unsupported(
+                    format!("container controller {}", c.tag_name().name()),
+                    format!(
+                        "<{}> in a container controller in a xib is not supported by banane yet",
+                        c.tag_name().name()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A navigation controller in a xib, as iPhone OS 3 MainWindow.xibs
+    /// have (Window.xib).
+    fn xib_navigation_controller(&mut self, n: Node, root: Node) -> Result<ViewOut> {
+        Self::container_children_check(n, "navigationBar")?;
+        let bar = keyed(n, "navigationBar", "navigationBar").ok_or_else(|| {
+            unsupported(
+                "navigation controller without a bar",
+                "a navigation controller without a navigation bar",
+            )
+        })?;
+        let tint_only = |c: Node| match c.tag_name().name() {
+            "rect" | "autoresizingMask" => true,
+            "color" => c.attribute("key") == Some("tintColor"),
+            _ => false,
+        };
+        if bar.children().any(|c| c.is_element() && !tint_only(c))
+            || bar.attribute("translucent").is_some()
+        {
+            return Err(unsupported(
+                "navigation bar detail",
+                "navigation controller bars with background colours, subviews or translucency set are not supported by banane yet",
+            ));
+        }
+        let (nc, custom) = self.container(n, "UINavigationController");
+        let vcs = self.xib_children(n, nc, root)?;
+        let nb = self.container_bar(bar, "UINavigationBar");
+        self.a.set(nb, "UIDeepDrawRect", Value::Bool(true));
+        self.a.set(nb, "UIAutoresizeSubviews", Value::Bool(true));
+        self.a.set(nb, "UIAutoresizingMask", Value::Int(2));
+        // Written where a standalone bar has it (Pages.xib).
+        if let Some(c) = keyed(bar, "color", "tintColor") {
+            let c = self.color(c)?;
+            self.a.set(nb, "UITintColor", Value::Object(c));
+        }
+        let hug = self.a.string("{250, 250}");
+        self.a
+            .set(nb, "UIViewContentHuggingPriority", Value::Object(hug));
+        self.a
+            .set(nb, "UIViewLayoutMargins", geometry(&[0.0, 0.0, 0.0, 0.0]));
+        self.a
+            .set(nb, "UIViewLayoutMarginsAreDirectional", Value::Bool(true));
+        self.a
+            .set(nb, "UIViewSemanticContentAttribute", Value::Int(0));
+        self.a
+            .set(nb, "UIViewLargeContentStoredProperties", Value::Nil);
+        let style = lookup(
+            &[("default", 0), ("black", 1), ("blackTranslucent", 2)],
+            "bar style",
+            bar.attribute("barStyle").unwrap_or("default"),
+        )?;
+        if style != 0 {
+            self.a.set(nb, "UIBarStyle", Value::Int(style));
+        }
+        self.a.set(nb, "UIIsLocked", Value::Bool(true));
+        let mut nav_items = Vec::new();
+        for v in &vcs {
+            if let Some(Value::Object(ni)) = self.a.object(v.id).get("UINavigationItem").cloned() {
+                self.a.set(ni, "UINavigationBar", Value::Object(nb));
+                nav_items.push(ni);
+            }
+        }
+        let arr = self.a.array("NSMutableArray", &nav_items);
+        self.a.set(nb, "UIItems", Value::Object(arr));
+        self.a.set(nb, "UIDelegate", Value::Object(nc));
+        self.a.set(nb, "UIBarPosition", Value::Int(2));
+        self.a.set(nb, "UIBarTranslucence", Value::Int(1));
+
+        let ids: Vec<ObjId> = vcs.iter().map(|v| v.id).collect();
+        let children = self.a.array("NSMutableArray", &ids);
+        self.a
+            .set(nc, "UIChildViewControllers", Value::Object(children));
+        let all = self.a.array("NSMutableArray", &ids);
+        self.a.set(nc, "UIViewControllers", Value::Object(all));
+        self.a.set(nc, "UINavigationBar", Value::Object(nb));
+        self.container_class(nc, custom, "UINavigationController");
+        let mut items = vec![Item::Leaf(nb)];
+        items.extend(vcs.into_iter().map(Item::View));
+        Ok(ViewOut { id: nc, items })
+    }
+
+    /// A tab bar controller in a xib, as iPhone OS 3 MainWindow.xibs have
+    /// (Tabs.xib).
+    fn xib_tab_bar_controller(&mut self, n: Node, root: Node) -> Result<ViewOut> {
+        Self::container_children_check(n, "tabBar")?;
+        let bar = keyed(n, "tabBar", "tabBar").ok_or_else(|| {
+            unsupported(
+                "tab bar controller without a bar",
+                "a tab bar controller without a tab bar",
+            )
+        })?;
+        for c in bar.children().filter(Node::is_element) {
+            let ok = match c.tag_name().name() {
+                "rect" | "autoresizingMask" => true,
+                "color" => c.attribute("key") == Some("backgroundColor"),
+                _ => false,
+            };
+            if !ok {
+                return Err(unsupported(
+                    format!("tab bar {}", c.tag_name().name()),
+                    format!(
+                        "tab bar <{}> is not supported by banane yet",
+                        c.tag_name().name()
+                    ),
+                ));
+            }
+        }
+        let (tc, custom) = self.container(n, "UITabBarController");
+        let vcs = self.xib_children(n, tc, root)?;
+        let tb = self.container_bar(bar, "UITabBar");
+        if let Some(c) = keyed(bar, "color", "backgroundColor") {
+            let c = self.color(c)?;
+            self.a.set(tb, "UIBackgroundColor", Value::Object(c));
+        }
+        self.a.set(tb, "UIDeepDrawRect", Value::Bool(true));
+        if yes(bar, "opaque") != Some(false) {
+            self.a.set(tb, "UIOpaque", Value::Bool(true));
+        }
+        self.a.set(tb, "UIAutoresizeSubviews", Value::Bool(true));
+        let mask = autoresizing(bar);
+        if mask != 0 {
+            self.a.set(tb, "UIAutoresizingMask", Value::Int(mask));
+        }
+        let hug = self.a.string("{250, 250}");
+        self.a
+            .set(tb, "UIViewContentHuggingPriority", Value::Object(hug));
+        self.a
+            .set(tb, "UIViewSemanticContentAttribute", Value::Int(0));
+        self.a
+            .set(tb, "UIViewLargeContentStoredProperties", Value::Nil);
+        self.a.set(tb, "UIDelegate", Value::Object(tc));
+        let mut tab_items = Vec::new();
+        for v in &vcs {
+            if let Some(Value::Object(t)) = self.a.object(v.id).get("UITabBarItem").cloned() {
+                tab_items.push(t);
+            }
+        }
+        let arr = self.a.array("NSArray", &tab_items);
+        self.a.set(tb, "UIItems", Value::Object(arr));
+        self.a.set(tb, "UIBarTranslucence", Value::Int(1));
+
+        let ids: Vec<ObjId> = vcs.iter().map(|v| v.id).collect();
+        let children = self.a.array("NSMutableArray", &ids);
+        self.a
+            .set(tc, "UIChildViewControllers", Value::Object(children));
+        self.a.set(tc, "UITabBar", Value::Object(tb));
+        let custom_vcs = self.a.array("NSMutableArray", &ids);
+        self.a.set(
+            tc,
+            "UICustomizableViewControllers",
+            Value::Object(custom_vcs),
+        );
+        let all = self.a.array("NSMutableArray", &ids);
+        self.a.set(tc, "UIViewControllers", Value::Object(all));
+        self.container_class(tc, custom, "UITabBarController");
+        let mut items = vec![Item::Leaf(tb)];
+        items.extend(vcs.into_iter().map(Item::View));
+        Ok(ViewOut { id: tc, items })
+    }
+}
+
 pub fn compile_xib_file(input: &Path, output: &Path, module: &str) -> Result<()> {
     let mut text =
         std::fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?;
@@ -3905,14 +4572,30 @@ pub fn compile_xib(xml: &str, module: &str) -> Result<Vec<u8>> {
                 top.push(p);
                 all.push(p);
             }
+            "customObject" => {
+                let v = b.custom_object(o)?;
+                top.push(v.id);
+                views.push(v);
+            }
+            "viewController" => {
+                let v = b.xib_view_controller(o, None, root)?;
+                top.push(v.id);
+                views.push(v);
+            }
+            "navigationController" => {
+                let v = b.xib_navigation_controller(o, root)?;
+                top.push(v.id);
+                views.push(v);
+            }
+            "tabBarController" => {
+                let v = b.xib_tab_bar_controller(o, root)?;
+                top.push(v.id);
+                views.push(v);
+            }
             _ => {
                 let v = b.view(o, None)?;
-                if o.has_tag_name("view") && child(o, "freeformSimulatedSizeMetrics").is_none() {
-                    // IB sizes a top-level view to the document's device.
-                    if let Some((w, h)) = device_size(root) {
-                        b.a.replace(v.id, "UIBounds", geometry(&[0.0, 0.0, w, h]));
-                        b.a.replace(v.id, "UICenter", geometry(&[w / 2.0, h / 2.0]));
-                    }
+                if o.has_tag_name("view") || o.has_tag_name("window") {
+                    b.size_to_device(o, v.id, root);
                 }
                 top.push(v.id);
                 views.push(v);
@@ -4184,6 +4867,139 @@ mod tests {
             a.objects[name.0 as usize].get("NS.bytes"),
             Some(&Value::Data(b"_TtC3App4Cell".to_vec()))
         );
+    }
+
+    #[test]
+    fn compiles_an_iphone_os_3_main_window() {
+        // A cut-down conformance corpus/ibtool/Window.xib and Tabs.xib.
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1" customClass="UIApplication">
+            <connections>
+                <outlet property="delegate" destination="CO1" id="O01"/>
+            </connections>
+        </placeholder>
+        <placeholder placeholderIdentifier="IBFirstResponder" id="-2" customClass="UIResponder"/>
+        <customObject id="CO1" customClass="AppDelegate">
+            <connections>
+                <outlet property="window" destination="WN1" id="O02"/>
+            </connections>
+        </customObject>
+        <window opaque="NO" clearsContextBeforeDrawing="NO" contentMode="scaleToFill" id="WN1">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="480"/>
+        </window>
+        <navigationController id="NC1">
+            <navigationBar key="navigationBar" contentMode="scaleToFill" barStyle="black" id="NB1">
+                <rect key="frame" x="0.0" y="20" width="320" height="44"/>
+            </navigationBar>
+            <viewControllers>
+                <viewController nibName="Root" id="VC1">
+                    <navigationItem key="navigationItem" title="Root" id="NI1"/>
+                </viewController>
+            </viewControllers>
+        </navigationController>
+        <tabBarController id="TC1">
+            <tabBar key="tabBar" contentMode="scaleToFill" id="TB1">
+                <rect key="frame" x="0.0" y="431" width="320" height="49"/>
+            </tabBar>
+            <viewControllers>
+                <viewController id="VC2">
+                    <tabBarItem key="tabBarItem" systemItem="favorites" id="TI1"/>
+                </viewController>
+            </viewControllers>
+        </tabBarController>
+    </objects>
+</document>"#;
+        let a = Archive::parse(&compile_xib(xib, "").unwrap()).unwrap();
+        let delegate = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UIClassSwapper" && o.get("UINibName").is_none())
+            .unwrap();
+        assert!(delegate.get("UIClassName").is_some());
+        let window = a.objects.iter().find(|o| o.class == "UIWindow").unwrap();
+        assert!(window.get("UIResizesToFullScreen").is_some());
+        let nb = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UINavigationBar")
+            .unwrap();
+        assert!(matches!(nb.get("UIBarStyle"), Some(Value::Int(1))));
+        assert!(nb.get("UIIsLocked").is_some());
+        let vc = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UIViewController" && o.get("UINibName").is_some())
+            .unwrap();
+        assert!(vc.get("UINavigationItem").is_some());
+        assert!(vc.get("UIParentViewController").is_some());
+        assert_eq!(class_count(&a, "UITabBarController"), 1);
+        let item = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UITabBarItem")
+            .unwrap();
+        assert!(matches!(item.get("UISystemItem"), Some(Value::Int(1))));
+        assert_eq!(class_count(&a, "UIRuntimeOutletConnection"), 2);
+    }
+
+    #[test]
+    fn compiles_navigation_bars_and_page_controls() {
+        // A cut-down conformance corpus/ibtool/Pages.xib.
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1"/>
+        <view contentMode="scaleToFill" id="VW0">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="460"/>
+            <subviews>
+                <navigationBar contentMode="scaleToFill" id="NB1">
+                    <rect key="frame" x="0.0" y="0.0" width="320" height="44"/>
+                    <items>
+                        <navigationItem title="Info" prompt="Prompt" id="NI1">
+                            <barButtonItem key="leftBarButtonItem" systemItem="done" id="BI1">
+                                <connections>
+                                    <action selector="done:" destination="-1" id="A01"/>
+                                </connections>
+                            </barButtonItem>
+                        </navigationItem>
+                    </items>
+                </navigationBar>
+                <pageControl opaque="NO" contentMode="scaleToFill" hidesForSinglePage="YES" numberOfPages="5" currentPage="2" id="PC1">
+                    <rect key="frame" x="20" y="250" width="280" height="36"/>
+                    <connections>
+                        <action selector="pageTurn:" destination="-1" eventType="valueChanged" id="A02"/>
+                    </connections>
+                </pageControl>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+        let a = Archive::parse(&compile_xib(xib, "").unwrap()).unwrap();
+        let nb = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UINavigationBar")
+            .unwrap();
+        assert!(nb.get("UIOpaque").is_none());
+        assert!(matches!(nb.get("UIBarPosition"), Some(Value::Int(2))));
+        let ni = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UINavigationItem")
+            .unwrap();
+        assert!(ni.get("UIPrompt").is_some());
+        assert!(ni.get("UINavigationBar").is_some());
+        let pc = a
+            .objects
+            .iter()
+            .find(|o| o.class == "UIPageControl")
+            .unwrap();
+        assert!(matches!(pc.get("UINumberOfPages"), Some(Value::Int(5))));
+        assert!(matches!(pc.get("UICurrentPage"), Some(Value::Int(2))));
+        assert!(pc.get("UIHideForSinglePage").is_some());
+        assert_eq!(class_count(&a, "UIRuntimeEventConnection"), 2);
     }
 
     #[test]

@@ -86,7 +86,7 @@ pub fn to_document(xml: &str) -> Result<String> {
                 }
             }
         } else {
-            c.view(o, &mut out)?;
+            c.top_object(o, &mut out)?;
         }
     }
     let mut s = String::from(
@@ -261,6 +261,21 @@ const SYSTEM_ITEM: [&str; 25] = [
     "redo",
     "pageCurl",
     "close",
+];
+/// `UITabBarSystemItem`, by its name in the document format.
+const TAB_SYSTEM_ITEM: [&str; 12] = [
+    "more",
+    "favorites",
+    "featured",
+    "topRated",
+    "recents",
+    "contacts",
+    "history",
+    "bookmarks",
+    "search",
+    "downloads",
+    "mostRecent",
+    "mostViewed",
 ];
 const CLEAR_BUTTON: [&str; 4] = ["never", "whileEditing", "unlessEditing", "always"];
 
@@ -578,6 +593,249 @@ impl<'a, 'i> Converter<'a, 'i> {
         )
     }
 
+    /// A root object: a view or window, or one of the objects an iPhone
+    /// OS 3 MainWindow.xib holds beside them.
+    fn top_object(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
+        match o.attribute("class").unwrap_or("") {
+            "IBUICustomObject" => {
+                let mut head = String::from("<customObject");
+                write!(head, " id=\"{}\"", self.new_id(o))?;
+                if let Some(c) = self.custom_class(o) {
+                    write!(head, " customClass=\"{}\"", esc(&c))?;
+                }
+                self.close(head, "customObject", o, Vec::new(), out);
+                Ok(())
+            }
+            "IBUIViewController" => self.view_controller(o, out),
+            "IBUINavigationController" => self.navigation_controller(o, out),
+            "IBUITabBarController" => self.tab_bar_controller(o, out),
+            _ => self.view(o, out),
+        }
+    }
+
+    /// Writes `head` as an element with `body` and the object's
+    /// connections, or as an empty element.
+    fn close(&self, head: String, tag: &str, o: Node, body: Vec<String>, out: &mut Vec<String>) {
+        let conns = self.connections.get(&node_id(o));
+        if body.is_empty() && conns.is_none() {
+            out.push(format!("{head}/>"));
+            return;
+        }
+        out.push(format!("{head}>"));
+        out.extend(body);
+        if let Some(conns) = conns {
+            out.push("<connections>".into());
+            out.extend(conns.iter().cloned());
+            out.push("</connections>".into());
+        }
+        out.push(format!("</{tag}>"));
+    }
+
+    /// A navigation bar's or view controller's `IBUINavigationItem`.
+    fn navigation_item(
+        &self,
+        o: Node<'a, 'i>,
+        key: Option<&str>,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        if o.attribute("class") != Some("IBUINavigationItem") {
+            return Err(unsupported(
+                "legacy xib navigation item",
+                format!(
+                    "Interface Builder 3 navigation item {}",
+                    o.attribute("class").unwrap_or("")
+                ),
+            ));
+        }
+        if self.key(o, "IBUIBackBarButtonItem").is_some() || self.key(o, "IBUITitleView").is_some()
+        {
+            return Err(unsupported(
+                "legacy xib navigation item detail",
+                "Interface Builder 3 navigation items with a back item or title view",
+            ));
+        }
+        let mut head = String::from("<navigationItem");
+        if let Some(k) = key {
+            write!(head, " key=\"{k}\"")?;
+        }
+        if let Some(t) = self.string(o, "IBUITitle") {
+            write!(head, " title=\"{}\"", esc(&t))?;
+        }
+        if let Some(p) = self.string(o, "IBUIPrompt") {
+            write!(head, " prompt=\"{}\"", esc(&p))?;
+        }
+        write!(head, " id=\"{}\"", self.new_id(o))?;
+        let mut body = Vec::new();
+        for (k, doc) in [
+            ("IBUILeftBarButtonItem", "leftBarButtonItem"),
+            ("IBUIRightBarButtonItem", "rightBarButtonItem"),
+        ] {
+            if let Some(item) = self.key(o, k) {
+                self.bar_button_item(item, Some(doc), &mut body)?;
+            }
+        }
+        self.close(head, "navigationItem", o, body, out);
+        Ok(())
+    }
+
+    /// A view controller's `IBUITabBarItem`.
+    fn tab_bar_item(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
+        let mut head = String::from("<tabBarItem key=\"tabBarItem\"");
+        match self.int(o, "IBUISystemItemIdentifier") {
+            Some(i) => {
+                let name = pick(&TAB_SYSTEM_ITEM, i, "tab bar system item")?;
+                write!(head, " systemItem=\"{name}\"")?;
+            }
+            None => {
+                if let Some(t) = self.string(o, "IBUITitle") {
+                    write!(head, " title=\"{}\"", esc(&t))?;
+                }
+                if let Some(name) = self
+                    .key(o, "IBUIImage")
+                    .and_then(|i| self.string(i, "NSResourceName"))
+                {
+                    write!(head, " image=\"{}\"", esc(&name))?;
+                }
+            }
+        }
+        if let Some(t) = self.int(o, "IBUITag").filter(|&t| t != 0) {
+            write!(head, " tag=\"{t}\"")?;
+        }
+        if self.bool(o, "IBUIEnabled") == Some(false) {
+            head.push_str(" enabled=\"NO\"");
+        }
+        if self.string(o, "IBUIBadgeValue").is_some() {
+            return Err(unsupported(
+                "legacy xib tab bar item badge",
+                "Interface Builder 3 tab bar items with a badge",
+            ));
+        }
+        write!(head, " id=\"{}\"", self.new_id(o))?;
+        out.push(format!("{head}/>"));
+        Ok(())
+    }
+
+    /// An `IBUIViewController`: its view, or the nib it loads it from, and
+    /// its navigation and tab bar items. Its title is left out; the
+    /// document format has none for a view controller in a xib.
+    fn view_controller(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
+        if o.attribute("class") != Some("IBUIViewController") {
+            return Err(unsupported(
+                format!(
+                    "legacy xib controller {}",
+                    o.attribute("class").unwrap_or("")
+                ),
+                format!(
+                    "Interface Builder 3 child controller {}",
+                    o.attribute("class").unwrap_or("")
+                ),
+            ));
+        }
+        if self
+            .key(o, "IBUIToolbarItems")
+            .is_some_and(|t| !self.items(t).is_empty())
+        {
+            return Err(unsupported(
+                "legacy xib view controller toolbar items",
+                "Interface Builder 3 view controllers with toolbar items",
+            ));
+        }
+        let mut head = String::from("<viewController");
+        if let Some(n) = self.string(o, "IBUINibName") {
+            write!(head, " nibName=\"{}\"", esc(&n))?;
+        }
+        write!(head, " id=\"{}\"", self.new_id(o))?;
+        if let Some(c) = self.custom_class(o) {
+            write!(head, " customClass=\"{}\"", esc(&c))?;
+        }
+        let mut body = Vec::new();
+        if let Some(v) = self.key(o, "IBUIView") {
+            self.view_as(v, &mut body, Some("view"))?;
+        }
+        if let Some(ni) = self.key(o, "IBUINavigationItem") {
+            self.navigation_item(ni, Some("navigationItem"), &mut body)?;
+        }
+        if let Some(t) = self.key(o, "IBUITabBarItem") {
+            self.tab_bar_item(t, &mut body)?;
+        }
+        self.close(head, "viewController", o, body, out);
+        Ok(())
+    }
+
+    fn child_controllers(&self, o: Node<'a, 'i>, body: &mut Vec<String>) -> Result<()> {
+        let vcs = self
+            .key(o, "IBUIViewControllers")
+            .map(|v| self.items(v))
+            .unwrap_or_default();
+        body.push("<viewControllers>".into());
+        for vc in vcs {
+            self.view_controller(vc, body)?;
+        }
+        body.push("</viewControllers>".into());
+        Ok(())
+    }
+
+    /// An `IBUINavigationController` (C04's IB Converter walkthrough).
+    /// Its bar gets the frame IB gives it today, below the status bar.
+    fn navigation_controller(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
+        let bar = self
+            .key(o, "IBUINavigationBar")
+            .context("navigation controller without a bar")?;
+        let mut head = String::from("<navigationController");
+        write!(head, " id=\"{}\"", self.new_id(o))?;
+        if let Some(c) = self.custom_class(o) {
+            write!(head, " customClass=\"{}\"", esc(&c))?;
+        }
+        let mut body = Vec::new();
+        let mut b =
+            String::from("<navigationBar key=\"navigationBar\" contentMode=\"scaleToFill\"");
+        let style = self.int(bar, "IBUIBarStyle").unwrap_or(0);
+        if style != 0 {
+            write!(b, " barStyle=\"{}\"", pick(&BAR_STYLE, style, "bar style")?)?;
+        }
+        write!(b, " id=\"{}\">", self.new_id(bar))?;
+        body.push(b);
+        body.push("<rect key=\"frame\" x=\"0.0\" y=\"20\" width=\"320\" height=\"44\"/>".into());
+        body.push("<autoresizingMask key=\"autoresizingMask\"/>".into());
+        if let Some(c) = self.color(self.key(bar, "IBUITintColor"), "tintColor")? {
+            body.push(c);
+        }
+        body.push("</navigationBar>".into());
+        self.child_controllers(o, &mut body)?;
+        self.close(head, "navigationController", o, body, out);
+        Ok(())
+    }
+
+    /// An `IBUITabBarController` (C05's IB Tab Bar). Its bar gets the
+    /// frame IB gives it today, at the bottom of the screen.
+    fn tab_bar_controller(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
+        let bar = self
+            .key(o, "IBUITabBar")
+            .context("tab bar controller without a bar")?;
+        let mut head = String::from("<tabBarController");
+        write!(head, " id=\"{}\"", self.new_id(o))?;
+        if let Some(c) = self.custom_class(o) {
+            write!(head, " customClass=\"{}\"", esc(&c))?;
+        }
+        let mut body = Vec::new();
+        body.push(format!(
+            "<tabBar key=\"tabBar\" contentMode=\"scaleToFill\" id=\"{}\">",
+            self.new_id(bar)
+        ));
+        body.push("<rect key=\"frame\" x=\"0.0\" y=\"431\" width=\"320\" height=\"49\"/>".into());
+        body.push(
+            "<autoresizingMask key=\"autoresizingMask\" widthSizable=\"YES\" flexibleMinY=\"YES\"/>"
+                .into(),
+        );
+        if let Some(c) = self.color(self.key(bar, "IBUIBackgroundColor"), "backgroundColor")? {
+            body.push(c);
+        }
+        body.push("</tabBar>".into());
+        self.child_controllers(o, &mut body)?;
+        self.close(head, "tabBarController", o, body, out);
+        Ok(())
+    }
+
     fn traits(&self, o: Node) -> Result<String> {
         let mut s = String::from("<textInputTraits key=\"textInputTraits\"");
         if let Some(t) = self.key(o, "IBUITextInputTraits") {
@@ -606,7 +864,12 @@ impl<'a, 'i> Converter<'a, 'i> {
 
     /// A toolbar's `IBUIBarButtonItem`: a system item, or a title or image
     /// with a style.
-    fn bar_button_item(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
+    fn bar_button_item(
+        &self,
+        o: Node<'a, 'i>,
+        key: Option<&str>,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
         if o.attribute("class") != Some("IBUIBarButtonItem") {
             return Err(unsupported(
                 "legacy xib toolbar item",
@@ -617,6 +880,9 @@ impl<'a, 'i> Converter<'a, 'i> {
             ));
         }
         let mut a: Vec<(&str, String)> = Vec::new();
+        if let Some(k) = key {
+            a.push(("key", k.into()));
+        }
         if let Some(c) = self.custom_class(o) {
             a.push(("customClass", c));
         }
@@ -674,11 +940,13 @@ impl<'a, 'i> Converter<'a, 'i> {
         self.view_as(o, out, None)
     }
 
-    /// A view; `content` writes it as a table view cell's content view.
+    /// A view with an optional `key`: a table view cell's `contentView`
+    /// becomes its content view element, a view controller's `view` stays a
+    /// view.
     fn view_as(&self, o: Node<'a, 'i>, out: &mut Vec<String>, content: Option<&str>) -> Result<()> {
         let cls = o.attribute("class").unwrap_or("");
         let tag = match cls {
-            _ if content.is_some() => "tableViewCellContentView",
+            _ if content == Some("contentView") => "tableViewCellContentView",
             "IBUITableViewCell" => "tableViewCell",
             "IBUIView" => "view",
             "IBUIImageView" => "imageView",
@@ -692,6 +960,9 @@ impl<'a, 'i> Converter<'a, 'i> {
             "IBUIScrollView" => "scrollView",
             "IBUISlider" => "slider",
             "IBUIToolbar" => "toolbar",
+            "IBUINavigationBar" => "navigationBar",
+            "IBUIPageControl" => "pageControl",
+            "IBUIWindow" => "window",
             other => {
                 return Err(unsupported(
                     format!("legacy xib object {other}"),
@@ -760,7 +1031,7 @@ impl<'a, 'i> Converter<'a, 'i> {
         }
         if matches!(
             cls,
-            "IBUISwitch" | "IBUIButton" | "IBUITextField" | "IBUISlider"
+            "IBUISwitch" | "IBUIButton" | "IBUITextField" | "IBUISlider" | "IBUIPageControl"
         ) {
             a.push((
                 "contentHorizontalAlignment",
@@ -1012,10 +1283,62 @@ impl<'a, 'i> Converter<'a, 'i> {
                 } else {
                     body.push("<items>".into());
                     for item in items {
-                        self.bar_button_item(item, &mut body)?;
+                        self.bar_button_item(item, None, &mut body)?;
                     }
                     body.push("</items>".into());
                 }
+            }
+            "IBUINavigationBar" => {
+                let style = self.int(o, "IBUIBarStyle").unwrap_or(0);
+                if style != 0 {
+                    a.push(("barStyle", pick(&BAR_STYLE, style, "bar style")?.into()));
+                }
+                if let Some(c) = self.color(self.key(o, "IBUITintColor"), "tintColor")? {
+                    body.push(c);
+                }
+                let items = self
+                    .key(o, "IBUIItems")
+                    .map(|i| self.items(i))
+                    .unwrap_or_default();
+                if !items.is_empty() {
+                    body.push("<items>".into());
+                    for item in items {
+                        self.navigation_item(item, None, &mut body)?;
+                    }
+                    body.push("</items>".into());
+                }
+            }
+            "IBUIPageControl" => {
+                a.push((
+                    "numberOfPages",
+                    self.int(o, "IBUINumberOfPages").unwrap_or(0).to_string(),
+                ));
+                if let Some(p) = self.int(o, "IBUICurrentPage").filter(|&p| p != 0) {
+                    a.push(("currentPage", p.to_string()));
+                }
+                flag(
+                    &mut a,
+                    "hidesForSinglePage",
+                    self.bool(o, "IBUIHidesForSinglePage"),
+                    true,
+                );
+                flag(
+                    &mut a,
+                    "defersCurrentPageDisplay",
+                    self.bool(o, "IBUIDefersCurrentPageDisplay"),
+                    true,
+                );
+            }
+            "IBUIWindow" => {
+                // "Visible at Launch" is left out: the app delegate of an
+                // iPhone OS 3 app makes its window key and visible itself,
+                // and on today's iOS it belongs to a scene.
+                flag(
+                    &mut a,
+                    "resizesToFullScreen",
+                    self.bool(o, "IBUIResizesToFullScreen"),
+                    false,
+                );
             }
             "IBUITableViewCell" => {
                 if let Some(r) = self.string(o, "IBUIReuseIdentifier") {
@@ -1399,6 +1722,87 @@ mod tests {
             .iter()
             .any(|o| o.class == "UITableViewCellContentView"));
         assert!(a.objects.iter().any(|o| o.class == "UILabel"));
+    }
+
+    #[test]
+    fn translates_a_main_window_and_navigation_bars() {
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<archive type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="7.03">
+	<data>
+		<object class="NSMutableArray" key="IBDocument.RootObjects" id="1000">
+			<object class="IBProxyObject" id="1">
+				<string key="IBProxiedObjectIdentifier">IBFilesOwner</string>
+			</object>
+			<object class="IBUICustomObject" id="2"/>
+			<object class="IBUIWindow" id="3">
+				<int key="NSvFlags">1316</int>
+				<string key="NSFrameSize">{320, 480}</string>
+				<bool key="IBUIVisibleAtLaunch">YES</bool>
+			</object>
+			<object class="IBUITabBarController" id="4">
+				<object class="NSMutableArray" key="IBUIViewControllers">
+					<object class="IBUIViewController" id="5">
+						<object class="IBUITabBarItem" key="IBUITabBarItem" id="6">
+							<string key="IBUITitle">B</string>
+						</object>
+						<reference key="IBUIParentViewController" ref="4"/>
+						<string key="IBUINibName">SecondView</string>
+					</object>
+				</object>
+				<object class="IBUITabBar" key="IBUITabBar" id="7">
+					<int key="NSvFlags">266</int>
+				</object>
+			</object>
+			<object class="IBUIView" id="8">
+				<int key="NSvFlags">292</int>
+				<object class="NSMutableArray" key="NSSubviews">
+					<object class="IBUINavigationBar" id="9">
+						<int key="NSvFlags">290</int>
+						<string key="NSFrame">{{0, 0}, {320, 44}}</string>
+						<object class="NSArray" key="IBUIItems">
+							<object class="IBUINavigationItem" id="10">
+								<string key="IBUITitle">Converter</string>
+								<object class="IBUIBarButtonItem" key="IBUIRightBarButtonItem" id="11">
+									<string key="IBUITitle">Convert</string>
+									<int key="IBUIStyle">1</int>
+								</object>
+							</object>
+						</object>
+					</object>
+					<object class="IBUIPageControl" id="12">
+						<int key="NSvFlags">1316</int>
+						<string key="NSFrame">{{141, 275}, {38, 36}}</string>
+						<bool key="IBUIOpaque">NO</bool>
+						<int key="IBUINumberOfPages">3</int>
+					</object>
+				</object>
+			</object>
+		</object>
+		<object class="IBObjectContainer" key="IBDocument.Objects">
+			<object class="NSMutableArray" key="connectionRecords"/>
+		</object>
+	</data>
+</archive>"#;
+        let doc = to_document(xib).unwrap();
+        assert!(doc.contains("<customObject id="), "{doc}");
+        assert!(doc.contains("<window "), "{doc}");
+        assert!(!doc.contains("visibleAtLaunch"), "{doc}");
+        assert!(
+            doc.contains("<tabBarItem key=\"tabBarItem\" title=\"B\""),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<viewController nibName=\"SecondView\""),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<barButtonItem key=\"rightBarButtonItem\" title=\"Convert\""),
+            "{doc}"
+        );
+        assert!(doc.contains("<pageControl "), "{doc}");
+        assert!(doc.contains("numberOfPages=\"3\""), "{doc}");
+        let nib = crate::ibtool::compile_xib(&doc, "").unwrap();
+        assert!(!nib.is_empty());
     }
 
     #[test]
