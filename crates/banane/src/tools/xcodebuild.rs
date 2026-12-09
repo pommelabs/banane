@@ -1234,6 +1234,10 @@ impl<'a> Builder<'a> {
                                 "c++"
                             }
                             "swift" => continue, // compiled above
+                            "xcdatamodel" => {
+                                self.compile_data_model(&f.path, &app)?;
+                                continue;
+                            }
                             "metal" | "intentdefinition" | "xcdatamodeld" | "storyboard" => {
                                 self.unsupported(
                                     "compile",
@@ -2093,6 +2097,28 @@ impl<'a> Builder<'a> {
                         .push(format!("CompileStoryboard {}", input.display()));
                 }
                 None => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Compiles an Xcode 3 Core Data model to `<name>.mom` in the app, as
+    /// Xcode's DataModelCompile step does.
+    fn compile_data_model(&mut self, input: &Path, app: &Path) -> Result<()> {
+        let out = app.join(super::momc::mom_name(input));
+        self.log(format!(
+            "DataModelCompile {} {}",
+            out.display(),
+            input.display()
+        ));
+        match crate::momc::compile_xcdatamodel(input) {
+            Ok(mom) => {
+                std::fs::create_dir_all(app)?;
+                std::fs::write(&out, mom).with_context(|| format!("writing {}", out.display()))?;
+            }
+            Err(e) => {
+                let msg = format!("{}: {e:#}", input.display());
+                self.unsupported("compile-data-model", "Core Data model", &msg);
             }
         }
         Ok(())
