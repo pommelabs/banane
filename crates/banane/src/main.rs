@@ -12,6 +12,7 @@ mod diag;
 mod engine;
 mod env;
 mod ibtool;
+mod legacy_xib;
 mod rt;
 mod sign;
 mod spm;

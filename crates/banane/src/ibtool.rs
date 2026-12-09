@@ -32,6 +32,13 @@ impl std::fmt::Display for Unsupported {
 
 impl std::error::Error for Unsupported {}
 
+pub(crate) fn unsupported_error(
+    subject: impl Into<String>,
+    message: impl Into<String>,
+) -> anyhow::Error {
+    unsupported(subject, message)
+}
+
 fn unsupported(subject: impl Into<String>, message: impl Into<String>) -> anyhow::Error {
     anyhow!(Unsupported(subject.into(), message.into()))
 }
@@ -3648,8 +3655,13 @@ fn connections(objects: Node) -> Result<Vec<Conn>> {
 
 /// Writes `<output>`, the `.nib` file compiled from the `.xib` at `input`.
 pub fn compile_xib_file(input: &Path, output: &Path, module: &str) -> Result<()> {
-    let text =
+    let mut text =
         std::fs::read_to_string(input).with_context(|| format!("reading {}", input.display()))?;
+    // Xcode 3's archive format, which iPhone OS 2 and 3 projects have.
+    if crate::legacy_xib::is_legacy(&text) {
+        text = crate::legacy_xib::to_document(&text)
+            .with_context(|| format!("reading {} (Interface Builder 3)", input.display()))?;
+    }
     let nib =
         compile_xib(&text, module).with_context(|| format!("compiling {}", input.display()))?;
     if output.is_dir() {
