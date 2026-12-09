@@ -14,7 +14,7 @@
 use crate::provisioning::Identity;
 use anyhow::{anyhow, Result};
 use apple_codesign::{Blob, SettingsScope, SigningSettings, UnifiedSigner};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A bundle inside the one being signed, by its path relative to it
 /// (`PlugIns/Widget.appex`).
@@ -34,6 +34,21 @@ pub struct SignRequest<'a> {
 
 /// Signs a bundle or binary in place. Returns the identity's name, or `-`.
 pub fn sign(req: &SignRequest) -> Result<String> {
+    // A static framework's "executable" is an ar archive. Apple's codesign
+    // signs it with a detached signature, which apple-codesign can't make;
+    // it is linked into the app and never shipped, so leave it unsigned.
+    if let Some(exe) = bundle_executable(req.path) {
+        if !is_macho(&exe) {
+            eprintln!(
+                "codesign: note: {} has no Mach-O executable (a static framework?); not signed",
+                req.path.display()
+            );
+            return Ok(match req.identity {
+                Some(id) => id.name.clone(),
+                None => "-".to_string(),
+            });
+        }
+    }
     let mut settings = SigningSettings::default();
     if let Some(xml) = &req.entitlements_xml {
         settings
@@ -125,4 +140,66 @@ pub fn read_signature(path: &Path) -> Result<Option<SignatureInfo>> {
         info.authorities = ordered;
     }
     Ok(Some(info))
+}
+
+/// The main executable of a bundle: Info.plist's CFBundleExecutable, else
+/// the bundle's name without its extension. None for a file or a bundle
+/// without one.
+fn bundle_executable(path: &Path) -> Option<PathBuf> {
+    if !path.is_dir() {
+        return None;
+    }
+    let name = ["Info.plist", "Contents/Info.plist", "Resources/Info.plist"]
+        .iter()
+        .find_map(|p| plist::Value::from_file(path.join(p)).ok())
+        .and_then(|v| {
+            v.as_dictionary()?
+                .get("CFBundleExecutable")?
+                .as_string()
+                .map(str::to_string)
+        })
+        .or_else(|| Some(path.file_stem()?.to_str()?.to_string()))?;
+    [path.join(&name), path.join("Contents/MacOS").join(&name)]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Whether a file starts with a Mach-O or universal binary magic number.
+fn is_macho(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map(|_| {
+            matches!(
+                u32::from_be_bytes(magic),
+                0xfeedface | 0xfeedfacf | 0xcefaedfe | 0xcffaedfe | 0xcafebabe | 0xbebafeca
+            )
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod static_framework_tests {
+    use super::*;
+
+    #[test]
+    fn leaves_static_frameworks_unsigned() {
+        let dir = std::env::temp_dir().join(format!("banane-static-fw-{}", std::process::id()));
+        let fw = dir.join("Pods_Runner.framework");
+        std::fs::create_dir_all(&fw).unwrap();
+        std::fs::write(fw.join("Pods_Runner"), b"!<arch>\n").unwrap();
+        assert_eq!(bundle_executable(&fw), Some(fw.join("Pods_Runner")));
+        assert!(!is_macho(&fw.join("Pods_Runner")));
+        let req = SignRequest {
+            path: &fw,
+            identity: None,
+            entitlements_xml: None,
+            identifier: None,
+            nested: Vec::new(),
+        };
+        assert_eq!(sign(&req).unwrap(), "-");
+        assert!(!fw.join("_CodeSignature").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
