@@ -141,6 +141,22 @@ the content view's subviews.
 - A button state's `titleShadowColor` is `UIShadowColor` in its
   `UIButtonContent`. A flow layout writes non-zero header and footer
   reference sizes, header first.
+- Sliders (`Bars.xib`) write `UIDisabled`, then `UIValue`, `UIMinValue`
+  and `UIMaxValue` when they differ from 0, 0 and 1, `UIContinuous` only
+  when off, the track and thumb colours (`UIMinimumTintColor`,
+  `UIMaximumTintColor`, `UIThumbTintColor`) and `UIBehavioralStyle` 0.
+  Sliders and toolbars always write their content hugging (250/250).
+- Toolbars write `UIBarStyle` (when not default), `UIItems`, `UIBarPosition`
+  1 and `UIBarTranslucence` 1. Their bar button items follow the toolbar's
+  subviews in the objects list. An item writes `UIEnabled` only when
+  enabled, `UIStyle` unless plain (no `style` attribute means bordered, 1),
+  `UIHidesSharedBG` for flexible and fixed spaces, then `UIWidth` and
+  `UITitle`. Its action is a `UIRuntimeEventConnection` without
+  `UIEventMask`. Actions are ordered by event mask (none first), then by
+  label.
+- `Bars.xib`'s 500-point-high view grows to the device's 852, and Xcode
+  moves its toolbars down with their flexible top margins; banane keeps
+  their document frames (see the open question above).
 - Table views write no vertical scroll indicator key, and "no separator"
   only as `UISeparatorStyleIOS9AndLater`.
 

@@ -111,10 +111,10 @@ jobs:
             if python3 -c "import json,sys; sys.exit('godot' not in json.load(open('$app/app.json')).get('requires', []))"; then
               echo "SKIP: $(basename "$app") requires Godot"; continue
             fi
-            # Apps that refuse a Simulator build (Apple's KeychainItemWrapper
-            # stops one with #error) say "simulator": false.
+            # Apps whose code refuses to build for the simulator (the
+            # cookbook's keychain recipes).
             if python3 -c "import json,sys; sys.exit(json.load(open('$app/app.json')).get('simulator', True))"; then
-              echo "SKIP: $(basename "$app") doesn't build for the Simulator"; continue
+              echo "SKIP: $(basename "$app") is device-only"; continue
             fi
             # Keyed by the app's folder: the cookbook-* apps share a scheme.
             # One failed build doesn't stop the rest, so the artifact still
