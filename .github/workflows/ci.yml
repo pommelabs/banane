@@ -192,6 +192,93 @@ jobs:
             IPHONEOS_DEPLOYMENT_TARGET=3.1 CODE_SIGNING_ALLOWED=NO build
           "$GITHUB_WORKSPACE/scripts/check-armv7.sh" build/Release-iphoneos/HelloObjC.app/HelloObjC armv6 3.1
 
+  # armv7 through Swift Build (from iOS 6, see needs_own_steps in
+  # tools/xcodebuild.rs): a single-project app, and a CocoaPods app
+  # (React Native 0.63) as a universal armv7 and arm64 build. Linked with
+  # Apple's ld64, as in the armv7 job.
+  armv7-swift-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/cerise
+          path: cerise
+      - uses: actions/checkout@v4
+        with:
+          repository: pommelabs/conformance
+          path: conformance
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install clang, lld, ld64's dependencies and CocoaPods
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm cmake ninja-build libblocksruntime-dev rsync
+          sudo gem install cocoapods --no-document
+          # Script phases run as /bin/sh, which is bash on a Mac; CocoaPods'
+          # scripts use `set -o pipefail` (see README).
+          sudo ln -sf bash /bin/sh
+      - name: Restore ld64
+        id: ld64
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ld64
+          key: ld64-${{ runner.os }}-${{ hashFiles('scripts/build-ld64.sh') }}
+      - name: Build ld64
+        if: steps.ld64.outputs.cache-hit != 'true'
+        run: scripts/build-ld64.sh "$RUNNER_TEMP/ld64"
+      - name: Install Swift
+        run: |
+          curl -sSfL https://download.swift.org/swift-6.4.3-release/ubuntu2404/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-ubuntu24.04.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/swift-6.4.3-RELEASE-ubuntu24.04/usr/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        id: swbuild-cache
+        with:
+          path: swift-build/.build
+          key: swbuild-linux-swift-6.4.3-RELEASE-${{ hashFiles('patches/swift-build/**', 'scripts/build-swift-build.sh') }}
+      - name: Build swbuild
+        if: steps.swbuild-cache.outputs.cache-hit != 'true'
+        run: scripts/build-swift-build.sh "$PWD/swift-build"
+      - uses: actions/cache/save@v4
+        if: steps.swbuild-cache.outputs.cache-hit != 'true'
+        with:
+          path: swift-build/.build
+          key: swbuild-linux-swift-6.4.3-RELEASE-${{ hashFiles('patches/swift-build/**', 'scripts/build-swift-build.sh') }}
+      - name: Build and install banane
+        run: |
+          cargo build --release
+          export BANANE_HOME="$RUNNER_TEMP/banane"
+          echo "BANANE_HOME=$BANANE_HOME" >> "$GITHUB_ENV"
+          echo "BANANE_LD64=$RUNNER_TEMP/ld64/bin/arm-apple-darwin11-ld" >> "$GITHUB_ENV"
+          target/release/banane install-tools "$BANANE_HOME/bin"
+          echo "$BANANE_HOME/bin" >> "$GITHUB_PATH"
+          # LLVM's clang and lld before the Swift toolchain's, whose lld
+          # doesn't link for iOS.
+          llvm=$(dirname "$(ls /usr/lib/llvm-*/bin/ld64.lld | sort -V | tail -n 1)")
+          echo "$llvm" >> "$GITHUB_PATH"
+          target/release/banane sdk add cerise/sdk/iPhoneOS.sdk
+          target/release/banane sdk add cerise/sdk/iPhoneSimulator.sdk
+          target/release/banane toolchain use-swift "$RUNNER_TEMP/swift-6.4.3-RELEASE-ubuntu24.04/usr"
+          target/release/banane toolchain use-swift-build swift-build/.build/release
+          target/release/banane doctor
+      - name: Build hello-objc for armv7 and arm64 with Swift Build
+        run: |
+          cd conformance/apps/hello-objc
+          xcodebuild -project HelloObjC.xcodeproj -sdk iphoneos -configuration Release \
+            ARCHS="armv7 arm64" IPHONEOS_DEPLOYMENT_TARGET=10.0 CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/objc.log"
+          grep -q SwiftBuild "$RUNNER_TEMP/objc.log" || { echo "did not build with Swift Build" >&2; exit 1; }
+          "$GITHUB_WORKSPACE/scripts/check-armv7.sh" build/Release-iphoneos/HelloObjC.app/HelloObjC "armv7 arm64" 10.0
+      - name: Build hello-expo40 for armv7 and arm64 (CocoaPods)
+        env:
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+        run: |
+          export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
+          CHECK_APP_VARIANT=ios10-armv7 conformance/scripts/check-app.sh conformance/apps/hello-expo40 "$RUNNER_TEMP/out/hello-expo40" ||
+            { [ -s "$BANANE_GAPS_FILE" ] && cat "$BANANE_GAPS_FILE"; exit 1; }
+
   # Builds the conformance Flutter apps: a release .ipa, which needs a Linux
   # gen_snapshot (scripts/flutter-gen-snapshot.sh, cached per Dart revision),
   # and a debug simulator build.
