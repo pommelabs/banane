@@ -114,11 +114,19 @@ fn install_tools(dir: Option<PathBuf>) -> Result<u8> {
             exe.display()
         );
     }
-    // fastlane's gym runs /usr/bin/xcrun by its macOS path.
+    // fastlane's gym runs /usr/bin/xcrun by its macOS path, and some build
+    // phases (React Native's embed-flavored-frameworks.sh) sign with
+    // /usr/bin/codesign when signing is on.
     if cfg!(unix) && !Path::new("/usr/bin/xcrun").exists() {
         println!(
             "fastlane (gym) also needs:\n  sudo ln -s {} /usr/bin/xcrun",
             dir.join("xcrun").display()
+        );
+    }
+    if cfg!(unix) && !Path::new("/usr/bin/codesign").exists() {
+        println!(
+            "Device builds with a signing identity installed (banane signing import) may also need:\n  sudo ln -s {} /usr/bin/codesign",
+            dir.join("codesign").display()
         );
     }
     Ok(0)

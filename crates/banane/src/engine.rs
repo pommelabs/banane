@@ -89,11 +89,15 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
                 .display()
                 .to_string(),
         ),
-        // Device builds sign as Xcode's do: Swift Build plans the steps and
-        // asks banane-provisioning-inputs for the identity, profile and
+        // Device builds sign as Xcode's do when a signing identity is
+        // installed: Swift Build plans the steps and asks
+        // banane-provisioning-inputs for the identity, profile and
         // entitlements (patches/swift-build/0003), and runs banane's
-        // codesign. Simulator builds are signed by banane afterwards, and
-        // host tools (Swift macros) aren't signed.
+        // codesign. With none installed they stay unsigned, as before, so
+        // build phases that sign with /usr/bin/codesign themselves (React
+        // Native's embed-flavored-frameworks.sh) don't need it. Simulator
+        // builds are signed by banane afterwards, and host tools (Swift
+        // macros) aren't signed.
         (
             "CODE_SIGNING_ALLOWED[sdk=iphonesimulator*]".into(),
             "NO".into(),
@@ -217,6 +221,10 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
         if let Some(id) = tc.swiftc.as_deref().and_then(xctoolchain_id) {
             o.push(("TOOLCHAINS".into(), id));
         }
+    }
+    // No signing identity installed: device builds stay unsigned.
+    if crate::provisioning::identities().is_empty() {
+        o.push(("CODE_SIGNING_ALLOWED[sdk=iphoneos*]".into(), "NO".into()));
     }
     // dSYMs need dsymutil; use it when the toolchain has one.
     if which_in(&tool_path(tc), &exe("dsymutil")).is_none() {
