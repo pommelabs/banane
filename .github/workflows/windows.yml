@@ -31,7 +31,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
-          ref: claude/project-thread-ca7oia
           path: conformance
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -154,7 +153,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
-          ref: claude/project-thread-ca7oia
           path: conformance
       - name: Find the Flutter version
         run: |
@@ -218,7 +216,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
-          ref: claude/project-thread-ca7oia
           path: conformance
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
