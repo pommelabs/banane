@@ -1234,7 +1234,16 @@ impl<'a> Builder<'a> {
                                     && Path::new(&s.get("SDKROOT"))
                                         .join(f.path.strip_prefix("/").unwrap_or(&f.path))
                                         .is_dir();
-                                if f.source_tree == "SDKROOT" || in_sdk {
+                                // A reference to a framework that isn't where it
+                                // points (iPhone OS 3 projects often name a copy
+                                // of an old SDK's) links as `-framework`, which
+                                // finds the SDK's, as Xcode's link line does.
+                                let missing_sdk_framework = !f.path.exists()
+                                    && Path::new(&s.get("SDKROOT"))
+                                        .join("System/Library/Frameworks")
+                                        .join(name)
+                                        .is_dir();
+                                if f.source_tree == "SDKROOT" || in_sdk || missing_sdk_framework {
                                     link_extra.extend(["-framework".into(), fw.to_string()]);
                                 } else {
                                     self.unsupported(
