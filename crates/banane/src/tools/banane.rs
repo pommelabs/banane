@@ -18,10 +18,14 @@ Usage:
   banane toolchain use-swift-build DIR
                                  Build with Swift Build's swbuild in DIR
   banane toolchain show          Show the compiler and linker banane will use
+  banane signing import FILE [--password PW]
+                                 Install a signing identity (.p12, or a .cer with its key
+                                 beside it, as fastlane match stores them) or a profile
+  banane signing list            List signing identities and provisioning profiles
   banane doctor                  Check the setup
   banane TOOL [ARGS...]          Run a tool directly, e.g. `banane xcodebuild -list`
 
-Tools: xcodebuild, xcrun, xcode-select, plutil, PlistBuddy, codesign
+Tools: xcodebuild, xcrun, xcode-select, plutil, PlistBuddy, codesign, security
 ";
 
 pub fn main(args: Vec<String>) -> Result<u8> {
@@ -66,6 +70,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 "usage: banane toolchain use DIR | banane toolchain use-swift DIR | banane toolchain use-swift-build DIR | banane toolchain show"
             ),
         },
+        Some("signing") => signing(&rest),
         Some("doctor") => doctor(),
         Some("--version") | Some("version") => {
             println!("banane {}", env!("CARGO_PKG_VERSION"));
@@ -110,6 +115,58 @@ fn install_tools(dir: Option<PathBuf>) -> Result<u8> {
         );
     }
     Ok(0)
+}
+
+fn signing(args: &[&str]) -> Result<u8> {
+    match args {
+        ["import", files @ ..] if !files.is_empty() => {
+            let mut password = None;
+            let mut paths = Vec::new();
+            let mut i = 0;
+            while i < files.len() {
+                if files[i] == "--password" {
+                    i += 1;
+                    password = files.get(i).copied();
+                } else {
+                    paths.push(files[i]);
+                }
+                i += 1;
+            }
+            for p in paths {
+                println!("{}", crate::provisioning::import(Path::new(p), password)?);
+            }
+            Ok(0)
+        }
+        ["list"] | [] => {
+            let ids = crate::provisioning::identities();
+            println!(
+                "Identities ({}):",
+                crate::provisioning::keychain_dir().display()
+            );
+            for i in &ids {
+                println!(
+                    "  {} \"{}\"{}",
+                    i.sha1,
+                    i.name,
+                    if i.is_valid() { "" } else { " (expired)" }
+                );
+            }
+            println!("Provisioning profiles:");
+            for p in crate::provisioning::profiles() {
+                println!(
+                    "  {} \"{}\" {} {:?} team {}{}",
+                    p.uuid,
+                    p.name,
+                    p.app_id(),
+                    p.kind(),
+                    p.team(),
+                    if p.is_expired() { " (expired)" } else { "" }
+                );
+            }
+            Ok(0)
+        }
+        _ => bail!("usage: banane signing import FILE... [--password PW] | banane signing list"),
+    }
 }
 
 #[cfg(unix)]

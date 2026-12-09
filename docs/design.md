@@ -37,7 +37,8 @@ the ones real projects call:
 | `xcode-select` | Report and switch the active developer directory |
 | `actool` | Compile asset catalogs (original work) |
 | `ibtool` | Compile storyboards and nibs (original work) |
-| `codesign` | Sign bundles (via the apple-codesign crate) |
+| `codesign` | Sign bundles (via the apple-codesign crate), with Xcode's identity, profile and entitlement rules |
+| `security` | The keychain commands scripts and fastlane run (`find-identity`, `cms -D`, `import`) over banane's file keychain |
 | `plutil`, `PlistBuddy` | Read, convert and edit property lists |
 | `lipo`, `otool`, `install_name_tool`, `strip`, `nm` | Mach-O tools (cctools-port, LLVM) |
 | `clang`, `swiftc`, `ld` | Compilers and linker (LLVM/clang, open-source Swift, ld64.lld) |

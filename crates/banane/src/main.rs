@@ -13,6 +13,7 @@ mod engine;
 mod env;
 mod ibtool;
 mod legacy_xib;
+mod provisioning;
 mod rt;
 mod sign;
 mod spm;

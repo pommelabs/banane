@@ -26,3 +26,4 @@ later change can see what it is undoing.
 | [0006](0006-build-against-cerise.md) | Build against cerise, ABI-compatible from day one | Accepted |
 | [0007](0007-gaps-as-fingerprinted-records.md) | Every failure is a fingerprinted gap | Accepted |
 | [0008](0008-prefer-apple-open-source.md) | Prefer Apple's open-source implementations to our own | Accepted |
+| [0009](0009-xcode-signing-decisions-apple-codesign-signatures.md) | Make Xcode's signing decisions; sign with apple-codesign | Accepted |

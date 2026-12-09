@@ -93,6 +93,8 @@ jobs:
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
+      - name: Sign like Xcode (test identities and profiles)
+        run: scripts/check-signing.sh conformance/apps/hello-objc "$RUNNER_TEMP/signing"
       - name: Build conformance apps for the simulator
         run: |
           mkdir -p "$RUNNER_TEMP/sim"

@@ -10,7 +10,8 @@
 use crate::arch::{Arch, Linker};
 use crate::diag::{gaps_from_clang, gaps_from_linker, gaps_from_swiftc};
 use crate::env::{self, Sdk, Toolchain};
-use crate::sign::{sign, SignRequest};
+use crate::provisioning::{self, Profile};
+use crate::sign::{read_signature, sign, Nested, SignRequest};
 use anyhow::{anyhow, bail, Context, Result};
 use build_gaps::{Gap, Kind};
 use std::collections::BTreeSet;
@@ -411,6 +412,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                     break;
                 }
                 let mut built = Vec::new();
+                let extensions = extension_settings(&project, &configuration, &sdk, &o, action);
                 for name in &target_names {
                     let target = project.target(name)?;
                     let settings =
@@ -435,6 +437,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                             gaps: Vec::new(),
                             failed: Vec::new(),
                             extra_info: plist::Dictionary::new(),
+                            extensions: &extensions,
                         };
                         b.codesign(&settings, &app)?;
                     }
@@ -463,6 +466,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             }
             "build" | "archive" => {
                 let mut built = Vec::new();
+                let extensions = extension_settings(&project, &configuration, &sdk, &o, action);
                 for name in &target_names {
                     let target = project.target(name)?;
                     println!("=== BUILD TARGET {name} OF PROJECT {} WITH CONFIGURATION {configuration} ===\n", project.name);
@@ -474,6 +478,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                         gaps: Vec::new(),
                         failed: Vec::new(),
                         extra_info: plist::Dictionary::new(),
+                        extensions: &extensions,
                     };
                     let settings =
                         settings_for(&project, &target, &configuration, &sdk, &o, action)?;
@@ -1047,6 +1052,8 @@ struct Builder<'a> {
     failed: Vec<String>,
     /// Keys from compiled resources (asset catalogs) to merge into Info.plist.
     extra_info: plist::Dictionary,
+    /// The project's app extension targets, signed inside the app.
+    extensions: &'a [Settings],
 }
 
 impl<'a> Builder<'a> {
@@ -1319,12 +1326,6 @@ impl<'a> Builder<'a> {
         }
         self.process_info_plist(s, &app)?;
         std::fs::write(app.join("PkgInfo"), "APPL????")?;
-        if let Ok(profile) = std::env::var("BANANE_PROVISIONING_PROFILE") {
-            if !profile.is_empty() {
-                std::fs::copy(&profile, app.join("embedded.mobileprovision"))
-                    .with_context(|| format!("copying provisioning profile {profile}"))?;
-            }
-        }
         if s.bool("CODE_SIGNING_ALLOWED") {
             self.codesign(s, &app)?;
         }
@@ -2447,37 +2448,181 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Signs the app as Xcode's ProcessProductPackaging and CodeSign
+    /// steps do: picks the identity and profile, embeds the profile as
+    /// `embedded.mobileprovision`, writes the merged entitlements to
+    /// `<product>.xcent`, and signs nested app extensions (each with its own
+    /// profile and entitlements) and frameworks before the app.
     fn codesign(&mut self, s: &Settings, app: &Path) -> Result<()> {
-        let identity = s.get("CODE_SIGN_IDENTITY");
+        let spec = s.get("CODE_SIGN_IDENTITY");
         // Simulator builds carry their entitlements in the executable (see
         // the link step) and sign ad hoc without any.
-        let entitlements = if s.get("PLATFORM_NAME") == "iphonesimulator" {
-            None
+        let simulator = s.get("PLATFORM_NAME") == "iphonesimulator";
+        let ids = if simulator || spec.is_empty() || spec == "-" {
+            Vec::new()
         } else {
-            entitlements_xml(s)?
+            let ids = provisioning::identities();
+            if ids.is_empty() {
+                eprintln!(
+                    "warning: no signing identities are installed (see `banane signing import`); \
+                     signing ad hoc instead of with \"{spec}\""
+                );
+            }
+            ids
         };
-        let identity = if identity.is_empty() {
-            "-".to_string()
-        } else {
-            identity
-        };
+        if ids.is_empty() {
+            let entitlements = if simulator {
+                None
+            } else {
+                entitlements_xml(s)?
+            };
+            sign(&SignRequest {
+                path: app,
+                identity: None,
+                entitlements_xml: entitlements,
+                identifier: None,
+                nested: Vec::new(),
+            })?;
+            self.log(format!(
+                "CodeSign {}\n    Signing Identity:     \"Sign to Run Locally\"",
+                app.display()
+            ));
+            return Ok(());
+        }
+        let profiles = provisioning::profiles();
+        let (identity, profile, ents) = plan_signing(s, &ids, &profiles, None)?;
+        let mut nested = Vec::new();
+        for e in self.extensions {
+            let name = e.get("FULL_PRODUCT_NAME");
+            let Some(rel) = ["PlugIns", "Extensions"]
+                .iter()
+                .map(|d| format!("{d}/{name}"))
+                .find(|r| !name.is_empty() && app.join(r).is_dir())
+            else {
+                continue;
+            };
+            let (eid, eprofile, eents) = plan_signing(e, &ids, &profiles, Some(identity))?;
+            if eid.sha1 != identity.sha1 {
+                bail!(
+                    "{name} would be signed with \"{}\" and the app with \"{}\"; they must match",
+                    eid.name,
+                    identity.name
+                );
+            }
+            embed_profile(&app.join(&rel), &eprofile)?;
+            write_xcent(e, &eents)?;
+            nested.push(Nested {
+                path: rel,
+                entitlements_xml: Some(provisioning::to_xml(&eents)?),
+            });
+        }
+        embed_profile(app, &profile)?;
+        write_xcent(s, &ents)?;
         let used = sign(&SignRequest {
             path: app,
-            identity: &identity,
-            entitlements_xml: entitlements,
+            identity: Some(identity),
+            entitlements_xml: Some(provisioning::to_xml(&ents)?),
             identifier: None,
+            nested,
         })?;
         self.log(format!(
-            "CodeSign {}\n    Signing Identity:     \"{}\"",
+            "CodeSign {}\n    Signing Identity:     \"{used}\"\n    Provisioning Profile: \"{}\"\n                          ({})",
             app.display(),
-            if used == "-" {
-                "Sign to Run Locally"
-            } else {
-                &used
-            }
+            profile.name,
+            profile.uuid
         ));
         Ok(())
     }
+}
+
+/// The settings of each app extension target, to sign them inside the app
+/// that embeds them.
+fn extension_settings(
+    project: &Project,
+    configuration: &str,
+    sdk: &Sdk,
+    o: &Opts,
+    action: &str,
+) -> Vec<Settings> {
+    let Ok(targets) = project.targets() else {
+        return Vec::new();
+    };
+    targets
+        .iter()
+        .filter_map(|t| settings_for(project, t, configuration, sdk, o, action).ok())
+        .filter(|s| {
+            s.get("WRAPPER_EXTENSION") == "appex" || s.get("PRODUCT_TYPE").contains("extension")
+        })
+        .collect()
+}
+
+/// The identity, profile and entitlements for a target, from its build
+/// settings, as Xcode chooses them. `identity`, when given, is preferred
+/// (an extension is signed with its app's identity).
+fn plan_signing<'a>(
+    s: &Settings,
+    ids: &'a [provisioning::Identity],
+    profiles: &[Profile],
+    identity: Option<&'a provisioning::Identity>,
+) -> Result<(&'a provisioning::Identity, Profile, plist::Dictionary)> {
+    let automatic = s.get("CODE_SIGN_STYLE") != "Manual";
+    let req = provisioning::Request {
+        bundle_id: s.get("PRODUCT_BUNDLE_IDENTIFIER"),
+        identity: match identity {
+            Some(i) => i.sha1.clone(),
+            None => s.get("CODE_SIGN_IDENTITY"),
+        },
+        team: s.get("DEVELOPMENT_TEAM"),
+        // Automatic signing picks the profile itself.
+        profile_specifier: if automatic {
+            String::new()
+        } else {
+            s.get("PROVISIONING_PROFILE_SPECIFIER")
+        },
+        profile_uuid: if automatic {
+            String::new()
+        } else {
+            s.get("PROVISIONING_PROFILE")
+        },
+        kind: None,
+    };
+    let choice = provisioning::choose(&req, ids, profiles)
+        .with_context(|| format!("signing \"{}\"", s.get("TARGET_NAME")))?;
+    let profile = choice.profile.ok_or_else(|| {
+        anyhow!(
+            "\"{}\" requires a provisioning profile",
+            s.get("TARGET_NAME")
+        )
+    })?;
+    let project = entitlements_dict(s, Some(&profile.app_id_prefix()))?;
+    let ents = provisioning::signed_entitlements(
+        project.as_ref(),
+        &profile,
+        &s.get("PRODUCT_BUNDLE_IDENTIFIER"),
+    )
+    .with_context(|| format!("signing \"{}\"", s.get("TARGET_NAME")))?;
+    Ok((choice.identity, profile, ents))
+}
+
+fn embed_profile(bundle: &Path, profile: &Profile) -> Result<()> {
+    std::fs::copy(&profile.path, bundle.join("embedded.mobileprovision"))
+        .with_context(|| format!("embedding {}", profile.path.display()))?;
+    Ok(())
+}
+
+/// Writes the entitlements a product is signed with to
+/// `TARGET_TEMP_DIR/<product>.xcent`, where Xcode's
+/// ProcessProductEntitlements step leaves them.
+fn write_xcent(s: &Settings, ents: &plist::Dictionary) -> Result<()> {
+    let temp = s.get("TARGET_TEMP_DIR");
+    if temp.is_empty() {
+        return Ok(());
+    }
+    let temp = PathBuf::from(temp);
+    std::fs::create_dir_all(&temp)?;
+    plist::Value::Dictionary(ents.clone())
+        .to_file_xml(temp.join(format!("{}.xcent", s.get("FULL_PRODUCT_NAME"))))?;
+    Ok(())
 }
 
 /// For a simulator build that's signed, writes each executable target's
@@ -2513,6 +2658,16 @@ fn simulator_entitlements(
 /// The target's `CODE_SIGN_ENTITLEMENTS` file with build settings expanded,
 /// as XML, or `None` when it has none.
 fn entitlements_xml(s: &Settings) -> Result<Option<String>> {
+    match entitlements_dict(s, None)? {
+        Some(d) => Ok(Some(provisioning::to_xml(&d)?)),
+        None => Ok(None),
+    }
+}
+
+/// The target's `CODE_SIGN_ENTITLEMENTS` file with build settings expanded.
+/// `prefix` is the App ID prefix of the profile signing it, which
+/// `$(AppIdentifierPrefix)` expands to (else `DEVELOPMENT_TEAM`).
+fn entitlements_dict(s: &Settings, prefix: Option<&str>) -> Result<Option<plist::Dictionary>> {
     let ent_file = s.get("CODE_SIGN_ENTITLEMENTS");
     if ent_file.is_empty() {
         return Ok(None);
@@ -2525,10 +2680,12 @@ fn entitlements_xml(s: &Settings) -> Result<Option<String>> {
     };
     let mut v = plist::Value::from_file(&p)
         .with_context(|| format!("reading entitlements {}", p.display()))?;
-    expand_plist(&mut v, &entitlement_settings(s));
-    let mut buf = Vec::new();
-    v.to_writer_xml(&mut buf)?;
-    Ok(Some(String::from_utf8(buf)?))
+    let mut es = entitlement_settings(s);
+    if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+        es.set("AppIdentifierPrefix", format!("{prefix}."));
+    }
+    expand_plist(&mut v, &es);
+    Ok(v.into_dictionary())
 }
 
 /// The architecture of one build pass: the first of `ARCHS` that banane
@@ -2702,15 +2859,17 @@ fn write_archive(path: &Path, app: &Path, s: &Settings, scheme: &str) -> Result<
         "Architectures".into(),
         plist::Value::Array(vec!["arm64".into()]),
     );
-    let identity = s.get("CODE_SIGN_IDENTITY");
-    props.insert(
-        "SigningIdentity".into(),
-        if identity.is_empty() {
-            "-".into()
-        } else {
-            identity.into()
-        },
-    );
+    // What the app was signed with, as Xcode records it for the Organizer.
+    let exe = app.join(get("CFBundleExecutable"));
+    let sig = read_signature(&exe).ok().flatten();
+    let identity = sig
+        .as_ref()
+        .and_then(|g| g.authorities.first().cloned())
+        .unwrap_or_else(|| "-".into());
+    props.insert("SigningIdentity".into(), identity.into());
+    if let Some(team) = sig.as_ref().and_then(|g| g.team.clone()) {
+        props.insert("Team".into(), team.into());
+    }
     let mut d = plist::Dictionary::new();
     d.insert(
         "ApplicationProperties".into(),
@@ -2737,10 +2896,11 @@ fn export_archive(o: &Opts) -> Result<u8> {
         .clone()
         .ok_or_else(|| anyhow!("-exportArchive requires -exportPath"))?;
     let options = match &o.export_options {
-        Some(p) => {
-            Some(plist::Value::from_file(p).with_context(|| format!("reading {}", p.display()))?)
-        }
-        None => None,
+        Some(p) => plist::Value::from_file(p)
+            .with_context(|| format!("reading {}", p.display()))?
+            .into_dictionary()
+            .ok_or_else(|| anyhow!("{} is not a dictionary", p.display()))?,
+        None => plist::Dictionary::new(),
     };
     let info = plist::Value::from_file(archive.join("Info.plist"))
         .with_context(|| format!("{} is not an archive", archive.display()))?;
@@ -2763,26 +2923,197 @@ fn export_archive(o: &Opts) -> Result<u8> {
     let _ = std::fs::remove_dir_all(&staging);
     let payload_app = staging.join("Payload").join(app.file_name().unwrap());
     copy_recursive(&app, &payload_app)?;
-    // Re-sign when a distribution identity is configured.
-    if std::env::var_os("BANANE_SIGNING_P12").is_some_and(|v| !v.is_empty()) {
-        sign(&SignRequest {
-            path: &payload_app,
-            identity: "distribution",
-            entitlements_xml: None,
-            identifier: None,
-        })?;
-    }
+    let summary = resign_for_export(&payload_app, &options)?;
     let ipa = export.join(format!("{name}.ipa"));
     crate::archive::zip_tree(&staging, "", &ipa)?;
     let _ = std::fs::remove_dir_all(&staging);
-    if let Some(opts) = options {
-        opts.to_file_xml(export.join("ExportOptions.plist"))?;
+    if !options.is_empty() {
+        plist::Value::Dictionary(options.clone())
+            .to_file_xml(export.join("ExportOptions.plist"))?;
+    }
+    if let Some(summary) = summary {
+        let mut d = plist::Dictionary::new();
+        d.insert(
+            format!("{name}.ipa"),
+            plist::Value::Array(vec![summary.into()]),
+        );
+        plist::Value::Dictionary(d).to_file_xml(export.join("DistributionSummary.plist"))?;
     }
     println!(
         "Exported {name} to: {}\n** EXPORT SUCCEEDED **\n",
         export.display()
     );
     Ok(0)
+}
+
+/// Re-signs an archived app for an export `method`, as Xcode's export
+/// does: each bundle (the app, then its extensions) gets a profile of the
+/// method's kind (`provisioningProfiles` maps bundle identifiers to profile
+/// names or UUIDs; otherwise the newest that fits), the certificate
+/// `signingCertificate` names (by default "Apple Distribution", or "Apple
+/// Development" for development), and its built entitlements moved to the
+/// new profile. Returns the DistributionSummary.plist entry, or `None`
+/// when no identities are installed and the app is packaged as archived.
+fn resign_for_export(app: &Path, options: &plist::Dictionary) -> Result<Option<plist::Dictionary>> {
+    let opt = |k: &str| {
+        options
+            .get(k)
+            .and_then(|v| v.as_string())
+            .unwrap_or("")
+            .to_string()
+    };
+    let method = match opt("method").as_str() {
+        "" => "app-store-connect".to_string(),
+        m => m.to_string(),
+    };
+    let kind = provisioning::ProfileKind::from_method(&method).ok_or_else(|| {
+        anyhow!("exportOptionsPlist error for key \"method\": unknown method \"{method}\"")
+    })?;
+    let ids = provisioning::identities();
+    if ids.is_empty() {
+        eprintln!(
+            "warning: no signing identities are installed (see `banane signing import`); exporting {} as archived",
+            app.display()
+        );
+        return Ok(None);
+    }
+    let profiles = provisioning::profiles();
+    let certificate = match opt("signingCertificate").as_str() {
+        "" if kind == provisioning::ProfileKind::Development => "Apple Development".to_string(),
+        "" => "Apple Distribution".to_string(),
+        c => c.to_string(),
+    };
+    let mapping = options
+        .get("provisioningProfiles")
+        .and_then(|v| v.as_dictionary())
+        .cloned()
+        .unwrap_or_default();
+    let bundle_id_of = |b: &Path| -> Result<String> {
+        Ok(plist::Value::from_file(b.join("Info.plist"))?
+            .as_dictionary()
+            .and_then(|d| d.get("CFBundleIdentifier"))
+            .and_then(|v| v.as_string())
+            .unwrap_or("")
+            .to_string())
+    };
+    let exe_of = |b: &Path| -> Result<PathBuf> {
+        let info = plist::Value::from_file(b.join("Info.plist"))?;
+        Ok(b.join(
+            info.as_dictionary()
+                .and_then(|d| d.get("CFBundleExecutable"))
+                .and_then(|v| v.as_string())
+                .unwrap_or(""),
+        ))
+    };
+    let archived = read_signature(&exe_of(app)?).ok().flatten();
+    let team = match opt("teamID").as_str() {
+        "" => archived
+            .as_ref()
+            .and_then(|s| s.team.clone())
+            .unwrap_or_default(),
+        t => t.to_string(),
+    };
+    // The app first, then its extensions, which must use its identity.
+    let mut bundles = vec![String::new()];
+    for dir in ["PlugIns", "Extensions"] {
+        if let Ok(rd) = std::fs::read_dir(app.join(dir)) {
+            let mut v: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x == "appex"))
+                .map(|e| format!("{dir}/{}", e.file_name().to_string_lossy()))
+                .collect();
+            v.sort();
+            bundles.extend(v);
+        }
+    }
+    let mut identity: Option<&provisioning::Identity> = None;
+    let mut main_ents = None;
+    let mut main_profile = None;
+    let mut nested = Vec::new();
+    for rel in &bundles {
+        let dir = if rel.is_empty() {
+            app.to_path_buf()
+        } else {
+            app.join(rel)
+        };
+        let bundle_id = bundle_id_of(&dir)?;
+        let req = provisioning::Request {
+            bundle_id: bundle_id.clone(),
+            identity: identity
+                .map(|i| i.sha1.clone())
+                .unwrap_or_else(|| certificate.clone()),
+            team: team.clone(),
+            profile_specifier: mapping
+                .get(&bundle_id)
+                .and_then(|v| v.as_string())
+                .unwrap_or("")
+                .to_string(),
+            profile_uuid: String::new(),
+            kind: Some(kind),
+        };
+        let choice = provisioning::choose(&req, &ids, &profiles)
+            .with_context(|| format!("exporting {bundle_id} for {method}"))?;
+        let profile = choice
+            .profile
+            .ok_or_else(|| anyhow!("no profile for {bundle_id}"))?;
+        identity.get_or_insert(choice.identity);
+        let built = read_signature(&exe_of(&dir)?)
+            .ok()
+            .flatten()
+            .and_then(|s| s.entitlements_xml)
+            .and_then(|x| plist::Value::from_reader_xml(x.as_bytes()).ok())
+            .and_then(|v| v.into_dictionary())
+            .unwrap_or_default();
+        let ents = provisioning::export_entitlements(&built, &profile, &bundle_id)?;
+        embed_profile(&dir, &profile)?;
+        if rel.is_empty() {
+            main_ents = Some(ents);
+            main_profile = Some(profile);
+        } else {
+            nested.push(Nested {
+                path: rel.clone(),
+                entitlements_xml: Some(provisioning::to_xml(&ents)?),
+            });
+        }
+    }
+    let identity = identity.ok_or_else(|| anyhow!("no identity"))?;
+    let ents = main_ents.unwrap_or_default();
+    let profile = main_profile.ok_or_else(|| anyhow!("no profile"))?;
+    sign(&SignRequest {
+        path: app,
+        identity: Some(identity),
+        entitlements_xml: Some(provisioning::to_xml(&ents)?),
+        identifier: None,
+        nested,
+    })?;
+    let mut cert = plist::Dictionary::new();
+    cert.insert("SHA1".into(), identity.sha1.clone().into());
+    cert.insert(
+        "type".into(),
+        identity.name.split(':').next().unwrap_or("").into(),
+    );
+    let mut prof = plist::Dictionary::new();
+    prof.insert("name".into(), profile.name.clone().into());
+    prof.insert("UUID".into(), profile.uuid.clone().into());
+    let mut d = plist::Dictionary::new();
+    d.insert("certificate".into(), cert.into());
+    d.insert("entitlements".into(), ents.into());
+    d.insert(
+        "name".into(),
+        app.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string()
+            .into(),
+    );
+    d.insert("profile".into(), prof.into());
+    d.insert("team".into(), {
+        let mut t = plist::Dictionary::new();
+        t.insert("id".into(), profile.team().into());
+        t.insert("name".into(), profile.team_name.clone().into());
+        t.into()
+    });
+    Ok(Some(d))
 }
 
 /// The library in an XCFramework for a platform (`ios`), variant

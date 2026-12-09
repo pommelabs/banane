@@ -223,15 +223,45 @@ plutil -p build/export/Payload/MyApp.app/Info.plist
 
 ### Signing
 
-With no identity configured, apps are signed ad hoc (`CODE_SIGN_IDENTITY=-`).
-To sign with a real certificate, export it with its private key as a `.p12`
-and set:
+banane signs the way Xcode does, from the same build settings:
+`CODE_SIGN_IDENTITY` ("Apple Development", "iPhone Distribution", a full
+certificate name or its SHA-1), `CODE_SIGN_STYLE`, `DEVELOPMENT_TEAM`,
+`PROVISIONING_PROFILE_SPECIFIER` and `PROVISIONING_PROFILE`, and
+`CODE_SIGN_ENTITLEMENTS`. For each app and app extension it picks the
+profile as Xcode does (the named one, or the newest whose App ID covers the
+bundle identifier for the team and holds the certificate), embeds it as
+`embedded.mobileprovision`, merges the project's entitlements with the
+profile's (`application-identifier`, the team, `get-task-allow`, the app's
+keychain group; anything the profile doesn't grant is an error, as in
+Xcode), writes them to `<product>.xcent`, and signs nested frameworks and
+extensions before the app. `-exportArchive` re-signs for the export
+options' `method` (`app-store-connect`, `release-testing`, `debugging`,
+`enterprise`, or their old names), `provisioningProfiles`,
+`signingCertificate` and `teamID`, switching to the distribution profile's
+entitlements (no `get-task-allow`, production push, `beta-reports-active`
+for TestFlight), and writes `DistributionSummary.plist`. Signatures are
+made by [apple-codesign](https://github.com/indygreg/apple-platform-rs)
+(rcodesign's library).
+
+Linux and Windows have no keychain, so identities live in a folder,
+`BANANE_HOME/keychain` (or `BANANE_KEYCHAIN`), and profiles in Xcode's
+`~/Library/Developer/Xcode/UserData/Provisioning Profiles`:
 
 ```sh
-export BANANE_SIGNING_P12=/path/to/cert.p12
-export BANANE_SIGNING_P12_PASSWORD=...
-export BANANE_PROVISIONING_PROFILE=/path/to/profile.mobileprovision   # embedded in the app
+banane signing import Certificates.p12 --password '...'   # or: security import Certificates.p12 -P '...'
+banane signing import MyApp_Development.mobileprovision
+banane signing import certs/development/ABC123.cer        # fastlane match: the .cer with its key (ABC123.p12) beside it
+banane signing list                                       # or: security find-identity -v -p codesigning
 ```
+
+`security` covers what scripts and fastlane run: `find-identity`, `cms -D`
+(decode a profile), `import`, and keychain housekeeping, which does nothing.
+`codesign -dvv` and `codesign -d --entitlements :-` show a signature.
+`BANANE_SIGNING_P12` (with `BANANE_SIGNING_P12_PASSWORD`) and
+`BANANE_PROVISIONING_PROFILE` still name one identity and one profile to use
+whatever the project says. Simulator builds are signed ad hoc, with their
+entitlements in the executable, as Xcode's are. With no identities
+installed at all, device builds are signed ad hoc too, with a warning.
 
 ### Failures
 

@@ -20,6 +20,7 @@ pub mod plistbuddy;
 pub mod plutil;
 pub mod posix;
 pub mod preview_macros;
+pub mod security;
 pub mod sh;
 pub mod tapi;
 pub mod tar;
@@ -38,6 +39,7 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("plutil", plutil::main),
     ("PlistBuddy", plistbuddy::main),
     ("codesign", codesign::main),
+    ("security", security::main),
     ("actool", actool::main),
     ("ibtool", ibtool::main),
     ("otool", cctools::main),
