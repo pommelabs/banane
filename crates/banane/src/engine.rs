@@ -120,6 +120,15 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
             "MODULE_CACHE_DIR".into(),
             crate::env::module_cache_dir().display().to_string(),
         ),
+        // Swift Build passes -fmodules-cache-path to every clang compile
+        // when modules are on, also for C++ files, which don't use modules
+        // (-fno-cxx-modules). Xcode's clang takes the flag there silently;
+        // LLVM's warns that it is unused, an error in pods that build with
+        // -Werror (React Native 0.63's Yoga).
+        (
+            "OTHER_CFLAGS".into(),
+            "$(inherited) -Wno-unused-command-line-argument".into(),
+        ),
         ("LM_SKIP_METADATA_EXTRACTION".into(), "YES".into()),
         ("DONT_RUN_SWIFT_STDLIB_TOOL".into(), "YES".into()),
         ("SWIFT_PRECOMPILE_BRIDGING_HEADER".into(), "NO".into()),
@@ -166,10 +175,9 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
             .filter(|d| d.join("swift").join("bridging").is_file())
         {
             let inc = quote_setting(&inc.display().to_string());
-            o.push((
-                "OTHER_CFLAGS".into(),
-                format!("$(inherited) -idirafter {inc}"),
-            ));
+            if let Some((_, flags)) = o.iter_mut().find(|(k, _)| k == "OTHER_CFLAGS") {
+                flags.push_str(&format!(" -idirafter {inc}"));
+            }
             // And for Swift's Clang importer, for C++ interop.
             if let Some((_, flags)) = o.iter_mut().find(|(k, _)| k == "OTHER_SWIFT_FLAGS") {
                 flags.push_str(&format!(" -Xcc -idirafter -Xcc {inc}"));
