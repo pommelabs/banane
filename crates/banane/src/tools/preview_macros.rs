@@ -1,5 +1,6 @@
 //! `banane-preview-macros`: a Swift compiler plugin that expands SwiftUI's
-//! `#Preview` and `@Entry` macros.
+//! `#Preview` and `@Entry` macros, and App Intents' schema and union value
+//! macros (`app_intents_macros`).
 //!
 //! Xcode expands `#Preview` with a plugin of its own. cerise's SwiftUI
 //! declares the macro with `#externalMacro(module: "BananePreviewMacros",
@@ -195,7 +196,7 @@ fn parse_preview(source: &str) -> Result<PreviewCall> {
     Ok(PreviewCall { args, body })
 }
 
-fn skip_trivia(b: &[u8], mut i: usize) -> usize {
+pub(super) fn skip_trivia(b: &[u8], mut i: usize) -> usize {
     loop {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
@@ -234,7 +235,7 @@ fn skip_block_comment(b: &[u8], mut i: usize) -> usize {
 
 /// The index of the bracket that closes the one at `open`, skipping
 /// strings and comments.
-fn matching(b: &[u8], open: usize) -> Result<usize> {
+pub(super) fn matching(b: &[u8], open: usize) -> Result<usize> {
     let mut stack = vec![b[open]];
     let mut i = open + 1;
     while i < b.len() {
@@ -271,7 +272,7 @@ fn matching(b: &[u8], open: usize) -> Result<usize> {
 }
 
 /// Whether a string literal starts at `i`: `"`, or raw `#"`.
-fn starts_string(b: &[u8], i: usize) -> bool {
+pub(super) fn starts_string(b: &[u8], i: usize) -> bool {
     let mut j = i;
     while j < b.len() && b[j] == b'#' {
         j += 1;
@@ -281,7 +282,7 @@ fn starts_string(b: &[u8], i: usize) -> bool {
 
 /// Skips a string literal starting at `i` (plain, multi-line or raw, with
 /// interpolations) and returns the index after it.
-fn skip_string(b: &[u8], mut i: usize) -> Result<usize> {
+pub(super) fn skip_string(b: &[u8], mut i: usize) -> Result<usize> {
     let mut hashes = 0;
     while b[i] == b'#' {
         hashes += 1;
@@ -365,6 +366,9 @@ nonisolated struct {name}: DeveloperToolsSupport.PreviewRegistry {{
 /// read and write the values through that key.
 fn expand_attached(m: &Value) -> Result<String> {
     let type_name = m["macro"]["typeName"].as_str().unwrap_or("");
+    if super::app_intents_macros::MACROS.contains(&type_name) {
+        return super::app_intents_macros::expand(m);
+    }
     if type_name != "EntryMacro" {
         bail!("unknown macro {type_name}");
     }
