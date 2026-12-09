@@ -110,6 +110,11 @@ jobs:
             if python3 -c "import json,sys; sys.exit('godot' not in json.load(open('$app/app.json')).get('requires', []))"; then
               echo "SKIP: $(basename "$app") requires Godot"; continue
             fi
+            # Apps whose code refuses to build for the simulator (the
+            # cookbook's keychain recipes).
+            if python3 -c "import json,sys; sys.exit(json.load(open('$app/app.json')).get('simulator', True))"; then
+              echo "SKIP: $(basename "$app") is device-only"; continue
+            fi
             # Keyed by the app's folder: the cookbook-* apps share a scheme.
             name=$(basename "$app")
             scheme=$(python3 -c "import json; print(json.load(open('$app/app.json'))['scheme'])")

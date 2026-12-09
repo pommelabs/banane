@@ -231,6 +231,36 @@ const RETURN_KEY: [&str; 11] = [
 const AUTOCAP: [&str; 4] = ["none", "words", "sentences", "allCharacters"];
 const AUTOCORRECT: [&str; 3] = ["default", "no", "yes"];
 const ACTIVITY: [&str; 3] = ["whiteLarge", "white", "gray"];
+const BAR_STYLE: [&str; 3] = ["default", "black", "blackTranslucent"];
+const ITEM_STYLE: [&str; 3] = ["plain", "bordered", "done"];
+/// `UIBarButtonSystemItem`, by its name in the document format.
+const SYSTEM_ITEM: [&str; 25] = [
+    "done",
+    "cancel",
+    "edit",
+    "save",
+    "add",
+    "flexibleSpace",
+    "fixedSpace",
+    "compose",
+    "reply",
+    "action",
+    "organize",
+    "bookmarks",
+    "search",
+    "refresh",
+    "stop",
+    "camera",
+    "trash",
+    "play",
+    "pause",
+    "rewind",
+    "fastForward",
+    "undo",
+    "redo",
+    "pageCurl",
+    "close",
+];
 const CLEAR_BUTTON: [&str; 4] = ["never", "whileEditing", "unlessEditing", "always"];
 
 fn pick(table: &[&'static str], i: i64, what: &str) -> Result<&'static str> {
@@ -405,6 +435,16 @@ impl<'a, 'i> Converter<'a, 'i> {
                     esc(&label),
                     self.new_id(d)
                 ),
+                // A bar button item sends its action without an event.
+                Some("IBCocoaTouchEventConnection")
+                    if s.attribute("class") == Some("IBUIBarButtonItem") =>
+                {
+                    format!(
+                        "<action selector=\"{}\" destination=\"{}\" id=\"{id}\"/>",
+                        esc(&label),
+                        self.new_id(d)
+                    )
+                }
                 Some("IBCocoaTouchEventConnection") => {
                     let t = self.int(c, "IBEventType").unwrap_or(7);
                     let ev = event_name(t).ok_or_else(|| {
@@ -563,6 +603,72 @@ impl<'a, 'i> Converter<'a, 'i> {
         Ok(s)
     }
 
+    /// A toolbar's `IBUIBarButtonItem`: a system item, or a title or image
+    /// with a style.
+    fn bar_button_item(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
+        if o.attribute("class") != Some("IBUIBarButtonItem") {
+            return Err(unsupported(
+                "legacy xib toolbar item",
+                format!(
+                    "Interface Builder 3 toolbar item {}",
+                    o.attribute("class").unwrap_or("")
+                ),
+            ));
+        }
+        let mut a: Vec<(&str, String)> = Vec::new();
+        if let Some(c) = self.custom_class(o) {
+            a.push(("customClass", c));
+        }
+        if self.bool(o, "IBUIEnabled") == Some(false) {
+            a.push(("enabled", "NO".into()));
+        }
+        if let Some(w) = self.float(o, "IBUIWidth").filter(|&w| w != 0.0) {
+            a.push(("width", num(w)));
+        }
+        if let Some(t) = self.int(o, "IBUITag").filter(|&t| t != 0) {
+            a.push(("tag", t.to_string()));
+        }
+        // IB 3's style 0 is plain (it leaves that out), 1 bordered and 2
+        // done; the document format's default is bordered.
+        let style = self.int(o, "IBUIStyle").unwrap_or(0);
+        if style != 1 {
+            a.push((
+                "style",
+                pick(&ITEM_STYLE, style, "bar button item style")?.into(),
+            ));
+        }
+        match self.int(o, "IBUISystemItemIdentifier") {
+            Some(i) => a.push(("systemItem", pick(&SYSTEM_ITEM, i, "system item")?.into())),
+            None => {
+                if let Some(t) = self.string(o, "IBUITitle") {
+                    a.push(("title", t));
+                }
+                if let Some(name) = self
+                    .key(o, "IBUIImage")
+                    .and_then(|i| self.string(i, "NSResourceName"))
+                {
+                    a.push(("image", name));
+                }
+            }
+        }
+        a.push(("id", self.new_id(o)));
+        let mut head = String::from("<barButtonItem");
+        for (k, v) in &a {
+            write!(head, " {k}=\"{}\"", esc(v))?;
+        }
+        match self.connections.get(&node_id(o)) {
+            Some(conns) => {
+                out.push(format!("{head}>"));
+                out.push("<connections>".into());
+                out.extend(conns.iter().cloned());
+                out.push("</connections>".into());
+                out.push("</barButtonItem>".into());
+            }
+            None => out.push(format!("{head}/>")),
+        }
+        Ok(())
+    }
+
     fn view(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
         let cls = o.attribute("class").unwrap_or("");
         let tag = match cls {
@@ -576,6 +682,8 @@ impl<'a, 'i> Converter<'a, 'i> {
             "IBUIActivityIndicatorView" => "activityIndicatorView",
             "IBUIProgressView" => "progressView",
             "IBUIScrollView" => "scrollView",
+            "IBUISlider" => "slider",
+            "IBUIToolbar" => "toolbar",
             other => {
                 return Err(unsupported(
                     format!("legacy xib object {other}"),
@@ -642,7 +750,10 @@ impl<'a, 'i> Converter<'a, 'i> {
         if let Some(t) = self.int(o, "IBUITag").filter(|&t| t != 0) {
             a.push(("tag", t.to_string()));
         }
-        if matches!(cls, "IBUISwitch" | "IBUIButton" | "IBUITextField") {
+        if matches!(
+            cls,
+            "IBUISwitch" | "IBUIButton" | "IBUITextField" | "IBUISlider"
+        ) {
             a.push((
                 "contentHorizontalAlignment",
                 pick(
@@ -865,6 +976,39 @@ impl<'a, 'i> Converter<'a, 'i> {
                     num(self.float(o, "IBUIProgress").unwrap_or(0.5)),
                 ));
             }
+            "IBUISlider" => {
+                // IB 3 leaves out a value of 0, a minimum of 0 and a
+                // maximum of 1 (Play Audio's scrubber has none of them).
+                a.push(("value", num(self.float(o, "IBUIValue").unwrap_or(0.0))));
+                a.push((
+                    "minValue",
+                    num(self.float(o, "IBUIMinValue").unwrap_or(0.0)),
+                ));
+                a.push((
+                    "maxValue",
+                    num(self.float(o, "IBUIMaxValue").unwrap_or(1.0)),
+                ));
+                flag(&mut a, "continuous", self.bool(o, "IBUIContinuous"), false);
+            }
+            "IBUIToolbar" => {
+                let style = self.int(o, "IBUIBarStyle").unwrap_or(0);
+                if style != 0 {
+                    a.push(("barStyle", pick(&BAR_STYLE, style, "bar style")?.into()));
+                }
+                let items = self
+                    .key(o, "IBUIItems")
+                    .map(|i| self.items(i))
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    body.push("<items/>".into());
+                } else {
+                    body.push("<items>".into());
+                    for item in items {
+                        self.bar_button_item(item, &mut body)?;
+                    }
+                    body.push("</items>".into());
+                }
+            }
             _ => {}
         }
         a.push(("id", self.new_id(o)));
@@ -1050,6 +1194,102 @@ mod tests {
         assert!(doc.contains("tag=\"101\""), "{doc}");
         // The translation is a document banane compiles.
         crate::ibtool::compile_xib(&doc, "App").unwrap();
+    }
+
+    #[test]
+    fn translates_sliders_and_toolbars() {
+        // Cut down from the cookbook's Play Audio and Toolbars recipes.
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<archive type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="7.03">
+	<data>
+		<object class="NSMutableArray" key="IBDocument.RootObjects" id="1000">
+			<object class="IBProxyObject" id="1">
+				<string key="IBProxiedObjectIdentifier">IBFilesOwner</string>
+			</object>
+			<object class="IBUIView" id="2">
+				<int key="NSvFlags">292</int>
+				<object class="NSMutableArray" key="NSSubviews">
+					<object class="IBUISlider" id="3">
+						<int key="NSvFlags">292</int>
+						<string key="NSFrame">{{18, 139}, {284, 23}}</string>
+						<bool key="IBUIOpaque">NO</bool>
+						<bool key="IBUIEnabled">NO</bool>
+						<int key="IBUIContentHorizontalAlignment">0</int>
+						<int key="IBUIContentVerticalAlignment">0</int>
+						<float key="IBUIMinValue">2.500000e-01</float>
+					</object>
+					<object class="IBUIToolbar" id="4">
+						<int key="NSvFlags">266</int>
+						<string key="NSFrame">{{0, 71}, {320, 44}}</string>
+						<int key="IBUIBarStyle">1</int>
+						<object class="NSMutableArray" key="IBUIItems">
+							<object class="IBUIBarButtonItem" id="5">
+								<reference key="IBUIToolbar" ref="4"/>
+								<int key="IBUISystemItemIdentifier">5</int>
+							</object>
+							<object class="IBUIBarButtonItem" id="6">
+								<string key="IBUITitle">Done</string>
+								<int key="IBUIStyle">2</int>
+								<reference key="IBUIToolbar" ref="4"/>
+							</object>
+						</object>
+					</object>
+				</object>
+				<string key="NSFrameSize">{320, 416}</string>
+			</object>
+		</object>
+		<object class="IBObjectContainer" key="IBDocument.Objects">
+			<object class="NSMutableArray" key="connectionRecords">
+				<object class="IBConnectionRecord">
+					<object class="IBCocoaTouchEventConnection" key="connection">
+						<string key="label">scrub:</string>
+						<reference key="source" ref="3"/>
+						<reference key="destination" ref="1"/>
+						<int key="IBEventType">13</int>
+					</object>
+				</object>
+				<object class="IBConnectionRecord">
+					<object class="IBCocoaTouchEventConnection" key="connection">
+						<string key="label">done:</string>
+						<reference key="source" ref="6"/>
+						<reference key="destination" ref="1"/>
+					</object>
+				</object>
+			</object>
+		</object>
+	</data>
+</archive>"#;
+        let doc = to_document(xib).unwrap();
+        assert!(doc.contains("<slider opaque=\"NO\""), "{doc}");
+        assert!(doc.contains("enabled=\"NO\""), "{doc}");
+        assert!(
+            doc.contains("value=\"0\" minValue=\"0.25\" maxValue=\"1\""),
+            "{doc}"
+        );
+        assert!(doc.contains("<toolbar"), "{doc}");
+        assert!(doc.contains("barStyle=\"black\""), "{doc}");
+        assert!(
+            doc.contains("<barButtonItem style=\"plain\" systemItem=\"flexibleSpace\""),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<barButtonItem style=\"done\" title=\"Done\""),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<action selector=\"done:\" destination=\"-1\" id="),
+            "{doc}"
+        );
+        let a =
+            nib_archive::Archive::parse(&crate::ibtool::compile_xib(&doc, "App").unwrap()).unwrap();
+        assert_eq!(
+            a.objects
+                .iter()
+                .filter(|o| o.class == "UIBarButtonItem")
+                .count(),
+            2
+        );
+        assert!(a.objects.iter().any(|o| o.class == "UISlider"));
     }
 
     #[test]

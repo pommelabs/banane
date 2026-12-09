@@ -117,6 +117,11 @@ jobs:
             if python3 -c "import json,sys; sys.exit('godot' not in json.load(open(sys.argv[1])).get('requires', []))" "$app/app.json"; then
               echo "SKIP: $(basename "$app") requires Godot"; continue
             fi
+            # Apps whose code refuses to build for the simulator (the
+            # cookbook's keychain recipes).
+            if python3 -c "import json,sys; sys.exit(json.load(open(sys.argv[1])).get('simulator', True))" "$app/app.json"; then
+              echo "SKIP: $(basename "$app") is device-only"; continue
+            fi
             name=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['scheme'])" "$app/app.json")
             (cd "$app" && xcodebuild -scheme "$name" -destination 'generic/platform=iOS Simulator' \
               -configuration Debug -derivedDataPath "$RUNNER_TEMP/sim-dd/$name" build)
