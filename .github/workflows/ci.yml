@@ -41,6 +41,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
+          ref: claude/project-thread-ca7oia
           path: conformance
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -143,6 +144,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
+          ref: claude/project-thread-ca7oia
           path: conformance
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -224,6 +226,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
+          ref: claude/project-thread-ca7oia
       - id: list
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -258,6 +261,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
+          ref: claude/project-thread-ca7oia
           path: conformance
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -392,6 +396,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
+          ref: claude/project-thread-ca7oia
           path: conformance
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -505,6 +510,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: pommelabs/conformance
+          ref: claude/project-thread-ca7oia
           path: conformance
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
