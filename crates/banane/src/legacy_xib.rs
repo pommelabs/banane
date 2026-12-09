@@ -963,6 +963,7 @@ impl<'a, 'i> Converter<'a, 'i> {
             "IBUINavigationBar" => "navigationBar",
             "IBUIPageControl" => "pageControl",
             "IBUIWindow" => "window",
+            "IBMKMapView" => "mapView",
             other => {
                 return Err(unsupported(
                     format!("legacy xib object {other}"),
@@ -1328,6 +1329,21 @@ impl<'a, 'i> Converter<'a, 'i> {
                     self.bool(o, "IBUIDefersCurrentPageDisplay"),
                     true,
                 );
+            }
+            "IBMKMapView" => {
+                // The cookbook's map views keep IB's defaults (a standard,
+                // scrollable, zoomable map); map settings are made in code.
+                // Any MapKit setting stored in the xib isn't observed yet.
+                if let Some(k) = o
+                    .children()
+                    .filter_map(|c| c.attribute("key"))
+                    .find(|k| k.starts_with("IBMK"))
+                {
+                    return Err(unsupported(
+                        format!("legacy map view {k}"),
+                        format!("Interface Builder 3 map view setting {k}"),
+                    ));
+                }
             }
             "IBUIWindow" => {
                 // "Visible at Launch" is left out: the app delegate of an
@@ -1803,6 +1819,55 @@ mod tests {
         assert!(doc.contains("numberOfPages=\"3\""), "{doc}");
         let nib = crate::ibtool::compile_xib(&doc, "").unwrap();
         assert!(!nib.is_empty());
+    }
+
+    #[test]
+    fn translates_map_views_and_system_buttons() {
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<archive type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="7.03">
+	<data>
+		<object class="NSMutableArray" key="IBDocument.RootObjects" id="1000">
+			<object class="IBProxyObject" id="1">
+				<string key="IBProxiedObjectIdentifier">IBFilesOwner</string>
+			</object>
+			<object class="IBUIView" id="2">
+				<int key="NSvFlags">292</int>
+				<object class="NSMutableArray" key="NSSubviews">
+					<object class="IBMKMapView" id="3">
+						<int key="NSvFlags">268</int>
+						<string key="NSFrameSize">{320, 283}</string>
+						<bool key="IBUIClipsSubviews">YES</bool>
+						<bool key="IBUIMultipleTouchEnabled">YES</bool>
+					</object>
+					<object class="IBUIButton" id="4">
+						<int key="NSvFlags">292</int>
+						<string key="NSFrame">{{17, 300}, {29, 29}}</string>
+						<bool key="IBUIOpaque">NO</bool>
+						<int key="IBUIContentHorizontalAlignment">0</int>
+						<int key="IBUIContentVerticalAlignment">0</int>
+						<int key="IBUIButtonType">5</int>
+						<bool key="IBUIShowsTouchWhenHighlighted">YES</bool>
+					</object>
+				</object>
+				<string key="NSFrameSize">{320, 416}</string>
+			</object>
+		</object>
+		<object class="IBObjectContainer" key="IBDocument.Objects">
+			<object class="NSMutableArray" key="connectionRecords"/>
+		</object>
+	</data>
+</archive>"#;
+        let doc = to_document(xib).unwrap();
+        assert!(doc.contains("<mapView "), "{doc}");
+        assert!(doc.contains("buttonType=\"contactAdd\""), "{doc}");
+        let a =
+            nib_archive::Archive::parse(&crate::ibtool::compile_xib(&doc, "").unwrap()).unwrap();
+        assert!(a.objects.iter().any(|o| o.class == "MKMapView"));
+        assert!(to_document(&xib.replace(
+            "<bool key=\"IBUIClipsSubviews\">YES</bool>",
+            "<int key=\"IBMKMapType\">1</int>"
+        ))
+        .is_err());
     }
 
     #[test]

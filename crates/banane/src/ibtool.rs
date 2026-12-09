@@ -1504,6 +1504,7 @@ impl Builder<'_, '_, '_> {
             "toolbar" => "UIToolbar",
             "navigationBar" => "UINavigationBar",
             "pageControl" => "UIPageControl",
+            "mapView" => "MKMapView",
             "textView" => "UITextView",
             "label" => "UILabel",
             "stackView" => "UIStackView",
@@ -1663,6 +1664,15 @@ impl Builder<'_, '_, '_> {
             // Not 250/250, value not yet observed: always written.
             "UISegmentedControl" | "UISlider" | "UIToolbar" | "UINavigationBar"
             | "UIPageControl" => None,
+            // The system's info, disclosure and add buttons: always written.
+            "UIButton"
+                if matches!(
+                    n.attribute("buttonType"),
+                    Some("detailDisclosure" | "infoLight" | "infoDark" | "contactAdd")
+                ) =>
+            {
+                None
+            }
             _ => Some(("250", "250")),
         };
         if class_hugging != Some((hh, vh)) {
@@ -1821,8 +1831,8 @@ impl Builder<'_, '_, '_> {
             let c = self.color(c)?;
             self.a.set(id, "UITintColor", Value::Object(c));
         }
-        if tag == "stackView" {
-            // IB zeroes a stack view's layout margins.
+        if tag == "stackView" || tag == "mapView" {
+            // IB zeroes a stack view's and a map view's layout margins.
             self.a
                 .set(id, "UIViewLayoutMargins", geometry(&[0.0, 0.0, 0.0, 0.0]));
         }
@@ -1854,6 +1864,7 @@ impl Builder<'_, '_, '_> {
                 }
             }
             "pageControl" => self.page_control(n, id)?,
+            "mapView" => self.map_view(n, id)?,
             "window" => {
                 // Xcode 3's "Visible at Launch" lists the window in the
                 // nib's visible windows, not yet observed.
@@ -2725,10 +2736,19 @@ impl Builder<'_, '_, '_> {
             }
         }
         let config = keyed(n, "buttonConfiguration", "configuration");
+        // The system's own buttons draw themselves: IB stores no title
+        // content or font for them, whatever the document says.
+        let system_type = match n.attribute("buttonType") {
+            Some("detailDisclosure") => Some(2),
+            Some("infoLight") => Some(3),
+            Some("infoDark") => Some(4),
+            Some("contactAdd") => Some(5),
+            _ => None,
+        };
         if yes(n, "enabled") == Some(false) {
             self.a.set(id, "UIDisabled", Value::Bool(true));
         }
-        if config.is_none() {
+        if config.is_none() && system_type.is_none() {
             let mut states: Vec<(i64, Node)> = Vec::new();
             for s in n.children().filter(|c| c.has_tag_name("state")) {
                 let k = match s.attribute("key").unwrap_or("") {
@@ -2807,6 +2827,10 @@ impl Builder<'_, '_, '_> {
             self.a
                 .set(id, "UIPointerInteractionEnabled", Value::Bool(true));
         }
+        if yes(n, "showsTouchWhenHighlighted") == Some(true) {
+            self.a
+                .set(id, "UIShowsTouchWhenHighlighted", Value::Bool(true));
+        }
         self.a
             .set(id, "UIAdjustsImageWhenHighlighted", Value::Bool(true));
         self.a
@@ -2814,6 +2838,10 @@ impl Builder<'_, '_, '_> {
         match n.attribute("buttonType") {
             None | Some("custom") => {}
             Some("system") | Some("roundedRect") => self.a.set(id, "UIButtonType", Value::Int(1)),
+            Some(_) if system_type.is_some() => {
+                self.a
+                    .set(id, "UIButtonType", Value::Int(system_type.unwrap_or(0)))
+            }
             Some(other) => {
                 return Err(unsupported(
                     format!("button type {other}"),
@@ -2821,7 +2849,7 @@ impl Builder<'_, '_, '_> {
                 ))
             }
         }
-        if config.is_none() {
+        if config.is_none() && system_type.is_none() {
             // Without a font description IB stores the system font: 15
             // points for system buttons, 18 for custom ones.
             let default_size = match n.attribute("buttonType") {
@@ -3779,6 +3807,110 @@ impl Builder<'_, '_, '_> {
     }
 
     /// A page control (conformance's Pages.xib).
+    /// An MKMapView. IB stores the map type twice: as MKMapType and as the
+    /// matching preferred configuration (iOS 16). A delegate outlet is a
+    /// connection, so MKDelegate stays nil.
+    fn map_view(&mut self, n: Node, id: ObjId) -> Result<()> {
+        for c in n.children().filter(Node::is_element) {
+            let ok = match c.tag_name().name() {
+                "rect" | "autoresizingMask" | "constraints" | "connections" => true,
+                "color" => matches!(c.attribute("key"), Some("backgroundColor" | "tintColor")),
+                _ => false,
+            };
+            if !ok {
+                return Err(unsupported(
+                    format!("map view {}", c.tag_name().name()),
+                    format!(
+                        "map view <{} key=\"{}\"> is not supported by banane yet",
+                        c.tag_name().name(),
+                        c.attribute("key").unwrap_or("")
+                    ),
+                ));
+            }
+        }
+        for attr in [
+            "pitchEnabled",
+            "rotateEnabled",
+            "showsBuildings",
+            "showsTraffic",
+            "showsCompass",
+            "showsScale",
+            "showsPointsOfInterest",
+            "showsUserTrackingButton",
+            "pointOfInterestFilter",
+        ] {
+            if n.attribute(attr).is_some() {
+                return Err(unsupported(
+                    format!("map view {attr}"),
+                    format!("map views with {attr} are not supported by banane yet"),
+                ));
+            }
+        }
+        let (map_type, configuration) = match n.attribute("mapType").unwrap_or("standard") {
+            "standard" => (0, "MKStandardMapConfiguration"),
+            "satellite" => (1, "MKImageryMapConfiguration"),
+            "hybrid" => (2, "MKHybridMapConfiguration"),
+            other => {
+                return Err(unsupported(
+                    format!("map type {other}"),
+                    format!("map type {other} is not supported by banane yet"),
+                ))
+            }
+        };
+        self.a.set(id, "MKDelegate", Value::Nil);
+        self.a.set(id, "MKMapType", Value::Int(map_type));
+        self.a.set(
+            id,
+            "MKZoomEnabled",
+            Value::Bool(yes(n, "zoomEnabled") != Some(false)),
+        );
+        self.a.set(
+            id,
+            "MKScrollEnabled",
+            Value::Bool(yes(n, "scrollEnabled") != Some(false)),
+        );
+        self.a.set(
+            id,
+            "MKShowsUserLocation",
+            Value::Bool(yes(n, "showsUserLocation") == Some(true)),
+        );
+        for (key, v) in [
+            ("MKPitchEnabled", true),
+            ("MKRotateEnabled", true),
+            ("MKShowsBuildings", true),
+            ("MKShowsTraffic", false),
+            ("MKShowsCompass", true),
+            ("MKShowsScaleKey", false),
+            ("MKShowsPointsOfInterest", true),
+        ] {
+            self.a.set(id, key, Value::Bool(v));
+        }
+        self.a.set(id, "MKPointOfInterestFilter", Value::Nil);
+        let c = self.a.add(configuration);
+        self.a
+            .set(c, "MKMapConfigurationElevationStyle", Value::Int(0));
+        self.a
+            .set(c, "MKMapConfigurationShowsTraffic", Value::Bool(false));
+        self.a
+            .set(c, "MKMapConfigurationShowsHiking", Value::Bool(false));
+        self.a.set(
+            c,
+            "MKMapConfigurationShowsTopographicFeatures",
+            Value::Bool(false),
+        );
+        self.a
+            .set(c, "MKMapConfigurationPointOfInterestFilter", Value::Nil);
+        if map_type == 0 {
+            self.a
+                .set(c, "MKStandardMapConfigurationEmphasisStyle", Value::Int(0));
+        }
+        self.a.set(id, "MKPreferredConfiguration", Value::Object(c));
+        self.a.set(id, "MKPitchButtonVisibility", Value::Int(1));
+        self.a
+            .set(id, "MKShowsUserTrackingButton", Value::Bool(false));
+        Ok(())
+    }
+
     fn page_control(&mut self, n: Node, id: ObjId) -> Result<()> {
         for c in n.children().filter(Node::is_element) {
             let ok = match c.tag_name().name() {
@@ -5000,6 +5132,54 @@ mod tests {
         assert!(matches!(pc.get("UICurrentPage"), Some(Value::Int(2))));
         assert!(pc.get("UIHideForSinglePage").is_some());
         assert_eq!(class_count(&a, "UIRuntimeEventConnection"), 2);
+    }
+
+    #[test]
+    fn compiles_map_views_and_system_buttons() {
+        // A cut-down conformance corpus/ibtool/Maps.xib.
+        let xib = r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="3.0">
+    <objects>
+        <placeholder placeholderIdentifier="IBFilesOwner" id="-1"/>
+        <view contentMode="scaleToFill" id="VW0">
+            <rect key="frame" x="0.0" y="0.0" width="320" height="460"/>
+            <subviews>
+                <mapView clipsSubviews="YES" multipleTouchEnabled="YES" contentMode="scaleToFill" mapType="hybrid" zoomEnabled="NO" showsUserLocation="YES" id="MV1">
+                    <rect key="frame" x="0.0" y="0.0" width="320" height="200"/>
+                    <connections>
+                        <outlet property="delegate" destination="-1" id="O01"/>
+                    </connections>
+                </mapView>
+                <button opaque="NO" contentMode="scaleToFill" buttonType="contactAdd" showsTouchWhenHighlighted="YES" id="BT1">
+                    <rect key="frame" x="20" y="250" width="29" height="29"/>
+                    <fontDescription key="fontDescription" name="Helvetica-Bold" family="Helvetica" pointSize="15"/>
+                    <state key="normal" title="Add"/>
+                </button>
+            </subviews>
+        </view>
+    </objects>
+</document>"#;
+        let a = Archive::parse(&compile_xib(xib, "").unwrap()).unwrap();
+        let mv = a.objects.iter().find(|o| o.class == "MKMapView").unwrap();
+        assert!(matches!(mv.get("MKMapType"), Some(Value::Int(2))));
+        assert!(matches!(mv.get("MKZoomEnabled"), Some(Value::Bool(false))));
+        assert!(matches!(mv.get("MKScrollEnabled"), Some(Value::Bool(true))));
+        assert!(matches!(
+            mv.get("MKShowsUserLocation"),
+            Some(Value::Bool(true))
+        ));
+        assert!(matches!(mv.get("MKDelegate"), Some(Value::Nil)));
+        assert_eq!(class_count(&a, "MKHybridMapConfiguration"), 1);
+        assert_eq!(class_count(&a, "UIRuntimeOutletConnection"), 1);
+        let bt = a.objects.iter().find(|o| o.class == "UIButton").unwrap();
+        assert!(matches!(bt.get("UIButtonType"), Some(Value::Int(5))));
+        assert!(matches!(
+            bt.get("UIShowsTouchWhenHighlighted"),
+            Some(Value::Bool(true))
+        ));
+        assert!(bt.get("UIViewContentHuggingPriority").is_some());
+        assert!(bt.get("UIFont").is_none());
+        assert!(bt.get("UIButtonStatefulContent").is_none());
     }
 
     #[test]
