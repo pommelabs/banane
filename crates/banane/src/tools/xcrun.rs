@@ -11,6 +11,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     let mut sdk_name: Option<String> = None;
     let mut i = 1;
     let mut verbose = false;
+    let mut find = false;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
@@ -46,17 +47,12 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 }
                 return Ok(0);
             }
-            "-f" | "--find" => {
-                let Some(tool) = args.get(i + 1) else {
-                    bail!("--find needs a tool name")
-                };
-                let path = match tool.as_str() {
-                    "clang" | "cc" => clang_shim("clang")?,
-                    "clang++" | "c++" => clang_shim("clang++")?,
-                    _ => find_tool(tool)?,
-                };
-                println!("{}", path.display());
-                return Ok(0);
+            // A mode, not an option with a value: the tool is the first
+            // operand, after any other options (`xcrun -find -sdk iphoneos
+            // cc`, as React Native's ios-configure-glog.sh runs it).
+            "-f" | "--find" | "-find" => {
+                find = true;
+                i += 1;
             }
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -71,9 +67,21 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         }
     }
     let Some(tool) = args.get(i) else {
+        if find {
+            bail!("--find needs a tool name");
+        }
         eprint!("{USAGE}");
         return Ok(64);
     };
+    if find {
+        let path = match tool.as_str() {
+            "clang" | "cc" => clang_shim("clang")?,
+            "clang++" | "c++" => clang_shim("clang++")?,
+            _ => find_tool(tool)?,
+        };
+        println!("{}", path.display());
+        return Ok(0);
+    }
     let path = find_tool(tool)?;
     if verbose {
         eprintln!("xcrun: running {}", path.display());
@@ -251,8 +259,20 @@ fn apple_clang_args(
     };
     let mut out = vec![format!("--target={arch}-apple-{os}{version}{env}")];
     if links(&args) {
-        out.push("-fuse-ld=lld".into());
-        out.push(format!("--ld-path={}", ld.display()));
+        // 32-bit ARM links with Apple's ld64, as banane's own link step
+        // does: ld64.lld can't. Configure scripts that link a test program
+        // with `$(xcrun -find cc) -arch armv7`, such as the one React
+        // Native's glog pod runs at `pod install`, need it too.
+        let ld64 = crate::arch::Arch::parse(&arch)
+            .filter(|a| a.linker() == crate::arch::Linker::AppleLd64)
+            .and_then(|_| env::apple_ld64());
+        match ld64 {
+            Some(ld64) => out.push(format!("-fuse-ld={}", ld64.display())),
+            None => {
+                out.push("-fuse-ld=lld".into());
+                out.push(format!("--ld-path={}", ld.display()));
+            }
+        }
     }
     out.extend(args);
     out
