@@ -1214,9 +1214,7 @@ impl Builder<'_, '_, '_> {
                 ));
             }
         }
-        // Tags and custom classes were never compiled (vlc-ios's ADAL
-        // storyboard has a tagged item); images would be silently lost.
-        for attr in ["image", "landscapeImage"] {
+        for attr in ["landscapeImage", "largeContentSizeImage"] {
             if n.attribute(attr).is_some() {
                 return Err(unsupported(
                     format!("bar button item {attr}"),
@@ -1226,10 +1224,10 @@ impl Builder<'_, '_, '_> {
         }
         let system = match n.attribute("systemItem") {
             Some(s) => Some(lookup(SYSTEM_ITEMS, "system item", s)?),
-            None if n.attribute("title").is_some() => None,
+            None if n.attribute("title").is_some() || n.attribute("image").is_some() => None,
             None => return Err(unsupported(
-                "bar button item without a system item or title",
-                "bar button items without a system item or title are not supported by banane yet",
+                "bar button item without a system item, title or image",
+                "bar button items without a system item, title or image are not supported by banane yet",
             )),
         };
         // Without a style attribute an item is bordered (UIStyle 1); plain
@@ -1260,9 +1258,20 @@ impl Builder<'_, '_, '_> {
         if let Some(w) = num(n, "width").filter(|&w| w != 0.0) {
             self.a.set(item, "UIWidth", Value::Float(w as f32));
         }
+        if let Some(t) = n
+            .attribute("tag")
+            .and_then(|t| t.parse::<i64>().ok())
+            .filter(|&t| t != 0)
+        {
+            self.a.set(item, "UITag", Value::Int(t));
+        }
         if let Some(t) = n.attribute("title").filter(|_| system.is_none()) {
             let t = self.a.string(t);
             self.a.set(item, "UITitle", Value::Object(t));
+        }
+        if let Some(name) = n.attribute("image").filter(|_| system.is_none()) {
+            let p = self.image(name, n.attribute("catalog"));
+            self.a.set(item, "UIImage", Value::Object(p));
         }
         Ok(item)
     }
@@ -4231,6 +4240,8 @@ mod tests {
                             </connections>
                         </barButtonItem>
                         <barButtonItem enabled="NO" title="Off" id="BI4"/>
+                        <barButtonItem style="plain" image="TBLeaf.png" id="BI5"/>
+                        <barButtonItem tag="7" title="Tagged" id="BI6"/>
                     </items>
                 </toolbar>
             </subviews>
@@ -4246,7 +4257,7 @@ mod tests {
         assert_eq!(slider.get("UIContinuous"), Some(&Value::Bool(false)));
         let toolbar = a.objects.iter().find(|o| o.class == "UIToolbar").unwrap();
         assert_eq!(toolbar.get("UIBarStyle"), Some(&Value::Int(1)));
-        assert_eq!(class_count(&a, "UIBarButtonItem"), 4);
+        assert_eq!(class_count(&a, "UIBarButtonItem"), 6);
         let items: Vec<_> = a
             .objects
             .iter()
@@ -4259,6 +4270,9 @@ mod tests {
         assert_eq!(items[2].get("UIStyle"), Some(&Value::Int(2)));
         assert!(items[2].get("UITitle").is_some());
         assert_eq!(items[3].get("UIEnabled"), None);
+        assert_eq!(items[4].get("UIStyle"), None);
+        assert!(items[4].get("UIImage").is_some());
+        assert_eq!(items[5].get("UITag"), Some(&Value::Int(7)));
         // Actions: the bar button item's, without an event, then by event.
         let masks: Vec<_> = a
             .objects
