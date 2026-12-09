@@ -93,6 +93,9 @@ jobs:
           done
           if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
           exit $status
+      - name: Sign like Xcode (test identities and profiles)
+        if: ${{ !cancelled() }}
+        run: scripts/check-signing.sh conformance/apps/hello-objc "$RUNNER_TEMP/signing"
       - name: Build conformance apps for the simulator
         run: |
           mkdir -p "$RUNNER_TEMP/sim"
@@ -374,6 +377,11 @@ jobs:
             ARCHS="armv7 arm64" IPHONEOS_DEPLOYMENT_TARGET=10.0 CODE_SIGNING_ALLOWED=NO build | tee "$RUNNER_TEMP/objc.log"
           grep -q SwiftBuild "$RUNNER_TEMP/objc.log" || { echo "did not build with Swift Build" >&2; exit 1; }
           "$GITHUB_WORKSPACE/scripts/check-armv7.sh" build/Release-iphoneos/HelloObjC.app/HelloObjC "armv7 arm64" 10.0
+      - name: Sign like Xcode through Swift Build (test identities and profiles)
+        if: matrix.variant == 'armv7-swift-build'
+        run: |
+          scripts/check-signing.sh conformance/apps/hello-objc "$RUNNER_TEMP/signing" | tee "$RUNNER_TEMP/signing.log"
+          grep -q GatherProvisioningInputs "$RUNNER_TEMP/signing.log" || { echo "Swift Build did not sign" >&2; exit 1; }
       - name: Build ${{ matrix.app }}
         if: matrix.variant != 'armv7-swift-build'
         env:

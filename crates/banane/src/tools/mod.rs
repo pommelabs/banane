@@ -9,6 +9,7 @@ pub mod cmd;
 pub mod codesign;
 pub mod command;
 pub mod copypng;
+pub mod derq;
 pub mod ditto;
 pub mod embedded_binary;
 pub mod genstrings;
@@ -20,6 +21,8 @@ pub mod plistbuddy;
 pub mod plutil;
 pub mod posix;
 pub mod preview_macros;
+pub mod provisioning_inputs;
+pub mod security;
 pub mod sh;
 pub mod tapi;
 pub mod tar;
@@ -38,6 +41,7 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("plutil", plutil::main),
     ("PlistBuddy", plistbuddy::main),
     ("codesign", codesign::main),
+    ("security", security::main),
     ("actool", actool::main),
     ("ibtool", ibtool::main),
     ("otool", cctools::main),
@@ -106,6 +110,10 @@ pub const INTERNAL_TOOLS: &[(&str, ToolMain)] = &[
     ("cp", posix::cp),
     ("rsync", posix::rsync),
     ("banane-preview-macros", preview_macros::main),
+    // Swift Build asks it for signing identities and profiles.
+    ("banane-provisioning-inputs", provisioning_inputs::main),
+    // Swift Build makes DER entitlements with it.
+    ("derq", derq::main),
     // What `xcrun --find clang` reports; see xcrun::clang_main.
     ("clang", xcrun::clang_main),
     ("clang++", xcrun::clang_main),
