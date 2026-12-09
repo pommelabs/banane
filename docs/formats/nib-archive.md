@@ -150,8 +150,9 @@ the content view's subviews.
   1 and `UIBarTranslucence` 1. Their bar button items follow the toolbar's
   subviews in the objects list. An item writes `UIEnabled` only when
   enabled, `UIStyle` unless plain (no `style` attribute means bordered, 1),
-  `UIHidesSharedBG` for flexible and fixed spaces, then `UIWidth` and
-  `UITitle`. Its action is a `UIRuntimeEventConnection` without
+  `UIHidesSharedBG` for flexible and fixed spaces (not other plain
+  items), then `UIWidth`, `UITag`, `UITitle` and `UIImage` (a
+  `UIImageNibPlaceholder`, as for image views). Its action is a `UIRuntimeEventConnection` without
   `UIEventMask`. Actions are ordered by event mask (none first), then by
   label.
 - `Bars.xib`'s 500-point-high view grows to the device's 852, and Xcode
