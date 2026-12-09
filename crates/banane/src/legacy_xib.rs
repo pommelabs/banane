@@ -1,0 +1,1060 @@
+//! Reads Interface Builder 3 xibs: the keyed archive format
+//! (`<archive type="com.apple.InterfaceBuilder3.CocoaTouch.XIB">`) that
+//! Xcode 3 wrote for iPhone OS 2 and 3 apps, before Xcode 4's document
+//! format. Current Xcode no longer opens them; banane translates one into
+//! the document format (`<document ...>`) and compiles that, so old apps
+//! build as they are.
+//!
+//! The archive is a tree of `<object class="IB...">` elements with keyed
+//! children (`NSFrame`, `NSvFlags`, `IBUIText`, ...), `<reference ref=..>`
+//! back-references, and an object table that holds the connections and the
+//! File's Owner's custom class. Each view becomes the document element it
+//! would be today, with the same frame, autoresizing mask, flags, fonts,
+//! colours, tag, outlets and actions; there is no Auto Layout.
+
+use crate::ibtool::unsupported_error as unsupported;
+use anyhow::{anyhow, bail, Context, Result};
+use roxmltree::{Document, Node};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+/// True if `xml` is an Interface Builder 3 archive.
+pub fn is_legacy(xml: &str) -> bool {
+    let head = &xml[..xml.len().min(400)];
+    head.contains("<archive") && head.contains("InterfaceBuilder3.CocoaTouch.XIB")
+}
+
+/// The document-format xib equivalent to an Interface Builder 3 archive.
+pub fn to_document(xml: &str) -> Result<String> {
+    let doc = Document::parse(xml).context("parsing xib XML")?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "archive" {
+        bail!("not an Interface Builder 3 archive");
+    }
+    let data = root
+        .children()
+        .find(|n| n.has_tag_name("data"))
+        .context("archive without data")?;
+    let mut ids = HashMap::new();
+    for n in root.descendants().filter(Node::is_element) {
+        if let Some(id) = n.attribute("id") {
+            ids.insert(id.to_string(), n);
+        }
+    }
+    let mut c = Converter {
+        ids,
+        record_id: HashMap::new(),
+        custom: HashMap::new(),
+        connections: HashMap::new(),
+    };
+    c.read_records(data)?;
+    c.read_connections(data)?;
+
+    let mut out = Vec::new();
+    let roots = c
+        .key(data, "IBDocument.RootObjects")
+        .context("archive without root objects")?;
+    for o in c.items(roots) {
+        if o.attribute("class") == Some("IBProxyObject") {
+            match c.string(o, "IBProxiedObjectIdentifier").as_deref() {
+                Some("IBFilesOwner") => {
+                    let cls = c.custom_class(o).unwrap_or_else(|| "NSObject".into());
+                    let head = format!(
+                        "<placeholder placeholderIdentifier=\"IBFilesOwner\" id=\"-1\" userLabel=\"File's Owner\" customClass=\"{}\"",
+                        esc(&cls)
+                    );
+                    match c.connections.get(&node_id(o)) {
+                        Some(conns) => {
+                            out.push(format!("{head}>"));
+                            out.push("<connections>".into());
+                            out.extend(conns.iter().cloned());
+                            out.push("</connections>".into());
+                            out.push("</placeholder>".into());
+                        }
+                        None => out.push(format!("{head}/>")),
+                    }
+                }
+                Some("IBFirstResponder") => out.push(
+                    "<placeholder placeholderIdentifier=\"IBFirstResponder\" id=\"-2\" customClass=\"UIResponder\"/>"
+                        .into(),
+                ),
+                other => {
+                    return Err(unsupported(
+                        "legacy xib proxy",
+                        format!("Interface Builder 3 proxy {other:?}"),
+                    ))
+                }
+            }
+        } else {
+            c.view(o, &mut out)?;
+        }
+    }
+    let mut s = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<document type=\"com.apple.InterfaceBuilder3.CocoaTouch.XIB\" version=\"3.0\" targetRuntime=\"iOS.CocoaTouch\" propertyAccessControl=\"none\">\n<objects>\n",
+    );
+    for l in out {
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s.push_str("</objects>\n</document>\n");
+    Ok(s)
+}
+
+struct Converter<'a, 'i> {
+    ids: HashMap<String, Node<'a, 'i>>,
+    /// The object table's ID for each archive object, keyed by its `id`.
+    record_id: HashMap<String, i64>,
+    /// Custom classes, keyed by object table ID.
+    custom: HashMap<String, String>,
+    /// The `<outlet>` and `<action>` elements each object's
+    /// `<connections>` holds, keyed by its archive `id`.
+    connections: HashMap<String, Vec<String>>,
+}
+
+fn node_id(n: Node) -> String {
+    n.attribute("id").unwrap_or("").to_string()
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// IB's XML coder writes base64 without padding, sometimes with a stray
+/// last digit.
+fn base64(s: &str) -> Vec<u8> {
+    let mut s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if s.len() % 4 == 1 {
+        s.pop();
+    }
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for c in s {
+        let Some(v) = val(c) else { break };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+/// `0.5` as `0.5`, `1.0` as `1`.
+fn num(x: f64) -> String {
+    if x == x.trunc() && x.abs() < 1e15 {
+        format!("{}", x as i64)
+    } else {
+        format!("{x}")
+    }
+}
+
+fn numbers(s: &str) -> Vec<f64> {
+    s.split(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .filter_map(|t| t.parse().ok())
+        .collect()
+}
+
+const CONTENT_MODES: [&str; 13] = [
+    "scaleToFill",
+    "scaleAspectFit",
+    "scaleAspectFill",
+    "redraw",
+    "center",
+    "top",
+    "bottom",
+    "left",
+    "right",
+    "topLeft",
+    "topRight",
+    "bottomLeft",
+    "bottomRight",
+];
+const ALIGN: [&str; 5] = ["left", "center", "right", "justified", "natural"];
+const LINE_BREAK: [&str; 6] = [
+    "wordWrap",
+    "characterWrap",
+    "clip",
+    "headTruncation",
+    "tailTruncation",
+    "middleTruncation",
+];
+const BASELINE: [&str; 3] = ["alignBaselines", "alignCenters", "none"];
+const H_ALIGN: [&str; 4] = ["center", "left", "right", "fill"];
+const V_ALIGN: [&str; 4] = ["center", "top", "bottom", "fill"];
+const BUTTON_TYPES: [&str; 6] = [
+    "custom",
+    "roundedRect",
+    "detailDisclosure",
+    "infoLight",
+    "infoDark",
+    "contactAdd",
+];
+const BORDER: [&str; 4] = ["none", "line", "bezel", "roundedRect"];
+const KEYBOARD: [&str; 8] = [
+    "default",
+    "alphabet",
+    "numbersAndPunctuation",
+    "URL",
+    "numberPad",
+    "phonePad",
+    "namePhonePad",
+    "emailAddress",
+];
+const RETURN_KEY: [&str; 11] = [
+    "default",
+    "go",
+    "google",
+    "join",
+    "next",
+    "route",
+    "search",
+    "send",
+    "yahoo",
+    "done",
+    "emergencyCall",
+];
+const AUTOCAP: [&str; 4] = ["none", "words", "sentences", "allCharacters"];
+const AUTOCORRECT: [&str; 3] = ["default", "no", "yes"];
+const ACTIVITY: [&str; 3] = ["whiteLarge", "white", "gray"];
+const CLEAR_BUTTON: [&str; 4] = ["never", "whileEditing", "unlessEditing", "always"];
+
+fn pick(table: &[&'static str], i: i64, what: &str) -> Result<&'static str> {
+    usize::try_from(i)
+        .ok()
+        .and_then(|i| table.get(i).copied())
+        .ok_or_else(|| anyhow!("{what} {i} is out of range"))
+}
+
+/// The UIControlEvents bit an IB 3 event type (its bit's index plus one)
+/// stands for, by its name in the document format.
+fn event_name(t: i64) -> Option<&'static str> {
+    Some(match t {
+        1 => "touchDown",
+        2 => "touchDownRepeat",
+        3 => "touchDragInside",
+        4 => "touchDragOutside",
+        5 => "touchDragEnter",
+        6 => "touchDragExit",
+        7 => "touchUpInside",
+        8 => "touchUpOutside",
+        9 => "touchCancel",
+        13 => "valueChanged",
+        17 => "editingDidBegin",
+        18 => "editingChanged",
+        19 => "editingDidEnd",
+        20 => "editingDidEndOnExit",
+        _ => return None,
+    })
+}
+
+impl<'a, 'i> Converter<'a, 'i> {
+    /// Follows `<reference ref=...>` to the object it names.
+    fn deref(&self, n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+        let mut n = n;
+        for _ in 0..16 {
+            if n.has_tag_name("reference") {
+                n = *self.ids.get(n.attribute("ref")?)?;
+            } else {
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    fn key(&self, o: Node<'a, 'i>, k: &str) -> Option<Node<'a, 'i>> {
+        o.children()
+            .filter(Node::is_element)
+            .find(|c| c.attribute("key") == Some(k))
+            .and_then(|c| self.deref(c))
+    }
+
+    /// The elements of an `NSArray` or `NSMutableArray` object.
+    fn items(&self, o: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
+        o.children()
+            .filter(|c| {
+                c.is_element()
+                    && c.attribute("key") != Some("EncodedWithXMLCoder")
+                    && !c.has_tag_name("bool")
+            })
+            .filter_map(|c| self.deref(c))
+            .collect()
+    }
+
+    fn bool(&self, o: Node, k: &str) -> Option<bool> {
+        self.key(o, k)
+            .filter(|c| c.has_tag_name("bool"))
+            .map(|c| c.text() == Some("YES"))
+    }
+
+    fn int(&self, o: Node, k: &str) -> Option<i64> {
+        self.key(o, k)
+            .filter(|c| c.has_tag_name("int") || c.has_tag_name("integer"))
+            .and_then(|c| c.text()?.trim().parse().ok())
+    }
+
+    fn float(&self, o: Node, k: &str) -> Option<f64> {
+        self.key(o, k)
+            .filter(|c| matches!(c.tag_name().name(), "float" | "double" | "real" | "int"))
+            .and_then(|c| c.text()?.trim().parse().ok())
+    }
+
+    fn string(&self, o: Node, k: &str) -> Option<String> {
+        let c = self.key(o, k).filter(|c| c.has_tag_name("string"))?;
+        let t = c.text().unwrap_or("");
+        Some(if c.attribute("type") == Some("base64-UTF8") {
+            String::from_utf8_lossy(&base64(t)).into_owned()
+        } else {
+            t.to_string()
+        })
+    }
+
+    fn read_records(&mut self, data: Node<'a, 'i>) -> Result<()> {
+        let objects = self
+            .key(data, "IBDocument.Objects")
+            .context("archive without an object table")?;
+        if let Some(records) = self
+            .key(objects, "objectRecords")
+            .and_then(|r| self.key(r, "orderedObjects"))
+        {
+            for rec in self.items(records) {
+                if let (Some(obj), Some(id)) = (self.key(rec, "object"), self.int(rec, "objectID"))
+                {
+                    if let Some(a) = obj.attribute("id") {
+                        self.record_id.insert(a.to_string(), id);
+                    }
+                }
+            }
+        }
+        if let Some(props) = self.key(objects, "flattenedProperties") {
+            let keys = self
+                .key(props, "dict.sortedKeys")
+                .map(|k| self.items(k))
+                .unwrap_or_default();
+            let values = self
+                .key(props, "dict.values")
+                .map(|v| self.items(v))
+                .unwrap_or_default();
+            for (k, v) in keys.iter().zip(values.iter()) {
+                if let (Some(k), true) = (k.text(), v.has_tag_name("string")) {
+                    if let Some(id) = k.strip_suffix(".CustomClassName") {
+                        self.custom
+                            .insert(id.to_string(), v.text().unwrap_or("").to_string());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn custom_class(&self, o: Node) -> Option<String> {
+        let rid = self.record_id.get(o.attribute("id")?)?;
+        self.custom.get(&rid.to_string()).cloned()
+    }
+
+    /// The document-format id: the object table ID, or the placeholders'
+    /// own.
+    fn new_id(&self, o: Node) -> String {
+        if o.attribute("class") == Some("IBProxyObject") {
+            match self.string(o, "IBProxiedObjectIdentifier").as_deref() {
+                Some("IBFilesOwner") => return "-1".into(),
+                Some("IBFirstResponder") => return "-2".into(),
+                _ => {}
+            }
+        }
+        let id = o.attribute("id").unwrap_or("");
+        match self.record_id.get(id) {
+            Some(r) => format!("ib3-{r}"),
+            None => format!("ib3-{id}"),
+        }
+    }
+
+    fn read_connections(&mut self, data: Node<'a, 'i>) -> Result<()> {
+        let Some(records) = self
+            .key(data, "IBDocument.Objects")
+            .and_then(|o| self.key(o, "connectionRecords"))
+        else {
+            return Ok(());
+        };
+        for (n, rec) in self.items(records).into_iter().enumerate() {
+            let c = self
+                .key(rec, "connection")
+                .context("connection record without a connection")?;
+            let (Some(s), Some(d)) = (self.key(c, "source"), self.key(c, "destination")) else {
+                continue;
+            };
+            let label = self.string(c, "label").unwrap_or_default();
+            let id = format!("ib3-c{}", n + 1);
+            let xml = match c.attribute("class") {
+                Some("IBCocoaTouchOutletConnection") => format!(
+                    "<outlet property=\"{}\" destination=\"{}\" id=\"{id}\"/>",
+                    esc(&label),
+                    self.new_id(d)
+                ),
+                Some("IBCocoaTouchEventConnection") => {
+                    let t = self.int(c, "IBEventType").unwrap_or(7);
+                    let ev = event_name(t).ok_or_else(|| {
+                        unsupported(
+                            "legacy xib event type",
+                            format!("Interface Builder 3 event type {t}"),
+                        )
+                    })?;
+                    format!(
+                        "<action selector=\"{}\" destination=\"{}\" eventType=\"{ev}\" id=\"{id}\"/>",
+                        esc(&label),
+                        self.new_id(d)
+                    )
+                }
+                other => {
+                    return Err(unsupported(
+                        "legacy xib connection",
+                        format!("Interface Builder 3 connection {other:?}"),
+                    ))
+                }
+            };
+            self.connections.entry(node_id(s)).or_default().push(xml);
+        }
+        Ok(())
+    }
+
+    fn color(&self, c: Option<Node>, key: &str) -> Result<Option<String>> {
+        let Some(c) = c.filter(|c| !c.has_tag_name("nil")) else {
+            return Ok(None);
+        };
+        let components = |k: &str| -> Vec<f64> {
+            let raw = self
+                .key(c, k)
+                .and_then(|b| b.text())
+                .map(base64)
+                .unwrap_or_default();
+            let text: Vec<u8> = raw.into_iter().take_while(|&b| b != 0).collect();
+            numbers(&String::from_utf8_lossy(&text))
+        };
+        Ok(Some(match self.int(c, "NSColorSpace") {
+            Some(space @ (1 | 2)) => {
+                let p = components("NSRGB");
+                if p.len() < 3 {
+                    bail!("colour without three components");
+                }
+                format!(
+                    "<color key=\"{key}\" red=\"{}\" green=\"{}\" blue=\"{}\" alpha=\"{}\" colorSpace=\"{}\"/>",
+                    num(p[0]),
+                    num(p[1]),
+                    num(p[2]),
+                    num(p.get(3).copied().unwrap_or(1.0)),
+                    if space == 1 { "calibratedRGB" } else { "deviceRGB" }
+                )
+            }
+            Some(space @ (3 | 4)) => {
+                let p = components("NSWhite");
+                format!(
+                    "<color key=\"{key}\" white=\"{}\" alpha=\"{}\" colorSpace=\"{}\"/>",
+                    num(p.first().copied().unwrap_or(0.0)),
+                    num(p.get(1).copied().unwrap_or(1.0)),
+                    if space == 3 {
+                        "calibratedWhite"
+                    } else {
+                        "deviceWhite"
+                    }
+                )
+            }
+            Some(6) => {
+                // A catalog colour, with the colour it stands for.
+                if self.string(c, "NSColorName").as_deref() == Some("clearColor") {
+                    format!("<color key=\"{key}\" white=\"0.0\" alpha=\"0.0\" colorSpace=\"calibratedWhite\"/>")
+                } else {
+                    return self.color(self.key(c, "NSColor"), key);
+                }
+            }
+            other => {
+                return Err(unsupported(
+                    "legacy xib colour space",
+                    format!("Interface Builder 3 colour space {other:?}"),
+                ))
+            }
+        }))
+    }
+
+    fn font(&self, f: Option<Node>) -> Option<String> {
+        let f = f?;
+        let name = self.string(f, "NSName")?;
+        let size = num(self.float(f, "NSSize").unwrap_or(17.0));
+        let base = name.split('-').next().unwrap_or(&name);
+        let family = match base {
+            "TimesNewRomanPS" => "Times New Roman",
+            "CourierNewPS" => "Courier New",
+            "AmericanTypewriter" => "American Typewriter",
+            "MarkerFelt" => "Marker Felt",
+            "ArialMT" | "Arial" => "Arial",
+            "TrebuchetMS" => "Trebuchet MS",
+            other => other,
+        };
+        Some(format!(
+            "<fontDescription key=\"fontDescription\" name=\"{}\" family=\"{}\" pointSize=\"{size}\"/>",
+            esc(&name),
+            esc(family)
+        ))
+    }
+
+    fn frame(&self, o: Node) -> String {
+        let (x, y, w, h) = if let Some(f) = self.string(o, "NSFrame") {
+            let v = numbers(&f);
+            (
+                v.first().copied().unwrap_or(0.0),
+                v.get(1).copied().unwrap_or(0.0),
+                v.get(2).copied().unwrap_or(0.0),
+                v.get(3).copied().unwrap_or(0.0),
+            )
+        } else {
+            let v = numbers(&self.string(o, "NSFrameSize").unwrap_or_default());
+            (
+                0.0,
+                0.0,
+                v.first().copied().unwrap_or(0.0),
+                v.get(1).copied().unwrap_or(0.0),
+            )
+        };
+        format!(
+            "<rect key=\"frame\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/>",
+            num(x),
+            num(y),
+            num(w),
+            num(h)
+        )
+    }
+
+    fn traits(&self, o: Node) -> Result<String> {
+        let mut s = String::from("<textInputTraits key=\"textInputTraits\"");
+        if let Some(t) = self.key(o, "IBUITextInputTraits") {
+            let fields: [(&str, &str, &[&'static str]); 4] = [
+                (
+                    "IBUIAutocapitalizationType",
+                    "autocapitalizationType",
+                    &AUTOCAP,
+                ),
+                ("IBUIAutocorrectionType", "autocorrectionType", &AUTOCORRECT),
+                ("IBUIKeyboardType", "keyboardType", &KEYBOARD),
+                ("IBUIReturnKeyType", "returnKeyType", &RETURN_KEY),
+            ];
+            for (k, attr, table) in fields {
+                if let Some(v) = self.int(t, k) {
+                    write!(s, " {attr}=\"{}\"", pick(table, v, attr)?)?;
+                }
+            }
+            if self.bool(t, "IBUISecureTextEntry") == Some(true) {
+                s.push_str(" secureTextEntry=\"YES\"");
+            }
+        }
+        s.push_str("/>");
+        Ok(s)
+    }
+
+    fn view(&self, o: Node<'a, 'i>, out: &mut Vec<String>) -> Result<()> {
+        let cls = o.attribute("class").unwrap_or("");
+        let tag = match cls {
+            "IBUIView" => "view",
+            "IBUIImageView" => "imageView",
+            "IBUILabel" => "label",
+            "IBUISwitch" => "switch",
+            "IBUIButton" => "button",
+            "IBUITextField" => "textField",
+            "IBUITextView" => "textView",
+            "IBUIActivityIndicatorView" => "activityIndicatorView",
+            "IBUIProgressView" => "progressView",
+            "IBUIScrollView" => "scrollView",
+            other => {
+                return Err(unsupported(
+                    format!("legacy xib object {other}"),
+                    format!("Interface Builder 3 object {other}"),
+                ))
+            }
+        };
+        let flags = self.int(o, "NSvFlags").unwrap_or(0);
+        let mut a: Vec<(&str, String)> = Vec::new();
+        if let Some(c) = self.custom_class(o) {
+            a.push(("customClass", c));
+        }
+        let flag =
+            |a: &mut Vec<(&str, String)>, attr: &'static str, v: Option<bool>, when: bool| {
+                if v == Some(when) {
+                    a.push((attr, if when { "YES" } else { "NO" }.into()));
+                }
+            };
+        flag(&mut a, "opaque", self.bool(o, "IBUIOpaque"), false);
+        flag(
+            &mut a,
+            "clipsSubviews",
+            self.bool(o, "IBUIClipsSubviews"),
+            true,
+        );
+        flag(
+            &mut a,
+            "multipleTouchEnabled",
+            self.bool(o, "IBUIMultipleTouchEnabled"),
+            true,
+        );
+        flag(
+            &mut a,
+            "userInteractionEnabled",
+            self.bool(o, "IBUIUserInteractionEnabled"),
+            false,
+        );
+        if let Some(alpha) = self.float(o, "IBUIAlpha") {
+            a.push(("alpha", num(alpha)));
+        }
+        // NSvFlags: the autoresizing mask in its low six bits, bit 8 for
+        // autoresizesSubviews, and the sign bit for hidden.
+        if flags & 0x8000_0000 != 0 || flags < 0 {
+            a.push(("hidden", "YES".into()));
+        }
+        if flags & 0x100 == 0 {
+            a.push(("autoresizesSubviews", "NO".into()));
+        }
+        flag(
+            &mut a,
+            "clearsContextBeforeDrawing",
+            self.bool(o, "IBUIClearsContextBeforeDrawing"),
+            false,
+        );
+        a.push((
+            "contentMode",
+            pick(
+                &CONTENT_MODES,
+                self.int(o, "IBUIContentMode").unwrap_or(0),
+                "content mode",
+            )?
+            .into(),
+        ));
+        if let Some(t) = self.int(o, "IBUITag").filter(|&t| t != 0) {
+            a.push(("tag", t.to_string()));
+        }
+        if matches!(cls, "IBUISwitch" | "IBUIButton" | "IBUITextField") {
+            a.push((
+                "contentHorizontalAlignment",
+                pick(
+                    &H_ALIGN,
+                    self.int(o, "IBUIContentHorizontalAlignment").unwrap_or(0),
+                    "alignment",
+                )?
+                .into(),
+            ));
+            a.push((
+                "contentVerticalAlignment",
+                pick(
+                    &V_ALIGN,
+                    self.int(o, "IBUIContentVerticalAlignment").unwrap_or(0),
+                    "alignment",
+                )?
+                .into(),
+            ));
+            flag(&mut a, "enabled", self.bool(o, "IBUIEnabled"), false);
+        }
+        let mut body: Vec<String> = Vec::new();
+        let default_font = |size: u32| {
+            format!("<fontDescription key=\"fontDescription\" name=\"Helvetica\" family=\"Helvetica\" pointSize=\"{size}\"/>")
+        };
+        match cls {
+            "IBUIImageView" => {
+                if let Some(img) = self.key(o, "IBUIImage") {
+                    if let Some(name) = self.string(img, "NSResourceName") {
+                        a.push(("image", name));
+                    }
+                }
+            }
+            "IBUILabel" => {
+                a.push(("text", self.string(o, "IBUIText").unwrap_or_default()));
+                a.push((
+                    "textAlignment",
+                    pick(
+                        &ALIGN,
+                        self.int(o, "IBUITextAlignment").unwrap_or(0),
+                        "alignment",
+                    )?
+                    .into(),
+                ));
+                a.push((
+                    "lineBreakMode",
+                    pick(
+                        &LINE_BREAK,
+                        self.int(o, "IBUILineBreakMode").unwrap_or(4),
+                        "line break mode",
+                    )?
+                    .into(),
+                ));
+                a.push((
+                    "baselineAdjustment",
+                    pick(
+                        &BASELINE,
+                        self.int(o, "IBUIBaselineAdjustment").unwrap_or(0),
+                        "baseline adjustment",
+                    )?
+                    .into(),
+                ));
+                if let Some(n) = self.int(o, "IBUINumberOfLines") {
+                    a.push(("numberOfLines", n.to_string()));
+                }
+                let fit = self.bool(o, "IBUIAdjustsFontSizeToFit").unwrap_or(true);
+                a.push((
+                    "adjustsFontSizeToFit",
+                    if fit { "YES" } else { "NO" }.into(),
+                ));
+                a.push((
+                    "minimumFontSize",
+                    num(self.float(o, "IBUIMinimumFontSize").unwrap_or(10.0)),
+                ));
+                body.push(
+                    self.font(self.key(o, "IBUIFont"))
+                        .unwrap_or_else(|| default_font(17)),
+                );
+                body.push(
+                    self.color(self.key(o, "IBUITextColor"), "textColor")?
+                        .unwrap_or_else(|| "<nil key=\"textColor\"/>".into()),
+                );
+                body.push(
+                    self.color(self.key(o, "IBUIHighlightedColor"), "highlightedColor")?
+                        .unwrap_or_else(|| "<nil key=\"highlightedColor\"/>".into()),
+                );
+            }
+            "IBUISwitch" => {
+                let on = self.bool(o, "IBUIOn").unwrap_or(false);
+                a.push(("on", if on { "YES" } else { "NO" }.into()));
+            }
+            "IBUIButton" => {
+                a.push((
+                    "buttonType",
+                    pick(
+                        &BUTTON_TYPES,
+                        self.int(o, "IBUIButtonType").unwrap_or(0),
+                        "button type",
+                    )?
+                    .into(),
+                ));
+                if let Some(f) = self.font(self.key(o, "IBUIFont")) {
+                    body.push(f);
+                }
+                let mut state = String::from("<state key=\"normal\"");
+                if let Some(t) = self.string(o, "IBUINormalTitle").filter(|t| !t.is_empty()) {
+                    write!(state, " title=\"{}\"", esc(&t))?;
+                }
+                if let Some(name) = self
+                    .key(o, "IBUINormalImage")
+                    .and_then(|i| self.string(i, "NSResourceName"))
+                {
+                    write!(state, " image=\"{}\"", esc(&name))?;
+                }
+                match self.color(self.key(o, "IBUINormalTitleColor"), "titleColor")? {
+                    Some(c) => write!(state, ">{c}</state>")?,
+                    None => state.push_str("/>"),
+                }
+                body.push(state);
+                if let Some(t) = self
+                    .string(o, "IBUIHighlightedTitle")
+                    .filter(|t| !t.is_empty())
+                {
+                    body.push(format!(
+                        "<state key=\"highlighted\" title=\"{}\"/>",
+                        esc(&t)
+                    ));
+                }
+            }
+            "IBUITextField" => {
+                a.push(("text", self.string(o, "IBUIText").unwrap_or_default()));
+                if let Some(p) = self.string(o, "IBUIPlaceholder") {
+                    a.push(("placeholder", p));
+                }
+                a.push((
+                    "borderStyle",
+                    pick(
+                        &BORDER,
+                        self.int(o, "IBUIBorderStyle").unwrap_or(0),
+                        "border style",
+                    )?
+                    .into(),
+                ));
+                a.push((
+                    "textAlignment",
+                    pick(
+                        &ALIGN,
+                        self.int(o, "IBUITextAlignment").unwrap_or(0),
+                        "alignment",
+                    )?
+                    .into(),
+                ));
+                a.push((
+                    "minimumFontSize",
+                    num(self.float(o, "IBUIMinimumFontSize").unwrap_or(17.0)),
+                ));
+                a.push((
+                    "clearButtonMode",
+                    pick(
+                        &CLEAR_BUTTON,
+                        self.int(o, "IBUIClearButtonMode").unwrap_or(0),
+                        "clear button mode",
+                    )?
+                    .into(),
+                ));
+                body.push(
+                    self.font(self.key(o, "IBUIFont"))
+                        .unwrap_or_else(|| default_font(12)),
+                );
+                body.push(
+                    self.color(self.key(o, "IBUITextColor"), "textColor")?
+                        .unwrap_or_else(|| "<nil key=\"textColor\"/>".into()),
+                );
+                body.push(self.traits(o)?);
+            }
+            "IBUITextView" => {
+                a.push(("text", self.string(o, "IBUIText").unwrap_or_default()));
+                flag(&mut a, "editable", self.bool(o, "IBUIEditable"), false);
+                a.push((
+                    "textAlignment",
+                    pick(
+                        &ALIGN,
+                        self.int(o, "IBUITextAlignment").unwrap_or(0),
+                        "alignment",
+                    )?
+                    .into(),
+                ));
+                body.push(
+                    self.font(self.key(o, "IBUIFont"))
+                        .unwrap_or_else(|| default_font(12)),
+                );
+                body.push(
+                    self.color(self.key(o, "IBUITextColor"), "textColor")?
+                        .unwrap_or_else(|| "<nil key=\"textColor\"/>".into()),
+                );
+                body.push(self.traits(o)?);
+            }
+            "IBUIActivityIndicatorView" => {
+                a.push((
+                    "style",
+                    pick(
+                        &ACTIVITY,
+                        self.int(o, "IBUIActivityIndicatorViewStyle").unwrap_or(0),
+                        "style",
+                    )?
+                    .into(),
+                ));
+                flag(&mut a, "animating", self.bool(o, "IBUIAnimating"), true);
+                // Today's xibs write hidesWhenStopped only when it is on,
+                // which was IB 3's default.
+                if self.bool(o, "IBUIHidesWhenStopped") != Some(false) {
+                    a.push(("hidesWhenStopped", "YES".into()));
+                }
+            }
+            "IBUIProgressView" => {
+                if self.int(o, "IBUIProgressViewStyle").unwrap_or(0) != 0 {
+                    a.push(("progressViewStyle", "bar".into()));
+                }
+                a.push((
+                    "progress",
+                    num(self.float(o, "IBUIProgress").unwrap_or(0.5)),
+                ));
+            }
+            _ => {}
+        }
+        a.push(("id", self.new_id(o)));
+
+        let mut head = format!("<{tag}");
+        for (k, v) in &a {
+            write!(head, " {k}=\"{}\"", esc(v))?;
+        }
+        head.push('>');
+        out.push(head);
+        out.push(self.frame(o));
+        let mask = [
+            (1, "flexibleMinX"),
+            (2, "widthSizable"),
+            (4, "flexibleMaxX"),
+            (8, "flexibleMinY"),
+            (16, "heightSizable"),
+            (32, "flexibleMaxY"),
+        ];
+        let mut m = String::from("<autoresizingMask key=\"autoresizingMask\"");
+        for (bit, name) in mask {
+            if flags & bit != 0 {
+                write!(m, " {name}=\"YES\"")?;
+            }
+        }
+        m.push_str("/>");
+        out.push(m);
+        if let Some(subs) = self.key(o, "NSSubviews") {
+            out.push("<subviews>".into());
+            for s in self.items(subs) {
+                self.view(s, out)?;
+            }
+            out.push("</subviews>".into());
+        }
+        if let Some(bg) = self.color(self.key(o, "IBUIBackgroundColor"), "backgroundColor")? {
+            out.push(bg);
+        }
+        out.extend(body);
+        if let Some(conns) = self.connections.get(&node_id(o)) {
+            out.push("<connections>".into());
+            out.extend(conns.iter().cloned());
+            out.push("</connections>".into());
+        }
+        out.push(format!("</{tag}>"));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XIB: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<archive type="com.apple.InterfaceBuilder3.CocoaTouch.XIB" version="7.03">
+	<data>
+		<object class="NSMutableArray" key="IBDocument.RootObjects" id="1000">
+			<bool key="EncodedWithXMLCoder">YES</bool>
+			<object class="IBProxyObject" id="372490531">
+				<string key="IBProxiedObjectIdentifier">IBFilesOwner</string>
+			</object>
+			<object class="IBProxyObject" id="843779117">
+				<string key="IBProxiedObjectIdentifier">IBFirstResponder</string>
+			</object>
+			<object class="IBUIView" id="440620744">
+				<int key="NSvFlags">292</int>
+				<object class="NSMutableArray" key="NSSubviews">
+					<bool key="EncodedWithXMLCoder">YES</bool>
+					<object class="IBUILabel" id="183675439">
+						<int key="NSvFlags">292</int>
+						<string key="NSFrame">{{8, 20}, {304, 21}}</string>
+						<bool key="IBUIOpaque">NO</bool>
+						<int key="IBUITag">101</int>
+						<string key="IBUIText">Time</string>
+						<object class="NSFont" key="IBUIFont">
+							<string key="NSName">Georgia-Bold</string>
+							<double key="NSSize">2.800000e+01</double>
+						</object>
+						<object class="NSColor" key="IBUITextColor">
+							<int key="NSColorSpace">1</int>
+							<bytes key="NSRGB">MCAwIDAAA</bytes>
+						</object>
+						<nil key="IBUIHighlightedColor"/>
+						<int key="IBUITextAlignment">1</int>
+					</object>
+					<object class="IBUISwitch" id="284198085">
+						<int key="NSvFlags">-2147483356</int>
+						<string key="NSFrame">{{113, 152}, {94, 27}}</string>
+						<bool key="IBUIOn">YES</bool>
+					</object>
+				</object>
+				<string key="NSFrameSize">{320, 416}</string>
+				<object class="NSColor" key="IBUIBackgroundColor">
+					<int key="NSColorSpace">3</int>
+					<bytes key="NSWhite">MQA</bytes>
+				</object>
+			</object>
+		</object>
+		<object class="IBObjectContainer" key="IBDocument.Objects">
+			<object class="NSMutableArray" key="connectionRecords">
+				<bool key="EncodedWithXMLCoder">YES</bool>
+				<object class="IBConnectionRecord">
+					<object class="IBCocoaTouchOutletConnection" key="connection">
+						<string key="label">view</string>
+						<reference key="source" ref="372490531"/>
+						<reference key="destination" ref="440620744"/>
+					</object>
+				</object>
+				<object class="IBConnectionRecord">
+					<object class="IBCocoaTouchEventConnection" key="connection">
+						<string key="label">flip:</string>
+						<reference key="source" ref="284198085"/>
+						<reference key="destination" ref="372490531"/>
+						<int key="IBEventType">13</int>
+					</object>
+				</object>
+			</object>
+			<object class="IBMutableOrderedSet" key="objectRecords">
+				<object class="NSArray" key="orderedObjects">
+					<bool key="EncodedWithXMLCoder">YES</bool>
+					<object class="IBObjectRecord">
+						<int key="objectID">-1</int>
+						<reference key="object" ref="372490531"/>
+					</object>
+					<object class="IBObjectRecord">
+						<int key="objectID">32</int>
+						<reference key="object" ref="440620744"/>
+					</object>
+					<object class="IBObjectRecord">
+						<int key="objectID">35</int>
+						<reference key="object" ref="183675439"/>
+					</object>
+					<object class="IBObjectRecord">
+						<int key="objectID">36</int>
+						<reference key="object" ref="284198085"/>
+					</object>
+				</object>
+			</object>
+			<object class="NSMutableDictionary" key="flattenedProperties">
+				<bool key="EncodedWithXMLCoder">YES</bool>
+				<object class="NSMutableArray" key="dict.sortedKeys">
+					<bool key="EncodedWithXMLCoder">YES</bool>
+					<string>-1.CustomClassName</string>
+				</object>
+				<object class="NSMutableArray" key="dict.values">
+					<bool key="EncodedWithXMLCoder">YES</bool>
+					<string>TestBedViewController</string>
+				</object>
+			</object>
+		</object>
+	</data>
+</archive>
+"#;
+
+    #[test]
+    fn translates_views_and_connections() {
+        assert!(is_legacy(XIB));
+        let doc = to_document(XIB).unwrap();
+        assert!(
+            doc.contains("customClass=\"TestBedViewController\""),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<outlet property=\"view\" destination=\"ib3-32\""),
+            "{doc}"
+        );
+        assert!(
+            doc.contains(
+                "<action selector=\"flip:\" destination=\"-1\" eventType=\"valueChanged\""
+            ),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("<rect key=\"frame\" x=\"8\" y=\"20\" width=\"304\" height=\"21\"/>"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("name=\"Georgia-Bold\" family=\"Georgia\" pointSize=\"28\""),
+            "{doc}"
+        );
+        assert!(doc.contains("<color key=\"textColor\" red=\"0\" green=\"0\" blue=\"0\" alpha=\"1\" colorSpace=\"calibratedRGB\"/>"), "{doc}");
+        assert!(doc.contains("<color key=\"backgroundColor\" white=\"1\" alpha=\"1\" colorSpace=\"calibratedWhite\"/>"), "{doc}");
+        assert!(doc.contains("<switch hidden=\"YES\""), "{doc}");
+        assert!(doc.contains("tag=\"101\""), "{doc}");
+        // The translation is a document banane compiles.
+        crate::ibtool::compile_xib(&doc, "App").unwrap();
+    }
+
+    #[test]
+    fn base64_without_padding() {
+        assert_eq!(base64("MCAwIDAAA"), b"0 0 0\0");
+        assert_eq!(base64("MQA"), b"1\0");
+    }
+}

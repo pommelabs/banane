@@ -110,10 +110,12 @@ jobs:
             if python3 -c "import json,sys; sys.exit('godot' not in json.load(open('$app/app.json')).get('requires', []))"; then
               echo "SKIP: $(basename "$app") requires Godot"; continue
             fi
-            name=$(python3 -c "import json; print(json.load(open('$app/app.json'))['scheme'])")
-            (cd "$app" && xcodebuild -scheme "$name" -destination 'generic/platform=iOS Simulator' \
+            # Keyed by the app's folder: the cookbook-* apps share a scheme.
+            name=$(basename "$app")
+            scheme=$(python3 -c "import json; print(json.load(open('$app/app.json'))['scheme'])")
+            (cd "$app" && xcodebuild -scheme "$scheme" -destination 'generic/platform=iOS Simulator' \
               -configuration Debug -derivedDataPath "$RUNNER_TEMP/sim-dd/$name" build)
-            (cd "$RUNNER_TEMP/sim-dd/$name/Build/Products/Debug-iphonesimulator" && zip -qry "$RUNNER_TEMP/sim/$name-simulator.zip" "$name.app")
+            (cd "$RUNNER_TEMP/sim-dd/$name/Build/Products/Debug-iphonesimulator" && zip -qry "$RUNNER_TEMP/sim/$name-simulator.zip" "$scheme.app")
           done
       - uses: actions/upload-artifact@v4
         if: always()
@@ -128,7 +130,8 @@ jobs:
   # Builds hello-objc for 32-bit and 64-bit iPhones (ARCHS = "armv7 arm64",
   # iOS 10) and for the first iPhones (armv6, iOS 3.1 and 4.2), linking
   # 32-bit ARM with ld64 from cctools-port (cached), and checks each
-  # binary's slices, minimum iOS version and entry point.
+  # binary's slices, minimum iOS version and entry point. Then every
+  # variant of the conformance apps that need no Swift Build.
   armv7:
     runs-on: ubuntu-24.04
     steps:
@@ -191,6 +194,23 @@ jobs:
           xcodebuild -project HelloObjC.xcodeproj -sdk iphoneos -configuration Release -arch armv6 \
             IPHONEOS_DEPLOYMENT_TARGET=3.1 CODE_SIGNING_ALLOWED=NO build
           "$GITHUB_WORKSPACE/scripts/check-armv7.sh" build/Release-iphoneos/HelloObjC.app/HelloObjC armv6 3.1
+      # Every variant of the conformance apps banane's built-in steps build
+      # (the cookbook-* apps' armv6 and armv7 builds for iPhone OS 3.1);
+      # the swift-build jobs build the others' variants.
+      - name: Build conformance app variants
+        run: |
+          export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
+          status=0
+          for app in conformance/apps/*/; do
+            if python3 -c "import json,sys; sys.exit(not set(json.load(open('$app/app.json')).get('requires', [])) & {'swift-build', 'flutter', 'godot'})"; then
+              continue
+            fi
+            for v in $(python3 -c "import json; print(' '.join(v['name'] for v in json.load(open('$app/app.json')).get('variants', [])))"); do
+              CHECK_APP_VARIANT=$v conformance/scripts/check-app.sh "$app" "$RUNNER_TEMP/out/$(basename "$app")-$v" || status=1
+            done
+          done
+          if [ -s "$BANANE_GAPS_FILE" ]; then cat "$BANANE_GAPS_FILE"; fi
+          exit $status
 
   # The conformance apps that need Swift Build (CocoaPods workspaces,
   # Swift packages, upstream apps), one job each, with every variant an app
