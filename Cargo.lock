@@ -2068,6 +2068,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "msl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "sha2",
+]
+
+[[package]]
 name = "nib-archive"
 version = "0.1.0"
 dependencies = [

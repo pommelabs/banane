@@ -1,0 +1,278 @@
+//! `.metallib` files, and the per-function modules banane keeps in `.air`.
+//!
+//! A metallib is a header, a function list, per-function public and
+//! private metadata, and one bitcode module per function. The layout
+//! follows what Apple's `metallib` writes for an iOS 14 / AIR 2.3 library
+//! (see `docs/formats/metallib.md`):
+//!
+//! ```text
+//! header (88 bytes)  "MTLB", u16 platform 1, u16 version 2.5, u8 type 0,
+//!                    u8 os 0, u16 os version 0.0, u64 file size, then
+//!                    (u64 offset, u64 size) of the function list, public
+//!                    metadata, private metadata and bitcode
+//! function list      u32 count, then per function: u32 size (counting
+//!                    itself) and tags NAME, TYPE, HASH, MDSZ, OFFT, VERS,
+//!                    ENDT; then an empty extended header ("ENDT")
+//! public metadata    per function: u32 size, tags (VATT, VATY), ENDT
+//! private metadata   per function: u32 size, ENDT
+//! bitcode            each function's module, padded to 4 bytes
+//! ```
+//!
+//! Each tag is a four-character code and a u16 payload size.
+
+use crate::air::EntryInfo;
+use crate::front::Stage;
+use anyhow::{anyhow, bail, Result};
+use sha2::{Digest, Sha256};
+
+/// Marks the per-function modules banane appends to its `.air` files,
+/// after the bitcode the wrapper header covers (LLVM tools ignore it).
+const TRAILER: &[u8; 8] = b"BNNMSL01";
+
+pub struct Function {
+    pub info: EntryInfo,
+    /// A bitcode module (with its wrapper header) holding only this
+    /// function.
+    pub module: Vec<u8>,
+}
+
+fn pad4(v: &mut Vec<u8>) {
+    while v.len() % 4 != 0 {
+        v.push(0);
+    }
+}
+
+fn put_str(v: &mut Vec<u8>, s: &str) {
+    v.extend_from_slice(&(s.len() as u16).to_le_bytes());
+    v.extend_from_slice(s.as_bytes());
+}
+
+fn stage_code(s: Stage) -> u8 {
+    match s {
+        Stage::Vertex => 0,
+        Stage::Fragment => 1,
+        Stage::Kernel => 2,
+    }
+}
+
+fn stage_from(c: u8) -> Result<Stage> {
+    Ok(match c {
+        0 => Stage::Vertex,
+        1 => Stage::Fragment,
+        2 => Stage::Kernel,
+        _ => bail!("unknown function type {c}"),
+    })
+}
+
+/// The `.air` file: the whole module, then banane's trailer with each
+/// function's own module.
+pub fn air_file(bitcode: &[u8], functions: &[Function]) -> Vec<u8> {
+    let mut out = bitcode.to_vec();
+    pad4(&mut out);
+    out.extend_from_slice(TRAILER);
+    out.extend_from_slice(&(functions.len() as u32).to_le_bytes());
+    for f in functions {
+        put_str(&mut out, &f.info.name);
+        out.push(stage_code(f.info.stage));
+        out.extend_from_slice(&(f.info.vertex_attributes.len() as u16).to_le_bytes());
+        for (name, loc, ty) in &f.info.vertex_attributes {
+            put_str(&mut out, name);
+            out.extend_from_slice(&loc.to_le_bytes());
+            put_str(&mut out, ty);
+        }
+        out.extend_from_slice(&(f.module.len() as u32).to_le_bytes());
+        out.extend_from_slice(&f.module);
+    }
+    out
+}
+
+struct Reader<'a> {
+    d: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let s = self.d.get(self.at..self.at + n).ok_or_else(|| anyhow!("truncated .air file"))?;
+        self.at += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into()?))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into()?))
+    }
+    fn str(&mut self) -> Result<String> {
+        let n = self.u16()? as usize;
+        Ok(String::from_utf8(self.take(n)?.to_vec())?)
+    }
+}
+
+/// The functions of a `.air` file banane's `metal` wrote.
+pub fn read_air(d: &[u8]) -> Result<Vec<Function>> {
+    if d.len() < 20 || d[..4] != [0xde, 0xc0, 0x17, 0x0b] {
+        bail!("not an AIR file (no bitcode wrapper header)");
+    }
+    let off = u32::from_le_bytes(d[8..12].try_into()?) as usize;
+    let size = u32::from_le_bytes(d[12..16].try_into()?) as usize;
+    let mut at = off + size;
+    at = (at + 3) & !3;
+    if d.get(at..at + 8) != Some(&TRAILER[..]) {
+        bail!("this AIR file wasn't made by banane's metal compiler, which metallib needs (it keeps each function's module)");
+    }
+    let mut r = Reader { d, at: at + 8 };
+    let n = r.u32()?;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let name = r.str()?;
+        let stage = stage_from(r.u8()?)?;
+        let na = r.u16()?;
+        let mut vertex_attributes = Vec::new();
+        for _ in 0..na {
+            let an = r.str()?;
+            let loc = r.u32()?;
+            let ty = r.str()?;
+            vertex_attributes.push((an, loc, ty));
+        }
+        let len = r.u32()? as usize;
+        let module = r.take(len)?.to_vec();
+        out.push(Function { info: EntryInfo { name, stage, vertex_attributes }, module });
+    }
+    Ok(out)
+}
+
+/// `MTLDataType` of a vertex attribute's type, as Apple documents the
+/// enumeration.
+fn data_type(ty: &str) -> Result<u8> {
+    let (base, n) = match ty.find(|c: char| c.is_ascii_digit()) {
+        Some(i) => (&ty[..i], ty[i..].parse::<u8>().unwrap_or(1)),
+        None => (ty, 1),
+    };
+    if !(1..=4).contains(&n) {
+        bail!("vertex attribute type {ty} isn't supported");
+    }
+    let first = match base {
+        "float" => 3,
+        "half" => 16,
+        "int" => 29,
+        "uint" => 33,
+        "short" => 37,
+        "ushort" => 41,
+        "char" => 45,
+        "uchar" => 49,
+        "bool" => 53,
+        _ => bail!("vertex attribute type {ty} isn't supported"),
+    };
+    Ok(first + n - 1)
+}
+
+fn tag(v: &mut Vec<u8>, name: &[u8; 4], payload: &[u8]) {
+    v.extend_from_slice(name);
+    v.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    v.extend_from_slice(payload);
+}
+
+/// Writes a metallib holding `functions`, whose modules are AIR
+/// `air.0`.`air.1` for Metal language `lang.0`.`lang.1`.
+pub fn write(functions: &[Function], air: (u16, u16), lang: (u16, u16)) -> Result<Vec<u8>> {
+    let mut list = Vec::new();
+    let mut public = Vec::new();
+    let mut private = Vec::new();
+    let mut bitcode = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    for f in functions {
+        if !names.insert(f.info.name.clone()) {
+            bail!("two functions are named {}", f.info.name);
+        }
+        let mut module = f.module.clone();
+        let hash = Sha256::digest(&module);
+        pad4(&mut module);
+
+        let mut e = Vec::new();
+        let mut name = f.info.name.as_bytes().to_vec();
+        name.push(0);
+        tag(&mut e, b"NAME", &name);
+        tag(&mut e, b"TYPE", &[stage_code(f.info.stage)]);
+        tag(&mut e, b"HASH", &hash);
+        tag(&mut e, b"MDSZ", &(module.len() as u64).to_le_bytes());
+        let mut offt = Vec::new();
+        offt.extend_from_slice(&(public.len() as u64).to_le_bytes());
+        offt.extend_from_slice(&(private.len() as u64).to_le_bytes());
+        offt.extend_from_slice(&(bitcode.len() as u64).to_le_bytes());
+        tag(&mut e, b"OFFT", &offt);
+        let mut vers = Vec::new();
+        for x in [air.0, air.1, lang.0, lang.1] {
+            vers.extend_from_slice(&x.to_le_bytes());
+        }
+        tag(&mut e, b"VERS", &vers);
+        e.extend_from_slice(b"ENDT");
+        list.extend_from_slice(&(e.len() as u32 + 4).to_le_bytes());
+        list.extend_from_slice(&e);
+
+        let mut p = Vec::new();
+        let attrs = &f.info.vertex_attributes;
+        if !attrs.is_empty() {
+            let mut vatt = (attrs.len() as u16).to_le_bytes().to_vec();
+            let mut vaty = (attrs.len() as u16).to_le_bytes().to_vec();
+            for (n, loc, ty) in attrs {
+                vatt.extend_from_slice(n.as_bytes());
+                vatt.push(0);
+                // Attribute index in the low byte; bit 15 marks it active.
+                let bits: u16 = (*loc as u16 & 0xff) | 0x8000;
+                vatt.extend_from_slice(&bits.to_le_bytes());
+                vaty.push(data_type(ty)?);
+            }
+            tag(&mut p, b"VATT", &vatt);
+            tag(&mut p, b"VATY", &vaty);
+        }
+        p.extend_from_slice(b"ENDT");
+        public.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        public.extend_from_slice(&p);
+        private.extend_from_slice(&4u32.to_le_bytes());
+        private.extend_from_slice(b"ENDT");
+        bitcode.extend_from_slice(&module);
+    }
+
+    const HEADER: u64 = 88;
+    let list_off = HEADER;
+    let list_size = list.len() as u64;
+    let public_off = list_off + 4 + list_size + 4;
+    let private_off = public_off + public.len() as u64;
+    let bitcode_off = private_off + private.len() as u64;
+    let file_size = bitcode_off + bitcode.len() as u64;
+
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(b"MTLB");
+    out.extend_from_slice(&1u16.to_le_bytes()); // platform
+    out.extend_from_slice(&2u16.to_le_bytes()); // file format 2.5
+    out.extend_from_slice(&5u16.to_le_bytes());
+    out.push(0); // executable
+    out.push(0); // OS: unspecified
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    for x in [
+        file_size,
+        list_off,
+        list_size,
+        public_off,
+        public.len() as u64,
+        private_off,
+        private.len() as u64,
+        bitcode_off,
+        bitcode.len() as u64,
+    ] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.extend_from_slice(&(functions.len() as u32).to_le_bytes());
+    out.extend_from_slice(&list);
+    out.extend_from_slice(b"ENDT");
+    out.extend_from_slice(&public);
+    out.extend_from_slice(&private);
+    out.extend_from_slice(&bitcode);
+    debug_assert_eq!(out.len() as u64, file_size);
+    Ok(out)
+}

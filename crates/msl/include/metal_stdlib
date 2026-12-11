@@ -1,0 +1,646 @@
+// banane's Metal standard library: the types and functions of the Metal
+// Shading Language, written from Apple's public Metal Shading Language
+// Specification, for compiling Metal source with clang.
+//
+// It is compiled as ordinary C++17. banane's front end has already
+// rewritten what C++ lacks: address-space qualifiers are erased (and
+// recovered from the entry points after compilation), `[[attributes]]` are
+// read and removed, and vector constructors such as `float4(xy, 0, 1)`
+// become calls to __metal::make<float4>(...). Functions call AIR
+// intrinsics by name (`air.fast_sqrt.f32`), as Apple's compiler does.
+#ifndef __BANANE_METAL_STDLIB
+#define __BANANE_METAL_STDLIB
+
+#define __METAL_INLINE __attribute__((always_inline, nodebug)) inline
+#define __AIR(n) __asm__(n)
+
+typedef unsigned char uchar;
+typedef unsigned short ushort;
+typedef unsigned int uint;
+typedef unsigned long ulong;
+typedef _Float16 half;
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+
+#define __METAL_VEC(T)                                                         \
+  typedef T T##2 __attribute__((ext_vector_type(2)));                          \
+  typedef T T##3 __attribute__((ext_vector_type(3)));                          \
+  typedef T T##4 __attribute__((ext_vector_type(4)));
+__METAL_VEC(bool)
+__METAL_VEC(char)
+__METAL_VEC(uchar)
+__METAL_VEC(short)
+__METAL_VEC(ushort)
+__METAL_VEC(int)
+__METAL_VEC(uint)
+__METAL_VEC(long)
+__METAL_VEC(ulong)
+__METAL_VEC(half)
+__METAL_VEC(float)
+#undef __METAL_VEC
+
+// Packed vectors: no padding, element alignment.
+#define __METAL_PACKED(T)                                                      \
+  typedef T packed_##T##2 __attribute__((ext_vector_type(2), aligned(sizeof(T)))); \
+  typedef T packed_##T##4 __attribute__((ext_vector_type(4), aligned(sizeof(T)))); \
+  struct packed_##T##3 {                                                       \
+    T x, y, z;                                                                 \
+    __METAL_INLINE packed_##T##3() = default;                                  \
+    __METAL_INLINE packed_##T##3(T##3 v) : x(v.x), y(v.y), z(v.z) {}           \
+    __METAL_INLINE operator T##3() const { return (T##3){x, y, z}; }           \
+    __METAL_INLINE T &operator[](int i) { return (&x)[i]; }                    \
+    __METAL_INLINE T operator[](int i) const { return (&x)[i]; }               \
+  };
+__METAL_PACKED(char)
+__METAL_PACKED(uchar)
+__METAL_PACKED(short)
+__METAL_PACKED(ushort)
+__METAL_PACKED(int)
+__METAL_PACKED(uint)
+__METAL_PACKED(half)
+__METAL_PACKED(float)
+#undef __METAL_PACKED
+
+namespace metal {
+template <typename T, int N> using vec = T __attribute__((ext_vector_type(N)));
+}
+
+namespace __metal {
+template <class T> struct vi {
+  using elem = T;
+  static constexpr int n = 1;
+  static constexpr bool vec = false;
+};
+template <class E, int N> struct vi<E __attribute__((ext_vector_type(N)))> {
+  using elem = E;
+  static constexpr int n = N;
+  static constexpr bool vec = true;
+};
+template <class V, class A> __METAL_INLINE void put(V &r, int &i, A a) {
+  using E = typename vi<V>::elem;
+  if constexpr (vi<A>::vec) {
+#pragma unroll
+    for (int k = 0; k < vi<A>::n; ++k)
+      r[i++] = (E)a[k];
+  } else {
+    r[i++] = (E)a;
+  }
+}
+// float4(x), float4(xy, z, w), float2(uint2), ...
+template <class V, class A> __METAL_INLINE V make1(A a) {
+  using E = typename vi<V>::elem;
+  if constexpr (!vi<A>::vec)
+    return (V)(E)a;
+  else if constexpr (vi<A>::n == vi<V>::n)
+    return __builtin_convertvector(a, V);
+  else {
+    V r;
+    int i = 0;
+    put(r, i, a);
+    return r;
+  }
+}
+template <class V, class... A> __METAL_INLINE V make(A... a) {
+  using E = typename vi<V>::elem;
+  if constexpr (sizeof...(A) == 0) {
+    return (V)(E)0;
+  } else if constexpr (sizeof...(A) == 1) {
+    return make1<V>(a...);
+  } else {
+    V r;
+    int i = 0;
+    (put(r, i, a), ...);
+    return r;
+  }
+}
+template <class T> struct remove_cv { using type = T; };
+template <class T> struct remove_cv<const T> { using type = T; };
+template <class T> struct remove_cv<volatile T> { using type = T; };
+template <class T> struct remove_cv<const volatile T> { using type = T; };
+template <class A, class B> struct same { static constexpr bool value = false; };
+template <class A> struct same<A, A> { static constexpr bool value = true; };
+template <class T> constexpr bool is_float = same<typename vi<T>::elem, float>::value;
+template <class T> constexpr bool is_half = same<typename vi<T>::elem, half>::value;
+template <class T> constexpr bool is_fp = is_float<T> || is_half<T>;
+template <class T> using elem = typename vi<T>::elem;
+template <class T> constexpr int lanes = vi<T>::n;
+} // namespace __metal
+
+namespace metal {
+using ::size_t;
+using ::ptrdiff_t;
+
+// Matrices: C columns of R-element vectors, column-major, as in Metal.
+template <typename T, int C, int R> struct matrix {
+  vec<T, R> columns[C];
+  __METAL_INLINE matrix() = default;
+  // Diagonal: float4x4(1.0)
+  __METAL_INLINE explicit matrix(T d) {
+    for (int c = 0; c < C; ++c) {
+      columns[c] = (vec<T, R>)(T)0;
+      if (c < R)
+        columns[c][c] = d;
+    }
+  }
+  template <class... Cols, class = decltype(((vec<T, R>)(Cols{}), ...))>
+  __METAL_INLINE matrix(vec<T, R> c0, Cols... cs) : columns{c0, cs...} {
+    static_assert(sizeof...(Cols) + 1 == C, "wrong number of matrix columns");
+  }
+  template <typename U>
+  __METAL_INLINE explicit matrix(const matrix<U, C, R> &m) {
+    for (int c = 0; c < C; ++c)
+      columns[c] = __builtin_convertvector(m.columns[c], vec<T, R>);
+  }
+  __METAL_INLINE vec<T, R> &operator[](int c) { return columns[c]; }
+  __METAL_INLINE const vec<T, R> &operator[](int c) const { return columns[c]; }
+};
+
+#define __METAL_MAT(T)                                                         \
+  typedef matrix<T, 2, 2> T##2x2;                                              \
+  typedef matrix<T, 2, 3> T##2x3;                                              \
+  typedef matrix<T, 2, 4> T##2x4;                                              \
+  typedef matrix<T, 3, 2> T##3x2;                                              \
+  typedef matrix<T, 3, 3> T##3x3;                                              \
+  typedef matrix<T, 3, 4> T##3x4;                                              \
+  typedef matrix<T, 4, 2> T##4x2;                                              \
+  typedef matrix<T, 4, 3> T##4x3;                                              \
+  typedef matrix<T, 4, 4> T##4x4;
+__METAL_MAT(float)
+__METAL_MAT(half)
+#undef __METAL_MAT
+
+template <typename T, int C, int R>
+__METAL_INLINE vec<T, R> operator*(const matrix<T, C, R> &m, vec<T, C> v) {
+  vec<T, R> r = m.columns[0] * v[0];
+  for (int c = 1; c < C; ++c)
+    r += m.columns[c] * v[c];
+  return r;
+}
+template <typename T, int C, int R>
+__METAL_INLINE vec<T, C> operator*(vec<T, R> v, const matrix<T, C, R> &m) {
+  vec<T, C> r;
+  for (int c = 0; c < C; ++c) {
+    vec<T, R> p = m.columns[c] * v;
+    T s = p[0];
+    for (int k = 1; k < R; ++k)
+      s += p[k];
+    r[c] = s;
+  }
+  return r;
+}
+template <typename T, int K, int C, int R>
+__METAL_INLINE matrix<T, C, R> operator*(const matrix<T, K, R> &a, const matrix<T, C, K> &b) {
+  matrix<T, C, R> r;
+  for (int c = 0; c < C; ++c)
+    r.columns[c] = a * b.columns[c];
+  return r;
+}
+template <typename T, int C, int R>
+__METAL_INLINE matrix<T, C, R> operator*(const matrix<T, C, R> &a, T s) {
+  matrix<T, C, R> r;
+  for (int c = 0; c < C; ++c)
+    r.columns[c] = a.columns[c] * s;
+  return r;
+}
+template <typename T, int C, int R>
+__METAL_INLINE matrix<T, C, R> operator*(T s, const matrix<T, C, R> &a) {
+  return a * s;
+}
+template <typename T, int C, int R>
+__METAL_INLINE matrix<T, C, R> operator+(const matrix<T, C, R> &a, const matrix<T, C, R> &b) {
+  matrix<T, C, R> r;
+  for (int c = 0; c < C; ++c)
+    r.columns[c] = a.columns[c] + b.columns[c];
+  return r;
+}
+template <typename T, int C, int R>
+__METAL_INLINE matrix<T, C, R> operator-(const matrix<T, C, R> &a, const matrix<T, C, R> &b) {
+  matrix<T, C, R> r;
+  for (int c = 0; c < C; ++c)
+    r.columns[c] = a.columns[c] - b.columns[c];
+  return r;
+}
+template <typename T, int C, int R>
+__METAL_INLINE matrix<T, C, R> &operator*=(matrix<T, C, R> &a, const matrix<T, C, C> &b) {
+  a = a * b;
+  return a;
+}
+template <typename T, int C, int R>
+__METAL_INLINE matrix<T, R, C> transpose(const matrix<T, C, R> &m) {
+  matrix<T, R, C> r;
+  for (int c = 0; c < C; ++c)
+    for (int k = 0; k < R; ++k)
+      r.columns[k][c] = m.columns[c][k];
+  return r;
+}
+template <typename T> __METAL_INLINE T determinant(const matrix<T, 2, 2> &m) {
+  return m[0][0] * m[1][1] - m[1][0] * m[0][1];
+}
+template <typename T> __METAL_INLINE T determinant(const matrix<T, 3, 3> &m) {
+  return m[0][0] * (m[1][1] * m[2][2] - m[2][1] * m[1][2]) -
+         m[1][0] * (m[0][1] * m[2][2] - m[2][1] * m[0][2]) +
+         m[2][0] * (m[0][1] * m[1][2] - m[1][1] * m[0][2]);
+}
+
+// --- AIR intrinsics -------------------------------------------------------
+
+#define __AIR_SUFFIXES(X, NAME, PF, PH)                                        \
+  X(NAME, float, f32, PF) X(NAME, float2, v2f32, PF)                           \
+  X(NAME, float3, v3f32, PF) X(NAME, float4, v4f32, PF)                        \
+  X(NAME, half, f16, PH) X(NAME, half2, v2f16, PH) X(NAME, half3, v3f16, PH)   \
+  X(NAME, half4, v4f16, PH)
+
+#define __AIR_F1(NAME, T, SUF, P)                                              \
+  extern "C" T __air_##NAME##_##SUF(T) __AIR("air." P #NAME "." #SUF);         \
+  __METAL_INLINE T NAME(T x) { return __air_##NAME##_##SUF(x); }
+#define __AIR_F2(NAME, T, SUF, P)                                              \
+  extern "C" T __air_##NAME##_##SUF(T, T) __AIR("air." P #NAME "." #SUF);      \
+  __METAL_INLINE T NAME(T x, T y) { return __air_##NAME##_##SUF(x, y); }
+#define __AIR_F3(NAME, T, SUF, P)                                              \
+  extern "C" T __air_##NAME##_##SUF(T, T, T) __AIR("air." P #NAME "." #SUF);   \
+  __METAL_INLINE T NAME(T x, T y, T z) { return __air_##NAME##_##SUF(x, y, z); }
+
+// Metal compiles with fast math by default: single precision uses the
+// fast_ intrinsics, half precision the plain ones (as Apple's compiler
+// does).
+#define __AIR_MATH1(NAME) __AIR_SUFFIXES(__AIR_F1, NAME, "fast_", "")
+#define __AIR_MATH2(NAME) __AIR_SUFFIXES(__AIR_F2, NAME, "fast_", "")
+#define __AIR_MATH3(NAME) __AIR_SUFFIXES(__AIR_F3, NAME, "fast_", "")
+
+__AIR_MATH1(sqrt)
+__AIR_MATH1(rsqrt)
+__AIR_MATH1(fabs)
+__AIR_MATH1(floor)
+__AIR_MATH1(ceil)
+__AIR_MATH1(trunc)
+__AIR_MATH1(round)
+__AIR_MATH1(rint)
+__AIR_MATH1(fract)
+__AIR_MATH1(sin)
+__AIR_MATH1(cos)
+__AIR_MATH1(tan)
+__AIR_MATH1(asin)
+__AIR_MATH1(acos)
+__AIR_MATH1(atan)
+__AIR_MATH1(sinh)
+__AIR_MATH1(cosh)
+__AIR_MATH1(tanh)
+__AIR_MATH1(exp)
+__AIR_MATH1(exp2)
+__AIR_MATH1(exp10)
+__AIR_MATH1(log)
+__AIR_MATH1(log2)
+__AIR_MATH1(log10)
+__AIR_MATH1(saturate)
+__AIR_MATH2(fmin)
+__AIR_MATH2(fmax)
+__AIR_MATH2(pow)
+__AIR_MATH2(powr)
+__AIR_MATH2(atan2)
+__AIR_MATH2(fmod)
+__AIR_MATH2(copysign)
+__AIR_MATH3(fma)
+__AIR_MATH3(clamp)
+
+// mix and sign have no fast_ variants in AIR.
+__AIR_SUFFIXES(__AIR_F3, mix, "", "")
+__AIR_SUFFIXES(__AIR_F1, sign, "", "")
+__AIR_SUFFIXES(__AIR_F1, dfdx, "", "")
+__AIR_SUFFIXES(__AIR_F1, dfdy, "", "")
+
+#undef __AIR_F1
+#undef __AIR_F2
+#undef __AIR_F3
+
+template <class T, class = decltype(__metal::is_fp<T>)>
+__METAL_INLINE T abs(T x) {
+  if constexpr (__metal::is_fp<T>)
+    return fabs(x);
+  else
+    return x < 0 ? -x : x;
+}
+__METAL_INLINE float abs(float x) { return fabs(x); }
+__METAL_INLINE half abs(half x) { return fabs(x); }
+__METAL_INLINE int abs(int x) { return x < 0 ? -x : x; }
+
+#define __METAL_MINMAX(T)                                                      \
+  __METAL_INLINE T min(T a, T b) { return fmin(a, b); }                         \
+  __METAL_INLINE T max(T a, T b) { return fmax(a, b); }
+__METAL_MINMAX(float)
+__METAL_MINMAX(float2)
+__METAL_MINMAX(float3)
+__METAL_MINMAX(float4)
+__METAL_MINMAX(half)
+__METAL_MINMAX(half2)
+__METAL_MINMAX(half3)
+__METAL_MINMAX(half4)
+#undef __METAL_MINMAX
+
+template <class T> __METAL_INLINE T min(T a, T b) {
+  T r;
+  if constexpr (__metal::vi<T>::vec) {
+    for (int i = 0; i < __metal::lanes<T>; ++i)
+      r[i] = a[i] < b[i] ? a[i] : b[i];
+  } else {
+    r = a < b ? a : b;
+  }
+  return r;
+}
+template <class T> __METAL_INLINE T max(T a, T b) {
+  T r;
+  if constexpr (__metal::vi<T>::vec) {
+    for (int i = 0; i < __metal::lanes<T>; ++i)
+      r[i] = a[i] > b[i] ? a[i] : b[i];
+  } else {
+    r = a > b ? a : b;
+  }
+  return r;
+}
+template <class T> __METAL_INLINE T clamp(T x, T lo, T hi) { return min(max(x, lo), hi); }
+
+// Scalar arguments with vector ones: clamp(v, 0.0, 1.0), mix(a, b, 0.5).
+#define __METAL_SPLAT(T, S)                                                    \
+  __METAL_INLINE T clamp(T x, S lo, S hi) { return clamp(x, (T)lo, (T)hi); }   \
+  __METAL_INLINE T mix(T a, T b, S t) { return mix(a, b, (T)t); }              \
+  __METAL_INLINE T min(T a, S b) { return min(a, (T)b); }                      \
+  __METAL_INLINE T max(T a, S b) { return max(a, (T)b); }                      \
+  __METAL_INLINE T fmin(T a, S b) { return fmin(a, (T)b); }                    \
+  __METAL_INLINE T fmax(T a, S b) { return fmax(a, (T)b); }                    \
+  __METAL_INLINE T pow(T a, S b) { return pow(a, (T)b); }                      \
+  __METAL_INLINE T powr(T a, S b) { return powr(a, (T)b); }
+__METAL_SPLAT(float2, float)
+__METAL_SPLAT(float3, float)
+__METAL_SPLAT(float4, float)
+__METAL_SPLAT(half2, half)
+__METAL_SPLAT(half3, half)
+__METAL_SPLAT(half4, half)
+#undef __METAL_SPLAT
+
+template <class T> __METAL_INLINE T step(T edge, T x) {
+  T r;
+  if constexpr (__metal::vi<T>::vec) {
+    for (int i = 0; i < __metal::lanes<T>; ++i)
+      r[i] = x[i] < edge[i] ? 0 : 1;
+  } else {
+    r = x < edge ? 0 : 1;
+  }
+  return r;
+}
+template <class T> __METAL_INLINE T smoothstep(T e0, T e1, T x) {
+  T t = clamp((x - e0) / (e1 - e0), (T)0, (T)1);
+  return t * t * ((T)3 - (T)2 * t);
+}
+template <class T> __METAL_INLINE T radians(T d) { return d * (T)(3.14159265358979323846 / 180.0); }
+template <class T> __METAL_INLINE T degrees(T r) { return r * (T)(180.0 / 3.14159265358979323846); }
+
+// Geometric functions.
+#define __AIR_DOT(T, E, SUF, P)                                                \
+  extern "C" E __air_dot_##SUF(T, T) __AIR("air.dot." #SUF);                   \
+  __METAL_INLINE E dot(T a, T b) { return __air_dot_##SUF(a, b); }             \
+  __METAL_INLINE E length_squared(T a) { return dot(a, a); }                   \
+  __METAL_INLINE E length(T a) { return sqrt(dot(a, a)); }                     \
+  __METAL_INLINE E distance(T a, T b) { return length(a - b); }                \
+  __METAL_INLINE E distance_squared(T a, T b) { return length_squared(a - b); } \
+  __METAL_INLINE T normalize(T a) { return a * rsqrt(dot(a, a)); }             \
+  __METAL_INLINE T reflect(T i, T n) { return i - (E)2 * dot(n, i) * n; }      \
+  __METAL_INLINE T faceforward(T n, T i, T nref) { return dot(nref, i) < 0 ? n : -n; }
+__AIR_DOT(float2, float, v2f32, )
+__AIR_DOT(float3, float, v3f32, )
+__AIR_DOT(float4, float, v4f32, )
+__AIR_DOT(half2, half, v2f16, )
+__AIR_DOT(half3, half, v3f16, )
+__AIR_DOT(half4, half, v4f16, )
+#undef __AIR_DOT
+template <class T> __METAL_INLINE T cross(T a, T b) {
+  return (T){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+template <class T> __METAL_INLINE T fwidth(T x) { return fabs(dfdx(x)) + fabs(dfdy(x)); }
+
+// Relational functions.
+template <class T> __METAL_INLINE bool any(T v) {
+  if constexpr (__metal::vi<T>::vec) {
+    bool r = false;
+    for (int i = 0; i < __metal::lanes<T>; ++i)
+      r = r || (bool)v[i];
+    return r;
+  } else {
+    return (bool)v;
+  }
+}
+template <class T> __METAL_INLINE bool all(T v) {
+  if constexpr (__metal::vi<T>::vec) {
+    bool r = true;
+    for (int i = 0; i < __metal::lanes<T>; ++i)
+      r = r && (bool)v[i];
+    return r;
+  } else {
+    return (bool)v;
+  }
+}
+template <class T, class C> __METAL_INLINE T select(T a, T b, C c) {
+  if constexpr (__metal::vi<T>::vec) {
+    T r;
+    for (int i = 0; i < __metal::lanes<T>; ++i)
+      r[i] = c[i] ? b[i] : a[i];
+    return r;
+  } else {
+    return c ? b : a;
+  }
+}
+template <class T> __METAL_INLINE auto isnan(T x) { return x != x; }
+template <class T> __METAL_INLINE auto isinf(T x) { return fabs(x) == (T)__builtin_inff(); }
+template <class T> __METAL_INLINE auto isfinite(T x) { return !isnan(x) && !isinf(x); }
+
+// as_type<T>(x): reinterpret the bits.
+template <class T, class U> __METAL_INLINE T as_type(U x) {
+  static_assert(sizeof(T) == sizeof(U), "as_type needs types of the same size");
+  return __builtin_bit_cast(T, x);
+}
+
+// --- Synchronisation ------------------------------------------------------
+
+enum class mem_flags : uint { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_texture = 4 };
+__METAL_INLINE constexpr mem_flags operator|(mem_flags a, mem_flags b) { return mem_flags(uint(a) | uint(b)); }
+extern "C" void __air_wg_barrier(uint, uint) __AIR("air.wg.barrier");
+extern "C" void __air_simdgroup_barrier(uint, uint) __AIR("air.simdgroup.barrier");
+__METAL_INLINE void threadgroup_barrier(mem_flags f) { __air_wg_barrier(uint(f), 1); }
+__METAL_INLINE void simdgroup_barrier(mem_flags f) { __air_simdgroup_barrier(uint(f), 1); }
+
+// --- Atomics --------------------------------------------------------------
+// The shim calls air.atomic.__space__.*; banane picks `global` or `local`
+// from the pointer's address space after compiling.
+
+enum memory_order { memory_order_relaxed = 0 };
+template <class T> struct _atomic { T __s; };
+typedef _atomic<int> atomic_int;
+typedef _atomic<uint> atomic_uint;
+typedef _atomic<bool> atomic_bool;
+typedef _atomic<float> atomic_float;
+template <class T> using atomic = _atomic<T>;
+
+#define __AIR_ATOMIC_RMW(OP, T, SIGN)                                          \
+  extern "C" T __air_atomic_##OP##_##T(T *, T, uint, uint, bool) __AIR("air.atomic.__space__." #OP "." SIGN "i32"); \
+  __METAL_INLINE T atomic_fetch_##OP##_explicit(_atomic<T> *a, T v, memory_order o) { \
+    return __air_atomic_##OP##_##T(&a->__s, v, o, 2, true);                   \
+  }
+__AIR_ATOMIC_RMW(add, int, "s.")
+__AIR_ATOMIC_RMW(add, uint, "u.")
+__AIR_ATOMIC_RMW(sub, int, "s.")
+__AIR_ATOMIC_RMW(sub, uint, "u.")
+__AIR_ATOMIC_RMW(and, int, "s.")
+__AIR_ATOMIC_RMW(and, uint, "u.")
+__AIR_ATOMIC_RMW(or, int, "s.")
+__AIR_ATOMIC_RMW(or, uint, "u.")
+__AIR_ATOMIC_RMW(xor, int, "s.")
+__AIR_ATOMIC_RMW(xor, uint, "u.")
+__AIR_ATOMIC_RMW(min, int, "s.")
+__AIR_ATOMIC_RMW(min, uint, "u.")
+__AIR_ATOMIC_RMW(max, int, "s.")
+__AIR_ATOMIC_RMW(max, uint, "u.")
+#undef __AIR_ATOMIC_RMW
+#define __AIR_ATOMIC_LS(T)                                                     \
+  extern "C" T __air_atomic_load_##T(T *, uint, uint, bool) __AIR("air.atomic.__space__.load.i32"); \
+  extern "C" void __air_atomic_store_##T(T *, T, uint, uint, bool) __AIR("air.atomic.__space__.store.i32"); \
+  extern "C" T __air_atomic_xchg_##T(T *, T, uint, uint, bool) __AIR("air.atomic.__space__.xchg.i32"); \
+  __METAL_INLINE T atomic_load_explicit(_atomic<T> *a, memory_order o) { return __air_atomic_load_##T(&a->__s, o, 2, true); } \
+  __METAL_INLINE void atomic_store_explicit(_atomic<T> *a, T v, memory_order o) { __air_atomic_store_##T(&a->__s, v, o, 2, true); } \
+  __METAL_INLINE T atomic_exchange_explicit(_atomic<T> *a, T v, memory_order o) { return __air_atomic_xchg_##T(&a->__s, v, o, 2, true); }
+__AIR_ATOMIC_LS(int)
+__AIR_ATOMIC_LS(uint)
+#undef __AIR_ATOMIC_LS
+
+// --- Textures and samplers ------------------------------------------------
+
+enum class access { sample, read, write, read_write };
+enum class coord { normalized, pixel };
+enum class filter { nearest, linear };
+enum class mip_filter { none, nearest, linear };
+enum class address { repeat, mirrored_repeat, clamp_to_edge, clamp_to_zero, clamp_to_border };
+
+struct bias {
+  float value;
+  __METAL_INLINE constexpr explicit bias(float v) : value(v) {}
+};
+struct level {
+  float lod;
+  __METAL_INLINE constexpr explicit level(float v) : lod(v) {}
+};
+
+} // namespace metal
+
+// AIR's opaque handle types (%struct._texture_2d_t and so on).
+struct _texture_1d_t;
+struct _texture_2d_t;
+struct _texture_2d_array_t;
+struct _texture_3d_t;
+struct _texture_cube_t;
+struct _depth_2d_t;
+struct _sampler_t;
+
+namespace metal {
+
+struct sampler {
+  _sampler_t *h;
+};
+
+namespace __tex {
+#define __AIR_TEX_DECL(T, SUF, IRSUF)                                          \
+  extern "C" vec<T, 4> __air_sample_2d_##SUF(_texture_2d_t *, _sampler_t *, float2, bool, int2, bool, float, int) __AIR("air.sample_texture_2d." IRSUF); \
+  extern "C" vec<T, 4> __air_read_2d_##SUF(_texture_2d_t *, uint2, uint) __AIR("air.read_texture_2d." IRSUF); \
+  extern "C" void __air_write_2d_##SUF(_texture_2d_t *, uint2, vec<T, 4>, uint) __AIR("air.write_texture_2d." IRSUF);
+__AIR_TEX_DECL(float, v4f32, "v4f32")
+__AIR_TEX_DECL(half, v4f16, "v4f16")
+__AIR_TEX_DECL(int, s_v4i32, "s.v4i32")
+__AIR_TEX_DECL(uint, u_v4i32, "u.v4i32")
+#undef __AIR_TEX_DECL
+extern "C" uint __air_get_width_2d(_texture_2d_t *, uint) __AIR("air.get_width_texture_2d");
+extern "C" uint __air_get_height_2d(_texture_2d_t *, uint) __AIR("air.get_height_texture_2d");
+extern "C" uint __air_get_num_mip_levels_2d(_texture_2d_t *) __AIR("air.get_num_mip_levels_texture_2d");
+
+template <class T> __METAL_INLINE vec<T, 4> sample2d(_texture_2d_t *t, _sampler_t *s, float2 c, int2 off, bool lod, float v) {
+  if constexpr (__metal::same<T, float>::value)
+    return __air_sample_2d_v4f32(t, s, c, true, off, lod, v, 0);
+  else if constexpr (__metal::same<T, half>::value)
+    return __air_sample_2d_v4f16(t, s, c, true, off, lod, v, 0);
+  else if constexpr (__metal::same<T, int>::value)
+    return __air_sample_2d_s_v4i32(t, s, c, true, off, lod, v, 0);
+  else
+    return __air_sample_2d_u_v4i32(t, s, c, true, off, lod, v, 0);
+}
+template <class T> __METAL_INLINE vec<T, 4> read2d(_texture_2d_t *t, uint2 c, uint lod) {
+  if constexpr (__metal::same<T, float>::value)
+    return __air_read_2d_v4f32(t, c, lod);
+  else if constexpr (__metal::same<T, half>::value)
+    return __air_read_2d_v4f16(t, c, lod);
+  else if constexpr (__metal::same<T, int>::value)
+    return __air_read_2d_s_v4i32(t, c, lod);
+  else
+    return __air_read_2d_u_v4i32(t, c, lod);
+}
+template <class T> __METAL_INLINE void write2d(_texture_2d_t *t, uint2 c, vec<T, 4> v, uint lod) {
+  if constexpr (__metal::same<T, float>::value)
+    __air_write_2d_v4f32(t, c, v, lod);
+  else if constexpr (__metal::same<T, half>::value)
+    __air_write_2d_v4f16(t, c, v, lod);
+  else if constexpr (__metal::same<T, int>::value)
+    __air_write_2d_s_v4i32(t, c, v, lod);
+  else
+    __air_write_2d_u_v4i32(t, c, v, lod);
+}
+} // namespace __tex
+
+template <typename T, access A = access::sample> struct texture2d {
+  _texture_2d_t *h;
+  __METAL_INLINE vec<T, 4> sample(sampler s, float2 c, int2 offset = (int2)0) const {
+    return __tex::sample2d<T>(h, s.h, c, offset, false, 0.0f);
+  }
+  __METAL_INLINE vec<T, 4> sample(sampler s, float2 c, metal::bias b, int2 offset = (int2)0) const {
+    return __tex::sample2d<T>(h, s.h, c, offset, false, b.value);
+  }
+  __METAL_INLINE vec<T, 4> sample(sampler s, float2 c, metal::level l, int2 offset = (int2)0) const {
+    return __tex::sample2d<T>(h, s.h, c, offset, true, l.lod);
+  }
+  __METAL_INLINE vec<T, 4> read(uint2 c, uint lod = 0) const { return __tex::read2d<T>(h, c, lod); }
+  __METAL_INLINE vec<T, 4> read(ushort2 c, ushort lod = 0) const {
+    return __tex::read2d<T>(h, __builtin_convertvector(c, uint2), lod);
+  }
+  __METAL_INLINE void write(vec<T, 4> v, uint2 c, uint lod = 0) const { __tex::write2d<T>(h, c, v, lod); }
+  __METAL_INLINE void write(vec<T, 4> v, ushort2 c, ushort lod = 0) const {
+    __tex::write2d<T>(h, __builtin_convertvector(c, uint2), v, lod);
+  }
+  __METAL_INLINE uint get_width(uint lod = 0) const { return __tex::__air_get_width_2d(h, lod); }
+  __METAL_INLINE uint get_height(uint lod = 0) const { return __tex::__air_get_height_2d(h, lod); }
+  __METAL_INLINE uint get_num_mip_levels() const { return __tex::__air_get_num_mip_levels_2d(h); }
+};
+
+} // namespace metal
+
+namespace metal {
+namespace fast {
+using metal::sqrt;
+using metal::rsqrt;
+using metal::sin;
+using metal::cos;
+using metal::pow;
+using metal::powr;
+using metal::exp;
+using metal::log;
+}
+namespace precise {
+using metal::sqrt;
+using metal::rsqrt;
+using metal::sin;
+using metal::cos;
+using metal::pow;
+using metal::powr;
+using metal::exp;
+using metal::log;
+}
+} // namespace metal
+
+#undef __AIR_SUFFIXES
+#undef __AIR_MATH1
+#undef __AIR_MATH2
+#undef __AIR_MATH3
+
+#endif
