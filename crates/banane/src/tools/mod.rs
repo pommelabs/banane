@@ -22,6 +22,7 @@ pub mod momc;
 pub mod plistbuddy;
 pub mod plutil;
 pub mod posix;
+pub mod predicate_macros;
 pub mod preview_macros;
 pub mod provisioning_inputs;
 pub mod security;
