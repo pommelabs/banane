@@ -182,6 +182,47 @@ fn flag(b: bool) -> Json {
     Json::String(if b { "true" } else { "false" }.into())
 }
 
+/// A build file's or target dependency's platform filters as Swift Build
+/// wants them. Xcode writes one platform as `platformFilter = ios;` and
+/// several as `platformFilters = (ios, xros, );`, naming platforms the way
+/// its target membership menu does. Swift Build matches a filter's platform
+/// and environment exactly against the build's (`ios` and `ios-simulator`),
+/// so, as Xcode's own PIF does, each name stands for the device and the
+/// simulator, and `maccatalyst` for iOS's Mac Catalyst environment.
+pub(crate) fn platform_filters(o: &Value) -> Json {
+    let mut names = strs(o.get("platformFilters"));
+    if let Some(one) = o.get_str("platformFilter") {
+        names.push(one.to_string());
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for n in &names {
+        let pairs: &[(&str, &str)] = match n.as_str() {
+            "maccatalyst" => &[("ios", "macabi")],
+            "macos" => &[("macos", "")],
+            "driverkit" => &[("driverkit", "")],
+            other => {
+                out.push((other.to_string(), String::new()));
+                out.push((other.to_string(), "simulator".to_string()));
+                continue;
+            }
+        };
+        out.extend(pairs.iter().map(|(p, e)| (p.to_string(), e.to_string())));
+    }
+    out.sort();
+    out.dedup();
+    Json::Array(
+        out.into_iter()
+            .map(|(platform, environment)| {
+                if environment.is_empty() {
+                    json!({ "platform": platform })
+                } else {
+                    json!({ "platform": platform, "environment": environment })
+                }
+            })
+            .collect(),
+    )
+}
+
 /// The file type Xcode assumes for a reference that records none, from its
 /// extension. CocoaPods leaves the type out for some files (`.mm`,
 /// `.xcframework`, `.json`, `.xcprivacy`).
@@ -460,6 +501,10 @@ impl<'a> Pif<'a> {
         } else {
             return Ok(None);
         }
+        let filters = platform_filters(b);
+        if filters.as_array().is_some_and(|a| !a.is_empty()) {
+            d.insert("platformFilters".into(), filters);
+        }
         let settings = b.get("settings");
         if let Some(flags) = settings.and_then(|s| s.get_str("COMPILER_FLAGS")) {
             d.insert("additionalCompilerOptions".into(), flags.into());
@@ -636,16 +681,34 @@ impl<'a> Pif<'a> {
         let mut deps = Vec::new();
         let mut seen = HashSet::new();
         for d in strs(t.get("dependencies")) {
-            if let Some(target) = self.obj(&d)?.get_str("target") {
+            let dep = self.obj(&d)?;
+            if let Some(target) = dep.get_str("target") {
                 if seen.insert(target.to_string()) {
-                    deps.push(json!({"guid": self.guid(target), "platformFilters": []}));
+                    deps.push(json!({"guid": self.guid(target), "platformFilters": platform_filters(dep)}));
+                }
+            }
+        }
+        // A package product's platforms are its Frameworks phase entry's (UTM
+        // links VisionKeyboardKit with `platformFilters = (xros, );`), so it
+        // isn't built for a platform it isn't linked on.
+        let mut product_filters = HashMap::new();
+        for ph in &phases {
+            for bf in ph["buildFiles"].as_array().into_iter().flatten() {
+                if let (Some(guid), Some(f)) =
+                    (bf["targetReference"].as_str(), bf.get("platformFilters"))
+                {
+                    product_filters.insert(guid.to_string(), f.clone());
                 }
             }
         }
         for p in strs(t.get("packageProductDependencies")) {
             let guid = self.package_product(&p)?;
             if seen.insert(guid.clone()) {
-                deps.push(json!({"guid": guid, "platformFilters": []}));
+                let filters = product_filters
+                    .get(&guid)
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                deps.push(json!({"guid": guid, "platformFilters": filters}));
             }
         }
         // Xcode also builds a package product that a target only links (a
@@ -764,6 +827,30 @@ mod tests {
     TD = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = "$(TARGET_NAME)"; }; };
   };
 }"#;
+
+    #[test]
+    fn platform_filters_in_both_spellings() {
+        let one = openstep_plist::parse("{isa = PBXBuildFile; platformFilter = ios; }").unwrap();
+        assert_eq!(
+            platform_filters(&one),
+            json!([{"platform": "ios"}, {"platform": "ios", "environment": "simulator"}])
+        );
+        // UTM's visionOS-only files: the list form.
+        let list = openstep_plist::parse(
+            "{isa = PBXBuildFile; platformFilters = (xros, maccatalyst, ); }",
+        )
+        .unwrap();
+        assert_eq!(
+            platform_filters(&list),
+            json!([
+                {"platform": "ios", "environment": "macabi"},
+                {"platform": "xros"},
+                {"platform": "xros", "environment": "simulator"}
+            ])
+        );
+        let none = openstep_plist::parse("{isa = PBXBuildFile; }").unwrap();
+        assert_eq!(platform_filters(&none), json!([]));
+    }
 
     #[test]
     fn converts_a_small_app() {

@@ -295,6 +295,15 @@ impl Project {
                 .filter_map(|v| v.as_str())
             {
                 let b = self.obj(bf)?;
+                // banane's own build steps build for iOS only: leave out a
+                // file Xcode builds for other platforms only (such as
+                // `platformFilters = (xros, );`).
+                if !pif::platform_filters(b)
+                    .as_array()
+                    .is_none_or(|a| a.is_empty() || a.iter().any(|f| f["platform"] == "ios"))
+                {
+                    continue;
+                }
                 let flags = b
                     .get("settings")
                     .and_then(|s| s.get_str("COMPILER_FLAGS"))
