@@ -15,3 +15,9 @@ plist = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+# apple-codesign with banane's changes (vendor/apple-codesign/BANANE.md):
+# ad hoc signatures reserve exactly as much __LINKEDIT space as Apple's
+# codesign, so ad hoc CDHashes match Xcode's.
+[patch.crates-io]
+apple-codesign = { path = "vendor/apple-codesign" }
