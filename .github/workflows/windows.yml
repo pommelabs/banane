@@ -64,14 +64,19 @@ jobs:
       # build) between runs. The compilers check a cached module against
       # the times of the SDK files it was built from, which a fresh checkout
       # resets, so pin those first.
+      # Pinned times hide SDK changes from the compilers, so a cache is only
+      # reused with the same SDK (its tree's hash in the key).
       - name: Pin cerise's file times
-        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+        id: sdk
+        run: |
+          find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+          echo "tree=$(git -C cerise rev-parse HEAD:sdk)" >> "$GITHUB_OUTPUT"
       - name: Restore the module cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/banane/ModuleCache.noindex
-          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
-          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-
+          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ steps.sdk.outputs.tree }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-${{ steps.sdk.outputs.tree }}-
       - name: Build conformance apps
         run: |
           # The Swift installer sets SDKROOT to its Windows SDK for new shells.
@@ -322,14 +327,19 @@ jobs:
       # build) between runs. The compilers check a cached module against
       # the times of the SDK files it was built from, which a fresh checkout
       # resets, so pin those first.
+      # Pinned times hide SDK changes from the compilers, so a cache is only
+      # reused with the same SDK (its tree's hash in the key).
       - name: Pin cerise's file times
-        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+        id: sdk
+        run: |
+          find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+          echo "tree=$(git -C cerise rev-parse HEAD:sdk)" >> "$GITHUB_OUTPUT"
       - name: Restore the module cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/banane/ModuleCache.noindex
-          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
-          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-
+          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ steps.sdk.outputs.tree }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-${{ steps.sdk.outputs.tree }}-
       - name: Build conformance apps with Swift Build
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"

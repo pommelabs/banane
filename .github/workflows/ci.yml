@@ -62,14 +62,19 @@ jobs:
       # build) between runs. The compilers check a cached module against
       # the times of the SDK files it was built from, which a fresh checkout
       # resets, so pin those first.
+      # Pinned times hide SDK changes from the compilers, so a cache is only
+      # reused with the same SDK (its tree's hash in the key).
       - name: Pin cerise's file times
-        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+        id: sdk
+        run: |
+          find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+          echo "tree=$(git -C cerise rev-parse HEAD:sdk)" >> "$GITHUB_OUTPUT"
       - name: Restore the module cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/banane/ModuleCache.noindex
-          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
-          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-
+          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ steps.sdk.outputs.tree }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-${{ steps.sdk.outputs.tree }}-
       - name: Build conformance apps
         run: |
           target/release/banane doctor
@@ -246,6 +251,9 @@ jobs:
               req = d.get("requires", [])
               if "swift-build" not in req:
                   continue
+              # banane has no Metal shader compiler yet (utm-se).
+              if "metal" in req:
+                  continue
               app = os.path.basename(os.path.dirname(p))
               for v in [""] + [v["name"] for v in d.get("variants", [])]:
                   include.append({"app": app, "variant": v, "flutter": "flutter" in req})
@@ -361,14 +369,19 @@ jobs:
           target/release/banane toolchain use-swift "$RUNNER_TEMP/swift-6.4.3-RELEASE-ubuntu24.04/usr"
           target/release/banane toolchain use-swift-build swift-build/.build/release
           target/release/banane doctor
+      # Pinned times hide SDK changes from the compilers, so a cache is only
+      # reused with the same SDK (its tree's hash in the key).
       - name: Pin cerise's file times
-        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+        id: sdk
+        run: |
+          find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+          echo "tree=$(git -C cerise rev-parse HEAD:sdk)" >> "$GITHUB_OUTPUT"
       - name: Restore the module cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/banane/ModuleCache.noindex
-          key: module-cache-${{ runner.os }}-swift-build-${{ matrix.app }}-${{ github.run_id }}
-          restore-keys: module-cache-${{ runner.os }}-swift-build-${{ matrix.app }}-
+          key: module-cache-${{ runner.os }}-swift-build-${{ matrix.app }}-${{ steps.sdk.outputs.tree }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-swift-build-${{ matrix.app }}-${{ steps.sdk.outputs.tree }}-
       - name: Build hello-objc for armv7 and arm64 with Swift Build
         if: matrix.variant == 'armv7-swift-build'
         run: |
@@ -388,6 +401,9 @@ jobs:
           LANG: C.UTF-8
           LC_ALL: C.UTF-8
           CHECK_APP_VARIANT: ${{ matrix.variant }}
+          # Apps that require gh download prebuilt dependencies from
+          # their upstream's GitHub Actions runs.
+          GH_TOKEN: ${{ github.token }}
         run: |
           export BANANE_GAPS_FILE="$RUNNER_TEMP/gaps.jsonl"
           status=0
@@ -465,14 +481,19 @@ jobs:
       # build) between runs. The compilers check a cached module against
       # the times of the SDK files it was built from, which a fresh checkout
       # resets, so pin those first.
+      # Pinned times hide SDK changes from the compilers, so a cache is only
+      # reused with the same SDK (its tree's hash in the key).
       - name: Pin cerise's file times
-        run: find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+        id: sdk
+        run: |
+          find cerise/sdk -type f -exec touch -d '2000-01-01 00:00:00 UTC' {} +
+          echo "tree=$(git -C cerise rev-parse HEAD:sdk)" >> "$GITHUB_OUTPUT"
       - name: Restore the module cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/banane/ModuleCache.noindex
-          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
-          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-
+          key: module-cache-${{ runner.os }}-${{ github.job }}-${{ steps.sdk.outputs.tree }}-${{ github.run_id }}
+          restore-keys: module-cache-${{ runner.os }}-${{ github.job }}-${{ steps.sdk.outputs.tree }}-
       - name: Build conformance Flutter apps
         if: env.FLUTTER_VERSION != ''
         run: |
