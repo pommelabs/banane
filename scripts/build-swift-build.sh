@@ -15,6 +15,8 @@
 #         answers them, so swbuild can sign with real certificates
 #   0004  find derq (DER entitlements) on the executable search paths,
 #         not only in /usr/bin
+#   0005  let METAL_EXEC name the Metal compiler, so builds use banane's
+#         instead of Xcode's
 #
 # The patches are meant for upstream; once a Swift Build release has them,
 # this script needs no patches for it.

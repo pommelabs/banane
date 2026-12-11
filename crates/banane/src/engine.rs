@@ -123,6 +123,13 @@ fn fixed_overrides(dev: &Path, tc: &Toolchain) -> Result<Vec<(String, String)>> 
                 .display()
                 .to_string(),
         ),
+        // banane's Metal compiler and linker (tools/metal.rs), which Swift
+        // Build would otherwise find in Xcode's toolchain on a Mac
+        // (patches/swift-build/0005).
+        (
+            "METAL_EXEC".into(),
+            dev.join("usr/bin").join(exe("metal")).display().to_string(),
+        ),
         // By path: Swift Build looks bare names up without `.exe` on Windows.
         (
             "ASSETCATALOG_EXEC".into(),
@@ -367,6 +374,8 @@ fn prepare_developer_dir() -> Result<PathBuf> {
         "xcode-select",
         "tapi",
         "intentbuilderc",
+        "metal",
+        "metallib",
     ] {
         symlink(&exe, &bin.join(self::exe(name)))?;
     }

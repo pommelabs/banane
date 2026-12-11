@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: banane <banane@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:45:00 +0000
+Subject: [PATCH] Let METAL_EXEC choose the Metal compiler
+
+The Metal compiler and linker specs ran a bare `metal`, which Swift Build
+looks up in the toolchains first, so on a Mac it always found Xcode's,
+even when a build supplies another. METAL_EXEC now names it, as SWIFT_EXEC
+and DOCC_EXEC do for their tools; unset, it is still `metal`.
+---
+diff --git a/Sources/SWBApplePlatform/Specs/MetalCompiler.xcspec b/Sources/SWBApplePlatform/Specs/MetalCompiler.xcspec
+index a13c523..6b831c8 100644
+--- a/Sources/SWBApplePlatform/Specs/MetalCompiler.xcspec
++++ b/Sources/SWBApplePlatform/Specs/MetalCompiler.xcspec
+@@ -17,7 +17,7 @@
+         Identifier = "com.apple.compilers.metal";
+         Name = "Metal Compiler";
+         Description = "Compiles Metal files";
+-        CommandLine = "metal -c [options] [inputs]";
++        CommandLine = "$(METAL_EXEC:default=metal) -c [options] [inputs]";
+         RuleName = "CompileMetalFile [input]";
+         ExecDescription = "Compile $(InputFileName)";
+         ProgressDescription = "Compiling $(CommandProgressByType) Metal files";
+diff --git a/Sources/SWBApplePlatform/Specs/MetalLinker.xcspec b/Sources/SWBApplePlatform/Specs/MetalLinker.xcspec
+index 6d43e89..cd28fdc 100644
+--- a/Sources/SWBApplePlatform/Specs/MetalLinker.xcspec
++++ b/Sources/SWBApplePlatform/Specs/MetalLinker.xcspec
+@@ -17,7 +17,7 @@
+         Identifier = "com.apple.compilers.metal-linker";
+         Name = "Metal Linker";
+         Description = "Links Metal AIR files";
+-        CommandLine = "metal [options] [inputs]";
++        CommandLine = "$(METAL_EXEC:default=metal) [options] [inputs]";
+         RuleName = "MetalLink [output]";
+         ExecDescription = "Linking Metal AIR $(OutputFile:file)";
+         ProgressDescription = "Linking Metal AIR $(CommandProgressByType)";
