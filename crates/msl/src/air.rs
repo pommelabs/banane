@@ -59,12 +59,17 @@ fn probe_values(m: &mut Module, front: &Front) -> Result<Vec<i64>> {
     let mut vals = vec![None; front.probes.len()];
     let mut keep = Vec::new();
     for g in m.globals.drain(..) {
-        if let Some(n) = g.name.strip_prefix("__air_probe_").and_then(|n| n.parse::<usize>().ok()) {
-            let v = g
-                .init
-                .as_ref()
-                .and_then(|i| i.as_int())
-                .ok_or_else(|| anyhow!("couldn't evaluate `{}` to a constant", front.probes.get(n).map(String::as_str).unwrap_or("?")))?;
+        if let Some(n) = g
+            .name
+            .strip_prefix("__air_probe_")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            let v = g.init.as_ref().and_then(|i| i.as_int()).ok_or_else(|| {
+                anyhow!(
+                    "couldn't evaluate `{}` to a constant",
+                    front.probes.get(n).map(String::as_str).unwrap_or("?")
+                )
+            })?;
             let bits = match m.types.ty(g.ty) {
                 Ty::Int(b) => *b,
                 _ => 64,
@@ -198,7 +203,10 @@ fn prune_functions(m: &mut Module, keep: &HashSet<u32>) -> Result<()> {
 
 fn demangle_hint(name: &str) -> String {
     // _ZL4userPU3AS2...: pull out the identifier.
-    let s = name.trim_start_matches("_Z").trim_start_matches('L').trim_start_matches('N');
+    let s = name
+        .trim_start_matches("_Z")
+        .trim_start_matches('L')
+        .trim_start_matches('N');
     let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
     if let Ok(n) = digits.parse::<usize>() {
         if let Some(id) = s.get(digits.len()..digits.len() + n) {
@@ -237,8 +245,13 @@ fn build_entry(m: &mut Module, e: &Entry) -> Result<u32> {
     for (k, t) in out_ty.iter().enumerate() {
         let t = match t {
             Some(t) => *t,
-            None => type_from_name(&mut m.types, &e.outputs[k].ty)
-                .ok_or_else(|| anyhow!("can't tell the type of output {} of {}", e.outputs[k].name, e.name))?,
+            None => type_from_name(&mut m.types, &e.outputs[k].ty).ok_or_else(|| {
+                anyhow!(
+                    "can't tell the type of output {} of {}",
+                    e.outputs[k].name,
+                    e.name
+                )
+            })?,
         };
         out_types.push(t);
     }
@@ -376,7 +389,9 @@ fn build_entry(m: &mut Module, e: &Entry) -> Result<u32> {
 /// The IR type of a Metal type name (scalars and vectors).
 fn type_from_name(t: &mut Types, name: &str) -> Option<TyId> {
     let (base, n) = match name.chars().last() {
-        Some(c @ '2'..='4') if !name.contains('x') => (&name[..name.len() - 1], c.to_digit(10).unwrap()),
+        Some(c @ '2'..='4') if !name.contains('x') => {
+            (&name[..name.len() - 1], c.to_digit(10).unwrap())
+        }
         _ => (name, 1),
     };
     let s = match base {
@@ -409,7 +424,8 @@ fn cleanup(m: &mut Module) {
     for f in m.functions.iter_mut() {
         let mut folds: Vec<(V, Value)> = Vec::new();
         for b in f.blocks.iter_mut() {
-            b.insts.retain(|i| !matches!(&i.op, Op::Call { callee, .. } if drop.contains(callee)));
+            b.insts
+                .retain(|i| !matches!(&i.op, Op::Call { callee, .. } if drop.contains(callee)));
             for i in &b.insts {
                 if let Op::Cast(CastOp::Bitcast, v) = &i.op {
                     if v.ty == i.ty {
@@ -449,7 +465,14 @@ fn suffix(t: &Types, ty: TyId) -> String {
 
 fn new_inst(f: &mut Function, ty: TyId, op: Op) -> (Inst, Value) {
     let id = f.new_local();
-    (Inst { ty, id: Some(id), op }, Value::new(ty, V::Local(id)))
+    (
+        Inst {
+            ty,
+            id: Some(id),
+            op,
+        },
+        Value::new(ty, V::Local(id)),
+    )
 }
 
 /// Replaces LLVM intrinsics clang emitted with AIR's, and float
@@ -468,7 +491,12 @@ fn lower_intrinsics(m: &mut Module) -> Result<()> {
                     Op::Cast(op, v)
                         if matches!(
                             op,
-                            CastOp::FpExt | CastOp::FpTrunc | CastOp::UiToFp | CastOp::SiToFp | CastOp::FpToUi | CastOp::FpToSi
+                            CastOp::FpExt
+                                | CastOp::FpTrunc
+                                | CastOp::UiToFp
+                                | CastOp::SiToFp
+                                | CastOp::FpToUi
+                                | CastOp::FpToSi
                         ) =>
                     {
                         let kind = |t: &Types, ty: TyId, signed: bool| -> &'static str {
@@ -505,18 +533,33 @@ fn lower_intrinsics(m: &mut Module) -> Result<()> {
                             },
                         });
                     }
-                    Op::Call { callee, args, flags, .. }
-                        if m.functions[*callee as usize].name.starts_with("llvm.") =>
-                    {
+                    Op::Call {
+                        callee,
+                        args,
+                        flags,
+                        ..
+                    } if m.functions[*callee as usize].name.starts_with("llvm.") => {
                         let name = m.functions[*callee as usize].name.clone();
-                        let base = name.trim_start_matches("llvm.").split('.').next().unwrap_or("").to_string();
+                        let base = name
+                            .trim_start_matches("llvm.")
+                            .split('.')
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
                         let ty = inst.ty;
                         let sfx = suffix(&m.types, ty);
-                        let fast = if m.types.scalar(ty) == m.types.get(Ty::Float) { "fast_" } else { "" };
+                        let fast = if m.types.scalar(ty) == m.types.get(Ty::Float) {
+                            "fast_"
+                        } else {
+                            ""
+                        };
                         let air_name = match base.as_str() {
-                            "fabs" | "sqrt" | "floor" | "ceil" | "trunc" | "rint" | "sin" | "cos" | "exp" | "exp2"
-                            | "log" | "log2" | "log10" | "pow" | "copysign" | "fma" => Some(format!("air.{fast}{base}.{sfx}")),
-                            "round" | "roundeven" | "nearbyint" => Some(format!("air.{fast}rint.{sfx}")),
+                            "fabs" | "sqrt" | "floor" | "ceil" | "trunc" | "rint" | "sin"
+                            | "cos" | "exp" | "exp2" | "log" | "log2" | "log10" | "pow"
+                            | "copysign" | "fma" => Some(format!("air.{fast}{base}.{sfx}")),
+                            "round" | "roundeven" | "nearbyint" => {
+                                Some(format!("air.{fast}rint.{sfx}"))
+                            }
                             "minnum" | "minimum" => Some(format!("air.{fast}fmin.{sfx}")),
                             "maxnum" | "maximum" => Some(format!("air.{fast}fmax.{sfx}")),
                             "fmuladd" => Some(format!("air.{fast}fma.{sfx}")),
@@ -547,8 +590,16 @@ fn lower_intrinsics(m: &mut Module) -> Result<()> {
                                 };
                                 let n = m.types.lanes(ty);
                                 let i1 = m.types.int(1);
-                                let ct = if n > 1 { m.types.get(Ty::Vector(n, i1)) } else { i1 };
-                                let (c, cv) = new_inst(&mut f, ct, Op::Cmp(pred, 0, args[0].clone(), args[1].clone()));
+                                let ct = if n > 1 {
+                                    m.types.get(Ty::Vector(n, i1))
+                                } else {
+                                    i1
+                                };
+                                let (c, cv) = new_inst(
+                                    &mut f,
+                                    ct,
+                                    Op::Cmp(pred, 0, args[0].clone(), args[1].clone()),
+                                );
                                 out.push(c);
                                 out.push(Inst {
                                     ty,
@@ -559,10 +610,19 @@ fn lower_intrinsics(m: &mut Module) -> Result<()> {
                             "abs" => {
                                 let n = m.types.lanes(ty);
                                 let i1 = m.types.int(1);
-                                let ct = if n > 1 { m.types.get(Ty::Vector(n, i1)) } else { i1 };
+                                let ct = if n > 1 {
+                                    m.types.get(Ty::Vector(n, i1))
+                                } else {
+                                    i1
+                                };
                                 let zero = Value::new(ty, V::Const(Const::Zero));
-                                let (neg, negv) = new_inst(&mut f, ty, Op::Bin(BinOp::Sub, 0, zero.clone(), args[0].clone()));
-                                let (c, cv) = new_inst(&mut f, ct, Op::Cmp(40, 0, args[0].clone(), zero));
+                                let (neg, negv) = new_inst(
+                                    &mut f,
+                                    ty,
+                                    Op::Bin(BinOp::Sub, 0, zero.clone(), args[0].clone()),
+                                );
+                                let (c, cv) =
+                                    new_inst(&mut f, ct, Op::Cmp(40, 0, args[0].clone(), zero));
                                 out.push(neg);
                                 out.push(c);
                                 out.push(Inst {
@@ -572,7 +632,10 @@ fn lower_intrinsics(m: &mut Module) -> Result<()> {
                                 });
                             }
                             "memcpy" | "memset" | "memmove" => out.push(inst.clone()),
-                            _ => bail!("{}: LLVM intrinsic {name} has no AIR equivalent yet", f.name),
+                            _ => bail!(
+                                "{}: LLVM intrinsic {name} has no AIR equivalent yet",
+                                f.name
+                            ),
                         }
                     }
                     _ => out.push(inst),
@@ -601,7 +664,10 @@ fn placeholder() -> Function {
 /// (`llvm.memcpy.p0i8.p2i8.i64`).
 fn rename_mem_intrinsics(m: &mut Module) {
     for f in m.functions.iter_mut() {
-        if !(f.name.starts_with("llvm.memcpy") || f.name.starts_with("llvm.memset") || f.name.starts_with("llvm.memmove")) {
+        if !(f.name.starts_with("llvm.memcpy")
+            || f.name.starts_with("llvm.memset")
+            || f.name.starts_with("llvm.memmove"))
+        {
             continue;
         }
         let base = f.name.split('.').take(2).collect::<Vec<_>>().join(".");
@@ -641,10 +707,20 @@ fn resolve_atomic_spaces(m: &mut Module) -> Result<()> {
                 let space = match m.types.ty(args[0].ty) {
                     Ty::TPtr(_, 1) => "global",
                     Ty::TPtr(_, 3) => "local",
-                    _ => bail!("{}: an atomic in neither device nor threadgroup memory", m.functions[fi].name),
+                    _ => bail!(
+                        "{}: an atomic in neither device nor threadgroup memory",
+                        m.functions[fi].name
+                    ),
                 };
                 let name = cf.name.replace("__space__", space);
-                sites.push((fi, bi, ii, name, args.iter().map(|a| a.ty).collect(), cf.ret));
+                sites.push((
+                    fi,
+                    bi,
+                    ii,
+                    name,
+                    args.iter().map(|a| a.ty).collect(),
+                    cf.ret,
+                ));
             }
         }
     }
@@ -704,7 +780,10 @@ fn mangle(ty: &str) -> String {
 
 fn is_integer_type(ty: &str) -> bool {
     let b = ty.trim_end_matches(['2', '3', '4']);
-    matches!(b, "bool" | "char" | "uchar" | "short" | "ushort" | "int" | "uint" | "long" | "ulong")
+    matches!(
+        b,
+        "bool" | "char" | "uchar" | "short" | "ushort" | "int" | "uint" | "long" | "ulong"
+    )
 }
 
 fn varying_name(name: &str, ty: &str, attrs: &[Attr]) -> String {
@@ -735,9 +814,14 @@ fn interpolation(ty: &str, attrs: &[Attr]) -> Vec<&'static str> {
 
 fn arg_md(t: &mut Types, stage: Stage, i: usize, a: &Arg, probes: &[i64]) -> Result<Md> {
     let mut v = vec![md_i32(t, i as i64)];
-    let p = |n: Option<usize>| -> Result<i64> { n.and_then(|n| probes.get(n).copied()).ok_or_else(|| anyhow!("missing probe")) };
+    let p = |n: Option<usize>| -> Result<i64> {
+        n.and_then(|n| probes.get(n).copied())
+            .ok_or_else(|| anyhow!("missing probe"))
+    };
     match &a.kind {
-        ArgKind::Buffer { writable, by_ref, .. } => {
+        ArgKind::Buffer {
+            writable, by_ref, ..
+        } => {
             v.push(md_str("air.buffer"));
             if *by_ref {
                 v.push(md_str("air.buffer_size"));
@@ -746,7 +830,11 @@ fn arg_md(t: &mut Types, stage: Stage, i: usize, a: &Arg, probes: &[i64]) -> Res
             v.push(md_str("air.location_index"));
             v.push(md_i32(t, p(a.slot_probe)?));
             v.push(md_i32(t, 1));
-            v.push(md_str(if *writable { "air.read_write" } else { "air.read" }));
+            v.push(md_str(if *writable {
+                "air.read_write"
+            } else {
+                "air.read"
+            }));
             if !a.members.is_empty() {
                 let mut info = Vec::new();
                 for (name, ty, off, size) in &a.members {
@@ -822,7 +910,10 @@ fn arg_md(t: &mut Types, stage: Stage, i: usize, a: &Arg, probes: &[i64]) -> Res
                     .find(|x| x.name == "attribute")
                     .and_then(|x| x.args.first())
                     .ok_or_else(|| anyhow!("stage-in member {member} has no [[attribute(n)]]"))?;
-                let loc: i64 = loc.trim().parse().with_context(|| format!("[[attribute({loc})]] must be a number"))?;
+                let loc: i64 = loc
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("[[attribute({loc})]] must be a number"))?;
                 v.push(md_str("air.vertex_input"));
                 v.push(md_str("air.location_index"));
                 v.push(md_i32(t, loc));
@@ -859,7 +950,11 @@ fn output_md(t: &mut Types, stage: Stage, o: &Output) -> Result<Md> {
                 .transpose()
                 .context("[[color(n)]] must be a number")?
                 .unwrap_or(0);
-            let idx: i64 = a.args.get(1).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let idx: i64 = a
+                .args
+                .get(1)
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
             v.push(md_str("air.render_target"));
             v.push(md_i32(t, n));
             v.push(md_i32(t, idx));
@@ -867,7 +962,12 @@ fn output_md(t: &mut Types, stage: Stage, o: &Output) -> Result<Md> {
         (Stage::Fragment, Some("depth")) => {
             v.push(md_str("air.depth"));
             v.push(md_str("air.depth_qualifier"));
-            let q = attr.unwrap().args.first().map(|s| s.trim().to_string()).unwrap_or_else(|| "any".into());
+            let q = attr
+                .unwrap()
+                .args
+                .first()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "any".into());
             v.push(md_str(&format!("air.{q}")));
         }
         (Stage::Fragment, Some("sample_mask")) => v.push(md_str("air.sample_mask")),
@@ -897,7 +997,12 @@ fn infer_pointee(f: &Function, arg: u32) -> Option<TyId> {
     None
 }
 
-pub fn compile(mut m: Module, front: &Front, target: &Target, source_file: &str) -> Result<Output2> {
+pub fn compile(
+    mut m: Module,
+    front: &Front,
+    target: &Target,
+    source_file: &str,
+) -> Result<Output2> {
     let old_globals: Vec<String> = m.globals.iter().map(|g| g.name.clone()).collect();
     let probes = probe_values(&mut m, front)?;
     remap_globals(&mut m, &old_globals);
@@ -929,7 +1034,10 @@ pub fn compile(mut m: Module, front: &Front, target: &Target, source_file: &str)
         entry_ids.push(id);
     }
     // Remove globals only the probes used: none are left; prune functions.
-    let names: Vec<String> = entry_ids.iter().map(|&i| m.functions[i as usize].name.clone()).collect();
+    let names: Vec<String> = entry_ids
+        .iter()
+        .map(|&i| m.functions[i as usize].name.clone())
+        .collect();
     prune_functions(&mut m, &keep)?;
     let entry_ids: Vec<u32> = names.iter().map(|n| m.function(n).unwrap()).collect();
     cleanup(&mut m);
@@ -1027,9 +1135,15 @@ pub fn compile(mut m: Module, front: &Front, target: &Target, source_file: &str)
         let keep: HashSet<u32> = one.function(&e.name).into_iter().collect();
         prune_functions(&mut one, &keep)?;
         let md = make_md(&mut one, &[e], &probes, target, None)?;
-        modules.push(crate::bitcode::write(&one, &file_name, &triple, DATALAYOUT, &md)?);
+        modules.push(crate::bitcode::write(
+            &one, &file_name, &triple, DATALAYOUT, &md,
+        )?);
     }
-    Ok(Output2 { bitcode, entries: infos, modules })
+    Ok(Output2 {
+        bitcode,
+        entries: infos,
+        modules,
+    })
 }
 
 fn entry_info(e: &Entry) -> EntryInfo {
@@ -1037,21 +1151,47 @@ fn entry_info(e: &Entry) -> EntryInfo {
     if e.stage == Stage::Vertex {
         for a in &e.args {
             if let ArgKind::StageIn { member, attrs } = &a.kind {
-                if let Some(loc) = attrs.iter().find(|x| x.name == "attribute").and_then(|x| x.args.first()) {
-                    vattrs.push((member.clone(), loc.trim().parse().unwrap_or(0), a.ty.clone()));
+                if let Some(loc) = attrs
+                    .iter()
+                    .find(|x| x.name == "attribute")
+                    .and_then(|x| x.args.first())
+                {
+                    vattrs.push((
+                        member.clone(),
+                        loc.trim().parse().unwrap_or(0),
+                        a.ty.clone(),
+                    ));
                 }
             }
         }
     }
-    EntryInfo { name: e.name.clone(), stage: e.stage, vertex_attributes: vattrs }
+    EntryInfo {
+        name: e.name.clone(),
+        stage: e.stage,
+        vertex_attributes: vattrs,
+    }
 }
 
 /// The module's named metadata for `entries`.
-fn make_md(m: &mut Module, entries: &[&Entry], probes: &[i64], target: &Target, source_file: Option<&str>) -> Result<NamedMd> {
-    let entry_ids: Vec<u32> = entries.iter().map(|e| m.function(&e.name).ok_or_else(|| anyhow!("internal: {} is missing", e.name))).collect::<Result<_>>()?;
+fn make_md(
+    m: &mut Module,
+    entries: &[&Entry],
+    probes: &[i64],
+    target: &Target,
+    source_file: Option<&str>,
+) -> Result<NamedMd> {
+    let entry_ids: Vec<u32> = entries
+        .iter()
+        .map(|e| {
+            m.function(&e.name)
+                .ok_or_else(|| anyhow!("internal: {} is missing", e.name))
+        })
+        .collect::<Result<_>>()?;
     let mut md: NamedMd = Vec::new();
     let i32t = m.types.int(32);
-    let flag = |t: &mut Types, b: i64, name: &str, v: i64| md_node(vec![md_i32(t, b), md_str(name), md_i32(t, v)]);
+    let flag = |t: &mut Types, b: i64, name: &str, v: i64| {
+        md_node(vec![md_i32(t, b), md_str(name), md_i32(t, v)])
+    };
     let flags = vec![
         flag(&mut m.types, 1, "wchar_size", 4),
         flag(&mut m.types, 7, "air.max_device_buffers", 31),
@@ -1062,7 +1202,11 @@ fn make_md(m: &mut Module, entries: &[&Entry], probes: &[i64], target: &Target, 
         flag(&mut m.types, 7, "air.max_samplers", 16),
     ];
     md.push(("llvm.module.flags".into(), flags));
-    let mut by_stage: Vec<(&str, Vec<Md>)> = vec![("air.vertex", vec![]), ("air.fragment", vec![]), ("air.kernel", vec![])];
+    let mut by_stage: Vec<(&str, Vec<Md>)> = vec![
+        ("air.vertex", vec![]),
+        ("air.fragment", vec![]),
+        ("air.kernel", vec![]),
+    ];
     for (e, &fi) in entries.iter().zip(&entry_ids) {
         let f = &m.functions[fi as usize];
         let fptr = m.types.lookup(&Ty::TPtr(f.ty, 0)).unwrap();
@@ -1077,7 +1221,11 @@ fn make_md(m: &mut Module, entries: &[&Entry], probes: &[i64], target: &Target, 
             .enumerate()
             .map(|(i, a)| arg_md(&mut m.types, e.stage, i, a, probes))
             .collect::<Result<_>>()?;
-        let node = md_node(vec![Md::Value(Value::new(fptr, V::Func(fi))), md_node(outs), md_node(args)]);
+        let node = md_node(vec![
+            Md::Value(Value::new(fptr, V::Func(fi))),
+            md_node(outs),
+            md_node(args),
+        ]);
         let slot = match e.stage {
             Stage::Vertex => 0,
             Stage::Fragment => 1,
@@ -1100,12 +1248,19 @@ fn make_md(m: &mut Module, entries: &[&Entry], probes: &[i64], target: &Target, 
     ));
     md.push((
         "llvm.ident".into(),
-        vec![md_node(vec![md_str(&format!("banane metal {}", env!("CARGO_PKG_VERSION")))])],
+        vec![md_node(vec![md_str(&format!(
+            "banane metal {}",
+            env!("CARGO_PKG_VERSION")
+        ))])],
     ));
     let (a, b) = target.air;
     md.push((
         "air.version".into(),
-        vec![md_node(vec![md_i32(&mut m.types, a as i64), md_i32(&mut m.types, b as i64), md_i32(&mut m.types, 0)])],
+        vec![md_node(vec![
+            md_i32(&mut m.types, a as i64),
+            md_i32(&mut m.types, b as i64),
+            md_i32(&mut m.types, 0),
+        ])],
     ));
     let (la, lb) = target.language;
     md.push((
@@ -1118,7 +1273,10 @@ fn make_md(m: &mut Module, entries: &[&Entry], probes: &[i64], target: &Target, 
         ])],
     ));
     if let Some(f) = source_file {
-        md.push(("air.source_file_name".into(), vec![md_node(vec![md_str(f)])]));
+        md.push((
+            "air.source_file_name".into(),
+            vec![md_node(vec![md_str(f)])],
+        ));
     }
     let _ = i32t;
 
@@ -1157,18 +1315,26 @@ fn upgrade_texture_calls(m: &mut Module) -> Result<()> {
         let f = &m.functions[i];
         let (ret, params, name) = (f.ret, f.params.clone(), f.name.clone());
         let vec_ret = matches!(m.types.ty(ret), Ty::Vector(..));
-        let (extra, wrap) = if name.starts_with("air.sample_texture_") && params.len() == 8 && vec_ret {
-            ((7, Value::new(ft, V::Const(Const::Float(0)))), true)
-        } else if name.starts_with("air.read_texture_") && params.len() == 3 && vec_ret {
-            ((3, Value::int(i32t, 1)), true)
-        } else if name.starts_with("air.write_texture_") && params.len() == 4 {
-            ((4, Value::int(i32t, 2)), false)
-        } else {
-            continue;
-        };
+        let (extra, wrap) =
+            if name.starts_with("air.sample_texture_") && params.len() == 8 && vec_ret {
+                ((7, Value::new(ft, V::Const(Const::Float(0)))), true)
+            } else if name.starts_with("air.read_texture_") && params.len() == 3 && vec_ret {
+                ((3, Value::int(i32t, 1)), true)
+            } else if name.starts_with("air.write_texture_") && params.len() == 4 {
+                ((4, Value::int(i32t, 2)), false)
+            } else {
+                continue;
+            };
         let mut params = params;
         params.insert(extra.0, extra.1.ty);
-        let new_ret = if wrap { m.types.get(Ty::Struct { packed: false, fields: vec![ret, i8t] }) } else { ret };
+        let new_ret = if wrap {
+            m.types.get(Ty::Struct {
+                packed: false,
+                fields: vec![ret, i8t],
+            })
+        } else {
+            ret
+        };
         m.functions[i].name = format!("{name}.__short");
         let new = m.declare(&name, new_ret, params);
         map.insert(i as u32, (new, Some(extra), wrap));
@@ -1176,7 +1342,10 @@ fn upgrade_texture_calls(m: &mut Module) -> Result<()> {
     if map.is_empty() {
         return Ok(());
     }
-    let rets: HashMap<u32, TyId> = map.values().map(|(n, _, _)| (*n, m.functions[*n as usize].ret)).collect();
+    let rets: HashMap<u32, TyId> = map
+        .values()
+        .map(|(n, _, _)| (*n, m.functions[*n as usize].ret))
+        .collect();
     for f in m.functions.iter_mut() {
         for bi in 0..f.blocks.len() {
             let insts = std::mem::take(&mut f.blocks[bi].insts);
@@ -1195,7 +1364,11 @@ fn upgrade_texture_calls(m: &mut Module) -> Result<()> {
                             let orig = inst.id.replace(id);
                             inst.ty = st;
                             out.push(inst);
-                            out.push(Inst { ty, id: orig, op: Op::ExtractVal(Value::new(st, V::Local(id)), vec![0]) });
+                            out.push(Inst {
+                                ty,
+                                id: orig,
+                                op: Op::ExtractVal(Value::new(st, V::Local(id)), vec![0]),
+                            });
                             continue;
                         }
                     }
@@ -1212,15 +1385,15 @@ fn upgrade_texture_calls(m: &mut Module) -> Result<()> {
 /// same block, and drops the slot, so entry points return their values
 /// directly as Apple's compiler does.
 fn forward_output_slots(f: &mut Function) {
-    let mut allocas: HashMap<u32, ()> = HashMap::new();
+    let mut allocas: HashSet<u32> = HashSet::new();
     for b in &f.blocks {
         for i in &b.insts {
             if let (Op::Alloca { .. }, Some(id)) = (&i.op, i.id) {
-                allocas.insert(id, ());
+                allocas.insert(id);
             }
         }
     }
-    'next: for (&a, _) in allocas.iter() {
+    'next: for &a in allocas.iter() {
         let mut store: Option<(usize, usize)> = None;
         let mut loads = Vec::new();
         for (bi, b) in f.blocks.iter().enumerate() {
@@ -1247,7 +1420,9 @@ fn forward_output_slots(f: &mut Function) {
         if loads.iter().any(|&(lb, li)| lb != sb || li < si) {
             continue;
         }
-        let Op::Store { val, .. } = f.blocks[sb].insts[si].op.clone() else { unreachable!() };
+        let Op::Store { val, .. } = f.blocks[sb].insts[si].op.clone() else {
+            unreachable!()
+        };
         for &(lb, li) in &loads {
             let id = f.blocks[lb].insts[li].id.unwrap();
             replace_uses(f, &V::Local(id), &val);
@@ -1256,7 +1431,8 @@ fn forward_output_slots(f: &mut Function) {
         for (bi, b) in f.blocks.iter_mut().enumerate() {
             let mut ii = 0;
             b.insts.retain(|i| {
-                let keep = !dead.contains(&(bi, ii)) && !(matches!(i.op, Op::Alloca { .. }) && i.id == Some(a));
+                let keep = !dead.contains(&(bi, ii))
+                    && !(matches!(i.op, Op::Alloca { .. }) && i.id == Some(a));
                 ii += 1;
                 keep
             });

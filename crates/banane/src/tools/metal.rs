@@ -34,7 +34,9 @@ fn parse(args: &[String]) -> Result<Args> {
     let mut it = args.iter();
     while let Some(x) = it.next() {
         let mut value = |name: &str| -> Result<String> {
-            it.next().cloned().ok_or_else(|| anyhow!("{name} needs a value"))
+            it.next()
+                .cloned()
+                .ok_or_else(|| anyhow!("{name} needs a value"))
         };
         match x.as_str() {
             "-c" => a.compile_only = true,
@@ -79,13 +81,17 @@ fn parse(args: &[String]) -> Result<Args> {
                 || x == "-ffast-math"
                 || x == "-fpreserve-invariance"
                 || x == "-v" => {}
-            _ if x.starts_with("-mios-version-min=") || x.starts_with("-miphoneos-version-min=") => {
+            _ if x.starts_with("-mios-version-min=")
+                || x.starts_with("-miphoneos-version-min=") =>
+            {
                 a.min_version = Some(("ios".into(), x.split('=').nth(1).unwrap().into()));
             }
             _ if x.starts_with("-mios-simulator-version-min=") => {
                 a.min_version = Some(("ios-simulator".into(), x.split('=').nth(1).unwrap().into()));
             }
-            _ if x.starts_with("-mmacosx-version-min=") || x.starts_with("-mmacos-version-min=") => {
+            _ if x.starts_with("-mmacosx-version-min=")
+                || x.starts_with("-mmacos-version-min=") =>
+            {
                 a.min_version = Some(("macosx".into(), x.split('=').nth(1).unwrap().into()));
             }
             _ if x.starts_with("-mtargetos=") => {
@@ -113,7 +119,7 @@ fn target(a: &Args) -> Result<msl::Target> {
 }
 
 fn options(a: &Args, keep: Option<PathBuf>) -> Result<msl::Options> {
-    let clang = crate::env::toolchain()?.clang;
+    let clang = crate::env::clang()?;
     Ok(msl::Options {
         clang,
         cache: crate::env::home().join("cache").join("metal"),
@@ -151,7 +157,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     let a = parse(&args[1..]).map_err(|e| anyhow!("metal: {e}"))?;
     if a.inputs.is_empty() {
         if args[1..].iter().any(|x| x == "-v" || x == "--version") {
-            println!("banane metal {} (AIR 2.3, Metal 2.3)", env!("CARGO_PKG_VERSION"));
+            println!(
+                "banane metal {} (AIR 2.3, Metal 2.3)",
+                env!("CARGO_PKG_VERSION")
+            );
             return Ok(0);
         }
         bail!("metal: no input files");
@@ -162,7 +171,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         let [input] = a.inputs.as_slice() else {
             bail!("metal: -c takes one source file");
         };
-        let out = a.output.clone().unwrap_or_else(|| input.with_extension("air"));
+        let out = a
+            .output
+            .clone()
+            .unwrap_or_else(|| input.with_extension("air"));
         let c = match msl::compile_file(input, &opts) {
             Ok(c) => c,
             Err(e) => {
@@ -170,7 +182,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 return Ok(1);
             }
         };
-        write(&out, &c.air_file())?;
+        write(&out, &c.air_file()?)?;
         return Ok(0);
     }
     // Compile any sources, then link everything into a library.
@@ -194,7 +206,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
         let d = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
         functions.extend(msl::metallib::read_air(&d).with_context(|| p.display().to_string())?);
     }
-    let out = a.output.clone().unwrap_or_else(|| PathBuf::from("default.metallib"));
+    let out = a
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("default.metallib"));
     write(&out, &msl::metallib::write(&functions, &opts.target)?)?;
     Ok(0)
 }
@@ -205,7 +220,10 @@ pub fn metallib_main(args: Vec<String>) -> Result<u8> {
     if a.inputs.is_empty() {
         bail!("metallib: no input files");
     }
-    let out = a.output.clone().unwrap_or_else(|| PathBuf::from("default.metallib"));
+    let out = a
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("default.metallib"));
     let t = target(&a)?;
     write(&out, &link(&a.inputs, &t)?)?;
     Ok(0)

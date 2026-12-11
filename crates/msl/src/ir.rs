@@ -24,10 +24,17 @@ pub enum Ty {
     Vector(u32, TyId),
     Array(u64, TyId),
     /// A literal (unnamed) struct.
-    Struct { packed: bool, fields: Vec<TyId> },
+    Struct {
+        packed: bool,
+        fields: Vec<TyId>,
+    },
     /// A named struct; its body lives in `Types::bodies`. `None` is opaque.
     Named(String),
-    Func { ret: TyId, params: Vec<TyId>, vararg: bool },
+    Func {
+        ret: TyId,
+        params: Vec<TyId>,
+        vararg: bool,
+    },
     Label,
     Metadata,
 }
@@ -91,7 +98,9 @@ impl Types {
     pub fn element(&self, id: TyId, i: u64) -> Option<TyId> {
         match self.ty(id) {
             Ty::Array(_, e) | Ty::Vector(_, e) => Some(*e),
-            _ => self.fields(id).and_then(|(_, f)| f.get(i as usize).copied()),
+            _ => self
+                .fields(id)
+                .and_then(|(_, f)| f.get(i as usize).copied()),
         }
     }
     pub fn scalar(&self, id: TyId) -> TyId {
@@ -268,17 +277,39 @@ pub enum Op {
     Select(Value, Value, Value),
     Phi(Vec<(Value, u32)>),
     Cast(CastOp, Value),
-    Alloca { ty: TyId, align: u64 },
-    Load { ptr: Value, align: u64, volatile: bool },
-    Store { val: Value, ptr: Value, align: u64, volatile: bool },
-    Gep { inbounds: bool, source: TyId, ptr: Value, indices: Vec<Value> },
+    Alloca {
+        ty: TyId,
+        align: u64,
+    },
+    Load {
+        ptr: Value,
+        align: u64,
+        volatile: bool,
+    },
+    Store {
+        val: Value,
+        ptr: Value,
+        align: u64,
+        volatile: bool,
+    },
+    Gep {
+        inbounds: bool,
+        source: TyId,
+        ptr: Value,
+        indices: Vec<Value>,
+    },
     ExtractElt(Value, Value),
     InsertElt(Value, Value, Value),
     /// Mask elements; -1 is undef.
     Shuffle(Value, Value, Vec<i32>),
     ExtractVal(Value, Vec<u32>),
     InsertVal(Value, Value, Vec<u32>),
-    Call { callee: u32, args: Vec<Value>, flags: Flags, tail: bool },
+    Call {
+        callee: u32,
+        args: Vec<Value>,
+        flags: Flags,
+        tail: bool,
+    },
     Ret(Option<Value>),
     Br(u32),
     CondBr(Value, u32, u32),

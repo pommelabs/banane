@@ -29,7 +29,7 @@ fn main() -> Result<()> {
         keep_temps: keep.then(|| output.clone()),
     };
     let c = msl::compile_file(input.as_ref().unwrap(), &opts)?;
-    std::fs::write(&output, c.air_file())?;
+    std::fs::write(&output, c.air_file()?)?;
     for f in &c.functions {
         eprintln!("{:?} {}", f.info.stage, f.info.name);
     }

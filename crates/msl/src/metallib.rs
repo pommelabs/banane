@@ -3,7 +3,7 @@
 //! A metallib is a header, a function list, per-function public and
 //! private metadata, and one bitcode module per function. The layout
 //! follows what Apple's `metallib` writes for an iOS 14 / AIR 2.3 library
-//! (see `docs/formats/metallib.md`):
+//! (see `docs/formats/air.md`):
 //!
 //! ```text
 //! header (88 bytes)  "MTLB", u16 platform, u16 file format version, u8
@@ -36,9 +36,12 @@ use crate::front::Stage;
 use anyhow::{anyhow, bail, Result};
 use sha2::{Digest, Sha256};
 
-/// Marks the per-function modules banane appends to its `.air` files,
-/// after the bitcode the wrapper header covers (LLVM tools ignore it).
+/// Marks the per-function modules banane keeps in its `.air` files, in a
+/// top-level bitcode block of its own after the module (LLVM's reader skips
+/// blocks it doesn't know).
 const TRAILER: &[u8; 8] = b"BNNMSL01";
+/// The block's id: any id LLVM doesn't use.
+const TRAILER_BLOCK: u64 = 0xba;
 
 pub struct Function {
     pub info: EntryInfo,
@@ -48,7 +51,7 @@ pub struct Function {
 }
 
 fn pad4(v: &mut Vec<u8>) {
-    while v.len() % 4 != 0 {
+    while !v.len().is_multiple_of(4) {
         v.push(0);
     }
 }
@@ -75,12 +78,11 @@ fn stage_from(c: u8) -> Result<Stage> {
     })
 }
 
-/// The `.air` file: the whole module, then banane's trailer with each
-/// function's own module.
-pub fn air_file(bitcode: &[u8], functions: &[Function]) -> Vec<u8> {
-    let mut out = bitcode.to_vec();
-    pad4(&mut out);
-    out.extend_from_slice(TRAILER);
+/// The `.air` file: the whole module, and a block with each function's own
+/// module.
+pub fn air_file(bitcode: &[u8], functions: &[Function]) -> Result<Vec<u8>> {
+    let mut out = TRAILER.to_vec();
+    out.extend_from_slice(&[0; 4]); // length, below
     out.extend_from_slice(&(functions.len() as u32).to_le_bytes());
     for f in functions {
         put_str(&mut out, &f.info.name);
@@ -94,7 +96,9 @@ pub fn air_file(bitcode: &[u8], functions: &[Function]) -> Vec<u8> {
         out.extend_from_slice(&(f.module.len() as u32).to_le_bytes());
         out.extend_from_slice(&f.module);
     }
-    out
+    let len = out.len() as u32;
+    out[8..12].copy_from_slice(&len.to_le_bytes());
+    crate::bitcode::append_block(bitcode, TRAILER_BLOCK, &out)
 }
 
 struct Reader<'a> {
@@ -104,7 +108,10 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let s = self.d.get(self.at..self.at + n).ok_or_else(|| anyhow!("truncated .air file"))?;
+        let s = self
+            .d
+            .get(self.at..self.at + n)
+            .ok_or_else(|| anyhow!("truncated .air file"))?;
         self.at += n;
         Ok(s)
     }
@@ -128,14 +135,18 @@ pub fn read_air(d: &[u8]) -> Result<Vec<Function>> {
     if d.len() < 20 || d[..4] != [0xde, 0xc0, 0x17, 0x0b] {
         bail!("not an AIR file (no bitcode wrapper header)");
     }
-    let off = u32::from_le_bytes(d[8..12].try_into()?) as usize;
-    let size = u32::from_le_bytes(d[12..16].try_into()?) as usize;
-    let mut at = off + size;
-    at = (at + 3) & !3;
-    if d.get(at..at + 8) != Some(&TRAILER[..]) {
+    let Some(at) = d.windows(8).position(|w| w == TRAILER) else {
         bail!("this AIR file wasn't made by banane's metal compiler, which metallib needs (it keeps each function's module)");
-    }
-    let mut r = Reader { d, at: at + 8 };
+    };
+    let len = u32::from_le_bytes(
+        d.get(at + 8..at + 12)
+            .ok_or_else(|| anyhow!("truncated .air file"))?
+            .try_into()?,
+    ) as usize;
+    let d = d
+        .get(at..at + len)
+        .ok_or_else(|| anyhow!("truncated .air file"))?;
+    let mut r = Reader { d, at: 12 };
     let n = r.u32()?;
     let mut out = Vec::new();
     for _ in 0..n {
@@ -151,7 +162,14 @@ pub fn read_air(d: &[u8]) -> Result<Vec<Function>> {
         }
         let len = r.u32()? as usize;
         let module = r.take(len)?.to_vec();
-        out.push(Function { info: EntryInfo { name, stage, vertex_attributes }, module });
+        out.push(Function {
+            info: EntryInfo {
+                name,
+                stage,
+                vertex_attributes,
+            },
+            module,
+        });
     }
     Ok(out)
 }
@@ -203,7 +221,12 @@ impl Format {
                 os: 0x81,
                 os_version: (t.version.0 as u16, t.version.1 as u16),
             },
-            _ => Format { platform: 1, version: (2, 5), os: 0, os_version: (0, 0) },
+            _ => Format {
+                platform: 1,
+                version: (2, 5),
+                os: 0,
+                os_version: (0, 0),
+            },
         }
     }
     fn modern(&self) -> bool {
@@ -217,7 +240,13 @@ pub fn write(functions: &[Function], target: &Target) -> Result<Vec<u8>> {
     let fmt = Format::of(target);
     let air = (target.air.0 as u16, target.air.1 as u16);
     let lang = (target.language.0 as u16, target.language.1 as u16);
-    let meta_size = |len: usize| -> u32 { if fmt.modern() { len as u32 + 4 } else { len as u32 } };
+    let meta_size = |len: usize| -> u32 {
+        if fmt.modern() {
+            len as u32 + 4
+        } else {
+            len as u32
+        }
+    };
     let mut list = Vec::new();
     let mut public = Vec::new();
     let mut private = Vec::new();

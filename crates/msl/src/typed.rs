@@ -51,10 +51,18 @@ fn deep(t: &mut Types, id: TyId) -> TyId {
             let fields = fields.into_iter().map(|f| deep(t, f)).collect();
             t.get(Ty::Struct { packed, fields })
         }
-        Ty::Func { ret, params, vararg } => {
+        Ty::Func {
+            ret,
+            params,
+            vararg,
+        } => {
             let ret = deep(t, ret);
             let params = params.into_iter().map(|p| deep(t, p)).collect();
-            t.get(Ty::Func { ret, params, vararg })
+            t.get(Ty::Func {
+                ret,
+                params,
+                vararg,
+            })
         }
         _ => id,
     }
@@ -125,9 +133,14 @@ pub fn run(m: &mut Module, hints: &Hints) -> Result<()> {
         let mut params = Vec::new();
         for (i, &p) in f.params.clone().iter().enumerate() {
             if matches!(m.types.ty(p), Ty::Ptr(_)) {
-                let h = hint.and_then(|h| h.get(i).copied().flatten()).ok_or_else(|| {
-                    anyhow!("argument {i} of {} is a pointer with no known address space", f.name)
-                })?;
+                let h = hint
+                    .and_then(|h| h.get(i).copied().flatten())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "argument {i} of {} is a pointer with no known address space",
+                            f.name
+                        )
+                    })?;
                 let pointee = deep(&mut m.types, h.pointee);
                 params.push(m.types.get(Ty::TPtr(pointee, h.space)));
             } else {
@@ -160,16 +173,19 @@ pub fn run(m: &mut Module, hints: &Hints) -> Result<()> {
         for b in &f.blocks {
             for i in &b.insts {
                 if let Op::Call { callee, args, .. } = &i.op {
-                    if decl_params.contains_key(callee) || !m.functions[*callee as usize].is_decl() {
+                    if decl_params.contains_key(callee) || !m.functions[*callee as usize].is_decl()
+                    {
                         continue;
                     }
                     let callee_f = m.functions[*callee as usize].clone();
                     let mut ps = Vec::new();
                     for (k, p) in callee_f.params.iter().enumerate() {
                         if matches!(m.types.ty(*p), Ty::Ptr(_)) {
-                            let actual = value_type(m, &f, &local_types[fi], &global_types, &args[k]);
+                            let actual =
+                                value_type(m, &f, &local_types[fi], &global_types, &args[k]);
                             let s = space(&m.types, actual).unwrap_or(0);
-                            let pointee = match (hints.decl_param)(&mut m.types, &callee_f.name, k) {
+                            let pointee = match (hints.decl_param)(&mut m.types, &callee_f.name, k)
+                            {
                                 Some(t) => t,
                                 None => match m.types.ty(actual) {
                                     Ty::TPtr(p, _) => *p,
@@ -255,7 +271,8 @@ fn retype_const(t: &mut Types, v: Value, globals: &[TyId]) -> Result<Value> {
             return Ok(Value::new(gt, V::Global(g)));
         }
         V::Const(Const::Agg(e)) => {
-            let e: Result<Vec<Value>> = e.into_iter().map(|x| retype_const(t, x, globals)).collect();
+            let e: Result<Vec<Value>> =
+                e.into_iter().map(|x| retype_const(t, x, globals)).collect();
             V::Const(Const::Agg(e?))
         }
         other => other,
@@ -263,7 +280,13 @@ fn retype_const(t: &mut Types, v: Value, globals: &[TyId]) -> Result<Value> {
     Ok(Value::new(ty, v2))
 }
 
-fn value_type(m: &Module, f: &Function, locals: &HashMap<u32, TyId>, globals: &[TyId], v: &Value) -> TyId {
+fn value_type(
+    m: &Module,
+    f: &Function,
+    locals: &HashMap<u32, TyId>,
+    globals: &[TyId],
+    v: &Value,
+) -> TyId {
     match &v.v {
         V::Arg(a) => f.params[*a as usize],
         V::Local(l) => locals.get(l).copied().unwrap_or(v.ty),
@@ -350,7 +373,13 @@ fn local_pointer_types(m: &mut Module, fi: usize, globals: &[TyId]) -> Result<Ha
     Ok(out)
 }
 
-fn rewrite(m: &mut Module, fi: usize, locals: &HashMap<u32, TyId>, globals: &[TyId], funcs: &[TyId]) -> Result<()> {
+fn rewrite(
+    m: &mut Module,
+    fi: usize,
+    locals: &HashMap<u32, TyId>,
+    globals: &[TyId],
+    funcs: &[TyId],
+) -> Result<()> {
     let mut f = std::mem::replace(
         &mut m.functions[fi],
         Function {
@@ -408,15 +437,29 @@ fn rewrite(m: &mut Module, fi: usize, locals: &HashMap<u32, TyId>, globals: &[Ty
                 inst.ty = deep(t, inst.ty);
             }
             let mut pre: Vec<Inst> = Vec::new();
-            let cast = |t: &mut Types, v: &mut Value, want: TyId, pre: &mut Vec<Inst>, f: &mut Function| -> Result<()> {
+            let cast = |t: &mut Types,
+                        v: &mut Value,
+                        want: TyId,
+                        pre: &mut Vec<Inst>,
+                        f: &mut Function|
+             -> Result<()> {
                 if v.ty == want {
                     return Ok(());
                 }
-                let (Ty::TPtr(_, s1), Ty::TPtr(_, s2)) = (t.ty(v.ty).clone(), t.ty(want).clone()) else {
-                    bail!("type mismatch ({:?} for {:?}) in {}", t.ty(v.ty), t.ty(want), f.name);
+                let (Ty::TPtr(_, s1), Ty::TPtr(_, s2)) = (t.ty(v.ty).clone(), t.ty(want).clone())
+                else {
+                    bail!(
+                        "type mismatch ({:?} for {:?}) in {}",
+                        t.ty(v.ty),
+                        t.ty(want),
+                        f.name
+                    );
                 };
                 if s1 != s2 {
-                    bail!("{}: a pointer in address space {s1} is used as one in {s2}", f.name);
+                    bail!(
+                        "{}: a pointer in address space {s1} is used as one in {s2}",
+                        f.name
+                    );
                 }
                 match &v.v {
                     V::Const(Const::Null) | V::Const(Const::Undef) | V::Const(Const::Zero) => {
@@ -424,7 +467,8 @@ fn rewrite(m: &mut Module, fi: usize, locals: &HashMap<u32, TyId>, globals: &[Ty
                     }
                     V::Const(_) | V::Global(_) => {
                         let old = std::mem::replace(v, Value::new(want, V::Const(Const::Undef)));
-                        *v = Value::new(want, V::Const(Const::Cast(CastOp::Bitcast, Box::new(old))));
+                        *v =
+                            Value::new(want, V::Const(Const::Cast(CastOp::Bitcast, Box::new(old))));
                     }
                     _ => {
                         let id = f.new_local();

@@ -102,7 +102,8 @@ fn lex(src: &str) -> Result<Vec<(Tok, u32)>> {
             b'-' | b'0'..=b'9' => {
                 let s = i;
                 i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'+' | b'-' | b'_'))
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'+' | b'-' | b'_'))
                 {
                     // Stop a label like `5:` at the colon; '-' only follows 'e'.
                     if b[i] == b'-' || b[i] == b'+' {
@@ -141,7 +142,7 @@ fn unescape(s: &str) -> String {
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'\\' && i + 2 < b.len() + 0 && b[i + 1].is_ascii_hexdigit() {
+        if b[i] == b'\\' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -533,12 +534,36 @@ impl<'a> P<'a> {
                         internal = true;
                         self.at += 1;
                     }
-                    "external" | "dso_local" | "dso_preemptable" | "local_unnamed_addr"
-                    | "unnamed_addr" | "hidden" | "protected" | "default" | "linkonce_odr"
-                    | "linkonce" | "weak_odr" | "weak" | "available_externally" | "common"
-                    | "extern_weak" | "appending" | "thread_local" | "externally_initialized"
-                    | "dllimport" | "dllexport" | "fastcc" | "ccc" | "coldcc" | "spir_func"
-                    | "spir_kernel" | "noundef" | "zeroext" | "signext" | "inreg" | "noalias"
+                    "external"
+                    | "dso_local"
+                    | "dso_preemptable"
+                    | "local_unnamed_addr"
+                    | "unnamed_addr"
+                    | "hidden"
+                    | "protected"
+                    | "default"
+                    | "linkonce_odr"
+                    | "linkonce"
+                    | "weak_odr"
+                    | "weak"
+                    | "available_externally"
+                    | "common"
+                    | "extern_weak"
+                    | "appending"
+                    | "thread_local"
+                    | "externally_initialized"
+                    | "dllimport"
+                    | "dllexport"
+                    | "fastcc"
+                    | "ccc"
+                    | "coldcc"
+                    | "spir_func"
+                    | "spir_kernel"
+                    | "noundef"
+                    | "zeroext"
+                    | "signext"
+                    | "inreg"
+                    | "noalias"
                     | "nonnull" => {
                         if w == "linkonce_odr" || w == "linkonce" || w == "weak_odr" || w == "weak"
                         {
@@ -568,7 +593,15 @@ impl<'a> P<'a> {
         let ty = self.ty()?;
         let mut init = None;
         // Declarations (external) have no initialiser.
-        if !self.is_punct(',') && !matches!(self.peek(), Some(Tok::Word(_)) | None | Some(Tok::Global(_)) | Some(Tok::Local(_)) | Some(Tok::Meta(_)))
+        if !self.is_punct(',')
+            && !matches!(
+                self.peek(),
+                Some(Tok::Word(_))
+                    | None
+                    | Some(Tok::Global(_))
+                    | Some(Tok::Local(_))
+                    | Some(Tok::Meta(_))
+            )
             || self.is_word("zeroinitializer")
             || self.is_word("undef")
             || self.is_word("poison")
@@ -622,10 +655,27 @@ impl<'a> P<'a> {
                     let w = w.clone();
                     if matches!(
                         w.as_str(),
-                        "true" | "false" | "null" | "undef" | "poison" | "zeroinitializer"
-                            | "getelementptr" | "bitcast" | "addrspacecast" | "inttoptr"
-                            | "ptrtoint" | "c" | "splat" | "void" | "half" | "bfloat" | "float"
-                            | "double" | "ptr" | "label" | "metadata"
+                        "true"
+                            | "false"
+                            | "null"
+                            | "undef"
+                            | "poison"
+                            | "zeroinitializer"
+                            | "getelementptr"
+                            | "bitcast"
+                            | "addrspacecast"
+                            | "inttoptr"
+                            | "ptrtoint"
+                            | "c"
+                            | "splat"
+                            | "void"
+                            | "half"
+                            | "bfloat"
+                            | "float"
+                            | "double"
+                            | "ptr"
+                            | "label"
+                            | "metadata"
                     ) || (w.starts_with('i') && w[1..].parse::<u32>().is_ok())
                     {
                         return Ok(());
@@ -702,7 +752,9 @@ impl<'a> P<'a> {
             match self.peek() {
                 Some(Tok::Punct('{')) if define => break,
                 None => break,
-                Some(Tok::Word(w)) if (w == "define" || w == "declare" || w == "attributes") => break,
+                Some(Tok::Word(w)) if (w == "define" || w == "declare" || w == "attributes") => {
+                    break
+                }
                 Some(Tok::Global(_)) | Some(Tok::Meta(_)) if !define => {
                     // a following global or named metadata
                     if matches!(self.peek_at(1), Some(Tok::Punct('='))) {
@@ -757,7 +809,9 @@ impl<'a> P<'a> {
             }
             // Instruction.
             let mut result = None;
-            if let (Some(Tok::Local(n)), Some(Tok::Punct('='))) = (self.peek().cloned(), self.peek_at(1)) {
+            if let (Some(Tok::Local(n)), Some(Tok::Punct('='))) =
+                (self.peek().cloned(), self.peek_at(1))
+            {
                 self.at += 2;
                 if let Ok(k) = n.parse::<u32>() {
                     unnamed = k + 1;
@@ -770,7 +824,10 @@ impl<'a> P<'a> {
                     let V::Local(id) = ctx.local(&n) else {
                         bail!("%{n} is both an argument and an instruction");
                     };
-                    Inst { id: Some(id), ..inst }
+                    Inst {
+                        id: Some(id),
+                        ..inst
+                    }
                 }
                 None => inst,
             };
@@ -843,12 +900,15 @@ impl<'a> P<'a> {
                     let raw = self.raw_string()?;
                     let i8t = self.m.types.int(8);
                     V::Const(Const::Agg(
-                        raw.into_iter().map(|b| Value::int(i8t, b as i128)).collect(),
+                        raw.into_iter()
+                            .map(|b| Value::int(i8t, b as i128))
+                            .collect(),
                     ))
                 }
                 "getelementptr" => {
                     let inbounds = self.eat_word("inbounds");
-                    while matches!(self.peek(), Some(Tok::Word(w)) if w == "nuw" || w == "nusw" || w == "inrange") {
+                    while matches!(self.peek(), Some(Tok::Word(w)) if w == "nuw" || w == "nusw" || w == "inrange")
+                    {
                         self.at += 1;
                         self.skip_parens()?;
                     }
@@ -1199,7 +1259,14 @@ impl<'a> P<'a> {
                         break;
                     }
                 }
-                r(ty, Op::Load { ptr, align, volatile })
+                r(
+                    ty,
+                    Op::Load {
+                        ptr,
+                        align,
+                        volatile,
+                    },
+                )
             }
             "store" => {
                 let volatile = self.eat_word("volatile");
@@ -1215,7 +1282,15 @@ impl<'a> P<'a> {
                         break;
                     }
                 }
-                r(void, Op::Store { val, ptr, align, volatile })
+                r(
+                    void,
+                    Op::Store {
+                        val,
+                        ptr,
+                        align,
+                        volatile,
+                    },
+                )
             }
             "getelementptr" => {
                 let mut inbounds = false;
@@ -1241,7 +1316,15 @@ impl<'a> P<'a> {
                 // A vector of pointers is not supported; the result is a
                 // pointer in the base's address space.
                 let ty = ptr.ty;
-                r(ty, Op::Gep { inbounds, source, ptr, indices })
+                r(
+                    ty,
+                    Op::Gep {
+                        inbounds,
+                        source,
+                        ptr,
+                        indices,
+                    },
+                )
             }
             "extractelement" => {
                 let v = self.typed_value(ctx)?;
@@ -1340,7 +1423,15 @@ impl<'a> P<'a> {
                     Ty::Func { ret, .. } => *ret,
                     _ => ret,
                 };
-                r(ret, Op::Call { callee, args, flags, tail })
+                r(
+                    ret,
+                    Op::Call {
+                        callee,
+                        args,
+                        flags,
+                        tail,
+                    },
+                )
             }
             "freeze" => {
                 // freeze x is x for our purposes (older readers lack it).

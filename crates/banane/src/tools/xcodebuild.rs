@@ -1164,6 +1164,7 @@ impl<'a> Builder<'a> {
         let mut link_extra: Vec<Vec<String>> = vec![Vec::new(); arch_settings.len()];
         let mut uses_cxx = false;
         let header_dirs = self.header_dirs();
+        let mut metal_functions: Vec<msl::metallib::Function> = Vec::new();
 
         // Script phases before the first Sources phase run first, as in
         // Xcode: they may produce what the sources need (Flutter's "Run
@@ -1238,7 +1239,11 @@ impl<'a> Builder<'a> {
                                 self.compile_data_model(&f.path, &app)?;
                                 continue;
                             }
-                            "metal" | "intentdefinition" | "xcdatamodeld" | "storyboard" => {
+                            "metal" => {
+                                self.compile_metal(&f.path, s, &header_dirs, &mut metal_functions);
+                                continue;
+                            }
+                            "intentdefinition" | "xcdatamodeld" | "storyboard" => {
                                 self.unsupported(
                                     "compile",
                                     &format!("source type .{ext}"),
@@ -1334,6 +1339,9 @@ impl<'a> Builder<'a> {
                 }
                 other => self.unsupported("build-phase", other, &format!("build phase {other}")),
             }
+        }
+        if !metal_functions.is_empty() && self.failed.is_empty() {
+            self.link_metal(&metal_functions, s, &app)?;
         }
         if !self.failed.is_empty() {
             bail!("build failed");
@@ -2104,6 +2112,75 @@ impl<'a> Builder<'a> {
 
     /// Compiles an Xcode 3 Core Data model to `<name>.mom` in the app, as
     /// Xcode's DataModelCompile step does.
+    /// The AIR target of the Metal sources: AIR 2.3 for the deployment
+    /// target (see `msl::parse_target`).
+    fn metal_target(s: &Settings) -> Result<msl::Target> {
+        let sim = if s.get("PLATFORM_NAME") == "iphonesimulator" {
+            "-simulator"
+        } else {
+            ""
+        };
+        msl::parse_target(&format!(
+            "air64-apple-ios{}{sim}",
+            s.get("IPHONEOS_DEPLOYMENT_TARGET")
+        ))
+    }
+
+    /// Compiles a `.metal` source with banane's Metal compiler, as Xcode's
+    /// CompileMetalFile step does; its functions go into default.metallib.
+    fn compile_metal(
+        &mut self,
+        input: &Path,
+        s: &Settings,
+        header_dirs: &[PathBuf],
+        out: &mut Vec<msl::metallib::Function>,
+    ) {
+        self.log(format!("CompileMetalFile {}", input.display()));
+        let result = (|| -> Result<Vec<msl::metallib::Function>> {
+            let mut include_dirs: Vec<PathBuf> = header_dirs.to_vec();
+            for d in s.list("MTL_HEADER_SEARCH_PATHS") {
+                include_dirs.push(PathBuf::from(d));
+            }
+            if let Some(dir) = input.parent() {
+                include_dirs.push(dir.to_path_buf());
+            }
+            let opts = msl::Options {
+                clang: env::clang()?,
+                cache: env::home().join("cache").join("metal"),
+                include_dirs,
+                defines: s.list("MTL_PREPROCESSOR_DEFINITIONS"),
+                preprocess_args: Vec::new(),
+                target: Self::metal_target(s)?,
+                keep_temps: None,
+            };
+            Ok(msl::compile_file(input, &opts)?.functions)
+        })();
+        match result {
+            Ok(f) => out.extend(f),
+            Err(e) => {
+                eprintln!("{}: error: {e:#}", input.display());
+                self.failed
+                    .push(format!("CompileMetalFile {}", input.display()));
+            }
+        }
+    }
+
+    /// Links the compiled Metal functions into `default.metallib` at the top
+    /// of the app, as Xcode's MetalLink step does.
+    fn link_metal(
+        &mut self,
+        functions: &[msl::metallib::Function],
+        s: &Settings,
+        app: &Path,
+    ) -> Result<()> {
+        let out = app.join("default.metallib");
+        self.log(format!("MetalLink {}", out.display()));
+        let lib = msl::metallib::write(functions, &Self::metal_target(s)?)?;
+        std::fs::create_dir_all(app)?;
+        std::fs::write(&out, lib).with_context(|| format!("writing {}", out.display()))?;
+        Ok(())
+    }
+
     fn compile_data_model(&mut self, input: &Path, app: &Path) -> Result<()> {
         let out = app.join(super::momc::mom_name(input));
         self.log(format!(

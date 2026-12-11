@@ -6,6 +6,15 @@
 //! bitcode with Metal's address spaces, intrinsics and metadata ([`air`],
 //! [`typed`], [`bitcode`]). [`metallib`] packs AIR into a `.metallib`.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::type_complexity,
+    clippy::collapsible_if,
+    clippy::collapsible_match,
+    clippy::len_without_is_empty,
+    clippy::while_let_loop
+)]
+
 pub mod air;
 pub mod bitcode;
 pub mod front;
@@ -30,9 +39,21 @@ const HEADERS: &[(&str, &str)] = &[
 /// own includes and macros) sees as empty: the second pass includes the
 /// real standard library ahead of the rewritten source.
 const STUBS: &[&str] = &[
-    "metal_stdlib", "simd/simd.h", "metal_math", "metal_common", "metal_geometric", "metal_relational",
-    "metal_texture", "metal_atomic", "metal_compute", "metal_graphics", "metal_matrix", "metal_integer",
-    "metal_pack", "metal_types", "metal_assert",
+    "metal_stdlib",
+    "simd/simd.h",
+    "metal_math",
+    "metal_common",
+    "metal_geometric",
+    "metal_relational",
+    "metal_texture",
+    "metal_atomic",
+    "metal_compute",
+    "metal_graphics",
+    "metal_matrix",
+    "metal_integer",
+    "metal_pack",
+    "metal_types",
+    "metal_assert",
 ];
 
 fn write_if_changed(p: &Path, text: &str) -> Result<()> {
@@ -83,7 +104,7 @@ pub struct Compiled {
 impl Compiled {
     /// The `.air` file banane writes: the module, then each function's own
     /// module after it (see [`metallib::air_file`]).
-    pub fn air_file(&self) -> Vec<u8> {
+    pub fn air_file(&self) -> anyhow::Result<Vec<u8>> {
         metallib::air_file(&self.bitcode, &self.functions)
     }
 }
@@ -100,7 +121,15 @@ fn run(cmd: &mut Command, what: &str) -> Result<Vec<u8>> {
 pub fn compile_file(source: &Path, opts: &Options) -> Result<Compiled> {
     let (inc, stubs) = install_headers(&opts.cache)?;
     let mut pp = Command::new(&opts.clang);
-    pp.args(["-E", "-x", "c++", "-std=c++17", "-nostdinc", "-D__METAL_VERSION__=230", "-D__METAL__=1"]);
+    pp.args([
+        "-E",
+        "-x",
+        "c++",
+        "-std=c++17",
+        "-nostdinc",
+        "-D__METAL_VERSION__=230",
+        "-D__METAL__=1",
+    ]);
     pp.arg("-I").arg(&stubs);
     for d in &opts.include_dirs {
         pp.arg("-I").arg(d);
@@ -118,11 +147,30 @@ pub fn compile_file(source: &Path, opts: &Options) -> Result<Compiled> {
     std::fs::write(&cpp, &front.source)?;
     let mut cc = Command::new(&opts.clang);
     cc.args([
-        "-target", "spir64", "-x", "c++", "-std=c++17", "-O2", "-ffast-math", "-fno-builtin",
-        "-ffreestanding", "-nostdinc", "-S", "-emit-llvm", "-Wno-c99-extensions", "-fno-exceptions", "-fno-rtti",
-        "-D__METAL_VERSION__=230", "-D__METAL__=1",
+        "-target",
+        "spir64",
+        "-x",
+        "c++",
+        "-std=c++17",
+        "-O2",
+        "-ffast-math",
+        "-fno-builtin",
+        "-ffreestanding",
+        "-nostdinc",
+        "-S",
+        "-emit-llvm",
+        "-Wno-c99-extensions",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-D__METAL_VERSION__=230",
+        "-D__METAL__=1",
     ]);
-    cc.arg("-I").arg(&inc).args(["-include", "metal_stdlib", "-include", "simd/simd.h"]).arg("-o").arg(&ll).arg(&cpp);
+    cc.arg("-I")
+        .arg(&inc)
+        .args(["-include", "metal_stdlib", "-include", "simd/simd.h"])
+        .arg("-o")
+        .arg(&ll)
+        .arg(&cpp);
     run(&mut cc, "clang")?;
     let text = std::fs::read_to_string(&ll)?;
     if let Some(keep) = &opts.keep_temps {
@@ -139,13 +187,20 @@ pub fn compile_file(source: &Path, opts: &Options) -> Result<Compiled> {
         .zip(out.modules)
         .map(|(info, module)| metallib::Function { info, module })
         .collect();
-    Ok(Compiled { bitcode: out.bitcode, functions })
+    Ok(Compiled {
+        bitcode: out.bitcode,
+        functions,
+    })
 }
 
 fn tempdir(base: &Path) -> Result<PathBuf> {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
-    let d = base.join(format!("tmp-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let d = base.join(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&d)?;
     Ok(d)
 }
@@ -163,7 +218,9 @@ pub fn parse_target(triple: &str) -> anyhow::Result<Target> {
     let _vendor = parts.next();
     let os_ver = parts.next().unwrap_or("");
     let simulator = parts.next() == Some("simulator");
-    let split = os_ver.find(|c: char| c.is_ascii_digit()).unwrap_or(os_ver.len());
+    let split = os_ver
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(os_ver.len());
     let (os, ver) = os_ver.split_at(split);
     let mut v: Vec<u32> = ver.split('.').filter_map(|x| x.parse().ok()).collect();
     v.resize(3, 0);
@@ -183,5 +240,11 @@ pub fn parse_target(triple: &str) -> anyhow::Result<Target> {
     if v[..] < min[..] {
         v = min.to_vec();
     }
-    Ok(Target { os: os.into(), simulator, version: (v[0], v[1], v[2]), air: (2, 3), language: (2, 3) })
+    Ok(Target {
+        os: os.into(),
+        simulator,
+        version: (v[0], v[1], v[2]),
+        air: (2, 3),
+        language: (2, 3),
+    })
 }

@@ -50,7 +50,7 @@ impl Bits {
         if self.n > 0 {
             self.emit(0, 8 - self.n);
         }
-        while self.out.len() % 4 != 0 {
+        while !self.out.len().is_multiple_of(4) {
             self.out.push(0);
         }
     }
@@ -120,7 +120,7 @@ impl Writer {
         self.b.vbr(blob.len() as u64, 6);
         self.b.align32();
         self.b.out.extend_from_slice(blob);
-        while self.b.out.len() % 4 != 0 {
+        while !self.b.out.len().is_multiple_of(4) {
             self.b.out.push(0);
         }
     }
@@ -381,7 +381,13 @@ fn align_enc(a: u64) -> u64 {
 }
 
 /// Writes `m` (typed pointers only) with `md` as its named metadata.
-pub fn write(m: &Module, source_filename: &str, triple: &str, datalayout: &str, md: &NamedMd) -> Result<Vec<u8>> {
+pub fn write(
+    m: &Module,
+    source_filename: &str,
+    triple: &str,
+    datalayout: &str,
+    md: &NamedMd,
+) -> Result<Vec<u8>> {
     let mut e = Enc {
         m,
         tmap: HashMap::new(),
@@ -567,6 +573,26 @@ pub fn write(m: &Module, source_filename: &str, triple: &str, datalayout: &str, 
     Ok(out)
 }
 
+/// Appends a top-level block holding `blob` to a wrapped bitcode file.
+/// LLVM's reader skips top-level blocks it doesn't know, so the file stays
+/// valid bitcode.
+pub fn append_block(bitcode: &[u8], block_id: u64, blob: &[u8]) -> Result<Vec<u8>> {
+    if bitcode.len() < 20 || bitcode[..4] != [0xde, 0xc0, 0x17, 0x0b] {
+        anyhow::bail!("not wrapped bitcode");
+    }
+    let off = u32::from_le_bytes(bitcode[8..12].try_into()?) as usize;
+    let size = u32::from_le_bytes(bitcode[12..16].try_into()?) as usize;
+    let mut w = Writer::new();
+    w.enter(block_id, 3);
+    w.blob_record(1, blob);
+    w.exit();
+    let mut out = bitcode[..off + size].to_vec();
+    out.extend_from_slice(&w.b.out);
+    let new_size = (out.len() - off) as u32;
+    out[12..16].copy_from_slice(&new_size.to_le_bytes());
+    Ok(out)
+}
+
 pub fn global_ptr_type(m: &Module, g: &Global) -> TyId {
     m.types
         .lookup(&Ty::TPtr(g.ty, g.space))
@@ -603,7 +629,9 @@ fn add_const(list: &mut Vec<(TyId, Const)>, ids: &mut HashMap<String, u64>, base
             }
         }
         Const::Cast(_, x) => add_const(list, ids, base, x),
-        Const::Gep { base: b, indices, .. } => {
+        Const::Gep {
+            base: b, indices, ..
+        } => {
             add_const(list, ids, base, b);
             for x in indices {
                 add_const(list, ids, base, x);
@@ -746,7 +774,15 @@ fn write_metadata(w: &mut Writer, e: &Enc, md: &NamedMd, const_base: u64) -> Res
     for (name, nodes) in md {
         let mut ids = Vec::new();
         for n in nodes {
-            ids.push(emit(w, e, n, &mut next, &mut strings, &mut values, const_base)?);
+            ids.push(emit(
+                w,
+                e,
+                n,
+                &mut next,
+                &mut strings,
+                &mut values,
+                const_base,
+            )?);
         }
         w.record_str(4, name); // METADATA_NAME
         w.record(10, &ids); // METADATA_NAMED_NODE
@@ -903,7 +939,8 @@ fn add_const_fn(fe: &mut FnEnc, e: &Enc, v: &Value) {
     if fe.const_ids.contains_key(&k) {
         return;
     }
-    fe.const_ids.insert(k, fe.first_const + fe.consts.len() as u64);
+    fe.const_ids
+        .insert(k, fe.first_const + fe.consts.len() as u64);
     fe.consts.push((v.ty, c.clone()));
 }
 
@@ -1013,21 +1050,35 @@ fn write_inst(w: &mut Writer, e: &Enc, fe: &FnEnc, i: &Inst, inst_id: u64) -> Re
             ops.push((a & 31) | (1 << 6) | ((a >> 5) << 8));
             19
         }
-        Op::Load { ptr, align, volatile } => {
+        Op::Load {
+            ptr,
+            align,
+            volatile,
+        } => {
             push_vt(&mut ops, ptr)?;
             ops.push(e.type_id(i.ty));
             ops.push(align_enc(*align));
             ops.push(*volatile as u64);
             20
         }
-        Op::Store { val, ptr, align, volatile } => {
+        Op::Store {
+            val,
+            ptr,
+            align,
+            volatile,
+        } => {
             push_vt(&mut ops, ptr)?;
             push_vt(&mut ops, val)?;
             ops.push(align_enc(*align));
             ops.push(*volatile as u64);
             44
         }
-        Op::Gep { inbounds, source, ptr, indices } => {
+        Op::Gep {
+            inbounds,
+            source,
+            ptr,
+            indices,
+        } => {
             ops.push(*inbounds as u64);
             ops.push(e.type_id(*source));
             push_vt(&mut ops, ptr)?;
@@ -1066,10 +1117,15 @@ fn write_inst(w: &mut Writer, e: &Enc, fe: &FnEnc, i: &Inst, inst_id: u64) -> Re
             ops.extend(idx.iter().map(|&x| x as u64));
             27
         }
-        Op::Call { callee, args, flags, tail } => {
+        Op::Call {
+            callee,
+            args,
+            flags,
+            tail,
+        } => {
             let f = &m.functions[*callee as usize];
             ops.push(0); // attributes
-            // Only calls returning floats may carry fast-math flags.
+                         // Only calls returning floats may carry fast-math flags.
             let fmf = *flags != 0 && m.types.is_float(i.ty);
             ops.push((*tail as u64) | (1 << 15) | ((fmf as u64) << 17));
             if fmf {

@@ -91,13 +91,17 @@ pub fn lex(src: &str) -> Vec<Tok> {
                 i += 1;
             }
             TokKind::Ident
-        } else if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
+        } else if c.is_ascii_digit()
+            || (c == b'.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit()))
+        {
             i += 1;
             while i < b.len() {
                 let d = b[i];
-                if d.is_ascii_alphanumeric() || d == b'.' || d == b'_' {
-                    i += 1;
-                } else if (d == b'+' || d == b'-') && matches!(b[i - 1], b'e' | b'E' | b'p' | b'P') {
+                if d.is_ascii_alphanumeric()
+                    || d == b'.'
+                    || d == b'_'
+                    || ((d == b'+' || d == b'-') && matches!(b[i - 1], b'e' | b'E' | b'p' | b'P'))
+                {
                     i += 1;
                 } else {
                     break;
@@ -147,17 +151,30 @@ pub enum Stage {
 #[derive(Clone, Debug)]
 pub enum ArgKind {
     /// `[[buffer(n)]]`: address space 1 (device) or 2 (constant).
-    Buffer { space: u32, writable: bool, by_ref: bool },
+    Buffer {
+        space: u32,
+        writable: bool,
+        by_ref: bool,
+    },
     /// `[[threadgroup(n)]]`.
     Threadgroup,
     /// `[[texture(n)]]`; `ty` is the AIR spelling (`texture2d<half, sample>`)
     /// and `handle` the AIR struct (`struct._texture_2d_t`).
-    Texture { ty: String, access: String, handle: String },
+    Texture {
+        ty: String,
+        access: String,
+        handle: String,
+    },
     Sampler,
     /// A built-in input such as `[[vertex_id]]`.
-    Builtin { attr: Attr },
+    Builtin {
+        attr: Attr,
+    },
     /// One member of a `[[stage_in]]` struct.
-    StageIn { member: String, attrs: Vec<Attr> },
+    StageIn {
+        member: String,
+        attrs: Vec<Attr>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -256,8 +273,11 @@ impl Edits {
             out.push_str(&w);
             // Keep line numbers: clang's diagnostics point into the
             // source through the preprocessor's line markers.
-            let lost = src[s..e].matches('\n').count().saturating_sub(w.matches('\n').count());
-            out.extend(std::iter::repeat('\n').take(lost));
+            let lost = src[s..e]
+                .matches('\n')
+                .count()
+                .saturating_sub(w.matches('\n').count());
+            out.extend(std::iter::repeat_n('\n', lost));
             at = e;
         }
         out.push_str(&src[at..]);
@@ -270,12 +290,12 @@ fn text(toks: &[Tok]) -> String {
     for (i, t) in toks.iter().enumerate() {
         if i > 0 {
             let prev = &toks[i - 1];
-            let glue = matches!(t.text.as_str(), "," | ")" | ">" | ":" | "*" | "&" | "[" | "]" | "(")
-                || matches!(prev.text.as_str(), "(" | "<" | ":" | "[")
+            let glue = matches!(
+                t.text.as_str(),
+                "," | ")" | ">" | ":" | "*" | "&" | "[" | "]" | "("
+            ) || matches!(prev.text.as_str(), "(" | "<" | ":" | "[")
                 || (t.text == "<" && prev.kind == TokKind::Ident);
-            if !glue {
-                s.push(' ');
-            } else if t.text == "*" || t.text == "&" {
+            if !glue || t.text == "*" || t.text == "&" {
                 s.push(' ');
             }
         }
@@ -324,7 +344,10 @@ fn parse_attrs(toks: &[Tok]) -> Vec<Attr> {
         }
         // Namespaced attributes (clang::xyz) keep only the last part.
         let mut name = toks[i].text.clone();
-        while i + 3 < toks.len() + 1 && toks.get(i + 1).is_some_and(|t| t.text == ":") && toks.get(i + 2).is_some_and(|t| t.text == ":") {
+        while i + 3 < toks.len() + 1
+            && toks.get(i + 1).is_some_and(|t| t.text == ":")
+            && toks.get(i + 2).is_some_and(|t| t.text == ":")
+        {
             i += 3;
             if let Some(t) = toks.get(i) {
                 name = t.text.clone();
@@ -405,7 +428,16 @@ fn split_commas(toks: &[Tok]) -> Vec<Vec<Tok>> {
     out
 }
 
-const QUALIFIERS: &[&str] = &["device", "constant", "thread", "threadgroup", "const", "volatile", "restrict", "__restrict"];
+const QUALIFIERS: &[&str] = &[
+    "device",
+    "constant",
+    "thread",
+    "threadgroup",
+    "const",
+    "volatile",
+    "restrict",
+    "__restrict",
+];
 
 /// Reads struct definitions: `struct N { ... };` and
 /// `typedef struct [N] { ... } M;`.
@@ -494,7 +526,10 @@ fn members_of(decl: &[Tok], out: &mut Vec<Member>) {
         return;
     }
     let first = &decl[0].text;
-    if matches!(first.as_str(), "using" | "typedef" | "static" | "friend" | "template" | "public" | "private" | "protected") {
+    if matches!(
+        first.as_str(),
+        "using" | "typedef" | "static" | "friend" | "template" | "public" | "private" | "protected"
+    ) {
         return;
     }
     // A member function declaration: an identifier followed by '(' at the
@@ -516,7 +551,11 @@ fn members_of(decl: &[Tok], out: &mut Vec<Member>) {
         // Drop an initialiser, bit-field width and array suffix.
         let end = toks
             .iter()
-            .position(|t| t.text == "=" || t.text == "[" || t.text == ":" && !toks.iter().any(|x| x.text == "::"))
+            .position(|t| {
+                t.text == "="
+                    || t.text == "["
+                    || t.text == ":" && !toks.iter().any(|x| x.text == "::")
+            })
             .unwrap_or(toks.len());
         let toks = &toks[..end];
         let Some(name_at) = toks.iter().rposition(|t| t.kind == TokKind::Ident) else {
@@ -553,7 +592,10 @@ impl Probes {
 fn texture_info(ty: &str) -> Result<(String, String, String)> {
     let ty = ty.replace("metal::", "");
     let (base, args) = match ty.find('<') {
-        Some(p) => (ty[..p].trim().to_string(), ty[p + 1..ty.rfind('>').unwrap_or(ty.len())].to_string()),
+        Some(p) => (
+            ty[..p].trim().to_string(),
+            ty[p + 1..ty.rfind('>').unwrap_or(ty.len())].to_string(),
+        ),
         None => (ty.trim().to_string(), String::new()),
     };
     let handle = match base.as_str() {
@@ -569,12 +611,19 @@ fn texture_info(ty: &str) -> Result<(String, String, String)> {
         bail!("{base} textures aren't supported yet (only texture2d)");
     }
     let mut parts = args.split(',').map(|s| s.trim().to_string());
-    let elem = parts.next().filter(|s| !s.is_empty()).unwrap_or_else(|| "float".into());
+    let elem = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "float".into());
     let access = parts
         .next()
         .map(|a| a.trim_start_matches("access::").to_string())
         .unwrap_or_else(|| "sample".into());
-    Ok((format!("{base}<{elem}, {access}>"), access, handle.to_string()))
+    Ok((
+        format!("{base}<{elem}, {access}>"),
+        access,
+        handle.to_string(),
+    ))
 }
 
 pub fn rewrite(src: &str) -> Result<Front> {
@@ -584,7 +633,11 @@ pub fn rewrite(src: &str) -> Result<Front> {
     let struct_defs = structs(&toks);
     let find_struct = |name: &str| -> Option<Vec<Member>> {
         let name = name.trim().rsplit("::").next().unwrap_or(name);
-        struct_defs.iter().rev().find(|(n, _)| n == name).map(|(_, m)| m.clone())
+        struct_defs
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, m)| m.clone())
     };
 
     let mut entries = Vec::new();
@@ -622,11 +675,20 @@ pub fn rewrite(src: &str) -> Result<Front> {
             "kernel" => Some(Stage::Kernel),
             _ => None,
         };
-        let attr_stage = if t.text == "[" && toks.get(i + 1).is_some_and(|t| t.text == "[") && paren_depth == 0 {
+        let attr_stage = if t.text == "["
+            && toks.get(i + 1).is_some_and(|t| t.text == "[")
+            && paren_depth == 0
+        {
             match toks.get(i + 2).map(|t| t.text.as_str()) {
-                Some("vertex") if toks.get(i + 3).is_some_and(|t| t.text == "]") => Some(Stage::Vertex),
-                Some("fragment") if toks.get(i + 3).is_some_and(|t| t.text == "]") => Some(Stage::Fragment),
-                Some("kernel") if toks.get(i + 3).is_some_and(|t| t.text == "]") => Some(Stage::Kernel),
+                Some("vertex") if toks.get(i + 3).is_some_and(|t| t.text == "]") => {
+                    Some(Stage::Vertex)
+                }
+                Some("fragment") if toks.get(i + 3).is_some_and(|t| t.text == "]") => {
+                    Some(Stage::Fragment)
+                }
+                Some("kernel") if toks.get(i + 3).is_some_and(|t| t.text == "]") => {
+                    Some(Stage::Kernel)
+                }
                 _ => None,
             }
         } else {
@@ -640,8 +702,13 @@ pub fn rewrite(src: &str) -> Result<Front> {
             let entry = parse_entry(&toks, i, qual_end, stage, &find_struct, &mut probes)
                 .with_context(|| format!("line {}: reading the entry point", t.line))?;
             if let Some((mut e, name_tok, params_close)) = entry {
-                let full = ns.iter().map(|(n, _)| format!("{n}::")).collect::<String>() + &e.user_name;
-                edits.replace(t.start, toks[qual_end - 1].end, "static __attribute__((always_inline, nodebug)) inline");
+                let full =
+                    ns.iter().map(|(n, _)| format!("{n}::")).collect::<String>() + &e.user_name;
+                edits.replace(
+                    t.start,
+                    toks[qual_end - 1].end,
+                    "static __attribute__((always_inline, nodebug)) inline",
+                );
                 let _ = name_tok;
                 generated.push_str(&e.wrapper_code.replace("@CALL@", &full));
                 e.entry.wrapper = format!("__air_entry_{}", e.entry.name);
@@ -686,8 +753,16 @@ pub fn rewrite(src: &str) -> Result<Front> {
                     if !decl {
                         edits.replace(t.start, t.end, "");
                     } else {
-                        let section = if t.text == "constant" { "__air_constant" } else { "__air_threadgroup" };
-                        let stat = if i > 0 && toks[i - 1].text == "static" { "" } else { "static " };
+                        let section = if t.text == "constant" {
+                            "__air_constant"
+                        } else {
+                            "__air_threadgroup"
+                        };
+                        let stat = if i > 0 && toks[i - 1].text == "static" {
+                            ""
+                        } else {
+                            "static "
+                        };
                         let cnst = if t.text == "constant" { "const " } else { "" };
                         edits.replace(
                             t.start,
@@ -699,15 +774,28 @@ pub fn rewrite(src: &str) -> Result<Front> {
                 name if is_vector_type(name) => {
                     let prev = i.checked_sub(1).map(|p| toks[p].text.as_str());
                     let next = toks.get(i + 1).map(|t| t.text.as_str());
-                    let qualified = i >= 3 && toks[i - 1].text == ":" && toks[i - 2].text == ":" && toks[i - 3].text == "metal";
-                    let start = if qualified { toks[i - 3].start } else { t.start };
-                    let prev_ok = !matches!(prev, Some("operator") | Some(".") | Some(">") | Some("struct") | Some("typedef"))
-                        && !(prev == Some(":") && !qualified);
+                    let qualified = i >= 3
+                        && toks[i - 1].text == ":"
+                        && toks[i - 2].text == ":"
+                        && toks[i - 3].text == "metal";
+                    let start = if qualified {
+                        toks[i - 3].start
+                    } else {
+                        t.start
+                    };
+                    let prev_ok = !matches!(
+                        prev,
+                        Some("operator") | Some(".") | Some(">") | Some("struct") | Some("typedef")
+                    ) && !(prev == Some(":") && !qualified);
                     if prev_ok && next == Some("(") {
                         edits.replace(start, t.end, format!("__metal::make<{name}>"));
                     } else if prev_ok && next == Some("{") {
                         if let Some(c) = matching(&toks, i + 1) {
-                            edits.replace(start, toks[i + 1].end, format!("__metal::make<{name}>("));
+                            edits.replace(
+                                start,
+                                toks[i + 1].end,
+                                format!("__metal::make<{name}>("),
+                            );
                             edits.replace(toks[c].start, toks[c].end, ")");
                         }
                     }
@@ -716,7 +804,11 @@ pub fn rewrite(src: &str) -> Result<Front> {
                     if let Some(c) = matching(&toks, i + 1) {
                         if toks.get(c + 1).is_some_and(|x| x.text == "(") {
                             let inner = &src[toks[i + 1].end..toks[c].start];
-                            edits.replace(t.start, toks[c].end, format!("__metal::make<metal::vec<{inner}>>"));
+                            edits.replace(
+                                t.start,
+                                toks[c].end,
+                                format!("__metal::make<metal::vec<{inner}>>"),
+                            );
                             i = c + 1;
                             continue;
                         }
@@ -727,7 +819,10 @@ pub fn rewrite(src: &str) -> Result<Front> {
         }
         if t.kind == TokKind::Number {
             let s = &t.text;
-            if (s.ends_with('h') || s.ends_with('H')) && !s.starts_with("0x") && !s.starts_with("0X") {
+            if (s.ends_with('h') || s.ends_with('H'))
+                && !s.starts_with("0x")
+                && !s.starts_with("0X")
+            {
                 edits.replace(t.start, t.end, format!("((half){})", &s[..s.len() - 1]));
             }
         }
@@ -753,7 +848,16 @@ pub fn rewrite(src: &str) -> Result<Front> {
 /// declaration (rather than qualifying a pointer or reference type).
 fn is_variable_decl(toks: &[Tok], i: usize) -> bool {
     let prev = i.checked_sub(1).map(|p| toks[p].text.as_str());
-    let at_start = matches!(prev, None | Some(";") | Some("{") | Some("}") | Some("static") | Some(">") | Some("constexpr") | Some(":"));
+    let at_start = matches!(
+        prev,
+        None | Some(";")
+            | Some("{")
+            | Some("}")
+            | Some("static")
+            | Some(">")
+            | Some("constexpr")
+            | Some(":")
+    );
     if !at_start {
         return false;
     }
@@ -807,7 +911,13 @@ fn parse_entry(
     let name_at = open - 1;
     let user_name = toks[name_at].text.clone();
     let (ret_toks, fn_attrs) = strip_attrs(&toks[after_qual..name_at]);
-    let ret_ty = text(&ret_toks.iter().filter(|t| !QUALIFIERS.contains(&t.text.as_str())).cloned().collect::<Vec<_>>());
+    let ret_ty = text(
+        &ret_toks
+            .iter()
+            .filter(|t| !QUALIFIERS.contains(&t.text.as_str()))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
     let Some(close) = matching(toks, open) else {
         bail!("unbalanced parentheses in {user_name}");
     };
@@ -835,18 +945,24 @@ fn parse_entry(
     let mut call_args: Vec<String> = Vec::new();
     let mut prelude = String::new();
     let params = split_commas(&toks[open + 1..close]);
-    let params: Vec<Vec<Tok>> = if params.len() == 1 && params[0].len() == 1 && params[0][0].text == "void" {
-        Vec::new()
-    } else {
-        params
-    };
+    let params: Vec<Vec<Tok>> =
+        if params.len() == 1 && params[0].len() == 1 && params[0][0].text == "void" {
+            Vec::new()
+        } else {
+            params
+        };
     for (pi, p) in params.iter().enumerate() {
         let (ptoks, attrs) = strip_attrs(p);
         // Drop a default argument.
-        let end = ptoks.iter().position(|t| t.text == "=").unwrap_or(ptoks.len());
+        let end = ptoks
+            .iter()
+            .position(|t| t.text == "=")
+            .unwrap_or(ptoks.len());
         let ptoks = &ptoks[..end];
         let (pname, ty_toks) = match ptoks.last() {
-            Some(t) if t.kind == TokKind::Ident && ptoks.len() > 1 => (t.text.clone(), &ptoks[..ptoks.len() - 1]),
+            Some(t) if t.kind == TokKind::Ident && ptoks.len() > 1 => {
+                (t.text.clone(), &ptoks[..ptoks.len() - 1])
+            }
             _ => (format!("__arg{pi}"), ptoks),
         };
         let has = |q: &str| ty_toks.iter().any(|t| t.text == q);
@@ -873,12 +989,19 @@ fn parse_entry(
             bail!("parameter {pname} of {user_name} has no attribute such as [[buffer(n)]]");
         };
         let slot = |probes: &mut Probes| -> Result<usize> {
-            let e = attr.args.first().with_context(|| format!("[[{}]] needs an index", attr.name))?;
+            let e = attr
+                .args
+                .first()
+                .with_context(|| format!("[[{}]] needs an index", attr.name))?;
             Ok(probes.add(e.clone()))
         };
         match attr.name.as_str() {
             "buffer" | "threadgroup" => {
-                let space = if attr.name == "threadgroup" { 3 } else { space.unwrap_or(1) };
+                let space = if attr.name == "threadgroup" {
+                    3
+                } else {
+                    space.unwrap_or(1)
+                };
                 if !is_ptr && !is_ref {
                     bail!("buffer parameter {pname} of {user_name} must be a pointer or reference");
                 }
@@ -890,7 +1013,12 @@ fn parse_entry(
                 let atomic_of = canonical_type(&base_ty)
                     .strip_prefix("atomic_")
                     .map(str::to_string)
-                    .or_else(|| canonical_type(&base_ty).strip_prefix("atomic<").and_then(|t| t.strip_suffix('>')).map(|t| t.trim().to_string()));
+                    .or_else(|| {
+                        canonical_type(&base_ty)
+                            .strip_prefix("atomic<")
+                            .and_then(|t| t.strip_suffix('>'))
+                            .map(|t| t.trim().to_string())
+                    });
                 let mut arg_ty = canonical_type(&base_ty);
                 if let Some(t) = atomic_of {
                     let off = probes.add("0".to_string());
@@ -906,7 +1034,11 @@ fn parse_entry(
                     }
                 }
                 wparams.push(format!("{base_ty} *{wname}"));
-                call_args.push(if is_ref { format!("*{wname}") } else { wname.clone() });
+                call_args.push(if is_ref {
+                    format!("*{wname}")
+                } else {
+                    wname.clone()
+                });
                 args.push(Arg {
                     kind: if attr.name == "threadgroup" {
                         ArgKind::Threadgroup
@@ -966,7 +1098,15 @@ fn parse_entry(
                 for (mi, m) in members.iter().enumerate() {
                     // Vertex-only outputs aren't fragment inputs.
                     if stage == Stage::Fragment
-                        && m.attrs.iter().any(|a| matches!(a.name.as_str(), "point_size" | "clip_distance" | "render_target_array_index" | "viewport_array_index"))
+                        && m.attrs.iter().any(|a| {
+                            matches!(
+                                a.name.as_str(),
+                                "point_size"
+                                    | "clip_distance"
+                                    | "render_target_array_index"
+                                    | "viewport_array_index"
+                            )
+                        })
                     {
                         continue;
                     }
@@ -990,7 +1130,10 @@ fn parse_entry(
             }
             _ => {
                 if is_ptr || is_ref {
-                    bail!("parameter {pname} of {user_name}: [[{}]] on a pointer", attr.name);
+                    bail!(
+                        "parameter {pname} of {user_name}: [[{}]] on a pointer",
+                        attr.name
+                    );
                 }
                 wparams.push(format!("{base_ty} {wname}"));
                 call_args.push(wname.clone());
@@ -1032,13 +1175,20 @@ fn parse_entry(
     } else {
         out_params.push(format!("{ret_ty} *__o0"));
         let attr = match stage {
-            Stage::Vertex => Attr { name: "position".into(), args: vec![] },
+            Stage::Vertex => Attr {
+                name: "position".into(),
+                args: vec![],
+            },
             _ => Attr {
                 name: "color".into(),
                 args: vec!["0".into()],
             },
         };
-        let mut attrs: Vec<Attr> = fn_attrs.iter().filter(|a| a.name != "host_name").cloned().collect();
+        let mut attrs: Vec<Attr> = fn_attrs
+            .iter()
+            .filter(|a| a.name != "host_name")
+            .cloned()
+            .collect();
         if attrs.is_empty() {
             attrs.push(attr);
         }
