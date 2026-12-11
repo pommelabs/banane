@@ -134,6 +134,19 @@ fn quad_matches_xcode_conventions() {
 }
 
 #[test]
+fn air_files_record_their_target() {
+    let Some(c) = compile("quad.metal", "air64-apple-ios15.0-simulator") else {
+        return;
+    };
+    let air = c.air_file().unwrap();
+    assert_eq!(
+        msl::metallib::air_target(&air).unwrap().as_deref(),
+        Some("air64-apple-ios15.0-simulator")
+    );
+    assert_eq!(msl::metallib::read_air(&air).unwrap().len(), 2);
+}
+
+#[test]
 fn unsuffixed_literals_are_float() {
     let Some(c) = compile("literals.metal", "air64-apple-ios14.0") else {
         return;

@@ -77,8 +77,9 @@ fn stage_from(c: u8) -> Result<Stage> {
 }
 
 /// The `.air` file: the whole module, and a block with each function's own
-/// module.
-pub fn air_file(bitcode: &[u8], functions: &[Function]) -> Result<Vec<u8>> {
+/// module and the `-target` it was compiled for (after the functions, so
+/// files written before it was added still read).
+pub fn air_file(bitcode: &[u8], functions: &[Function], target: &Target) -> Result<Vec<u8>> {
     let mut out = TRAILER.to_vec();
     out.extend_from_slice(&[0; 4]); // length, below
     out.extend_from_slice(&(functions.len() as u32).to_le_bytes());
@@ -94,6 +95,7 @@ pub fn air_file(bitcode: &[u8], functions: &[Function]) -> Result<Vec<u8>> {
         out.extend_from_slice(&(f.module.len() as u32).to_le_bytes());
         out.extend_from_slice(&f.module);
     }
+    put_str(&mut out, &target.target_flag());
     let len = out.len() as u32;
     out[8..12].copy_from_slice(&len.to_le_bytes());
     crate::bitcode::append_block(bitcode, TRAILER_BLOCK, &out)
@@ -130,6 +132,16 @@ impl<'a> Reader<'a> {
 
 /// The functions of a `.air` file banane's `metal` wrote.
 pub fn read_air(d: &[u8]) -> Result<Vec<Function>> {
+    Ok(parse_air(d)?.0)
+}
+
+/// The `-target` a `.air` file banane's `metal` wrote was compiled for
+/// (`None` for files from before banane recorded it).
+pub fn air_target(d: &[u8]) -> Result<Option<String>> {
+    Ok(parse_air(d)?.1)
+}
+
+fn parse_air(d: &[u8]) -> Result<(Vec<Function>, Option<String>)> {
     if d.len() < 20 || d[..4] != [0xde, 0xc0, 0x17, 0x0b] {
         bail!("not an AIR file (no bitcode wrapper header)");
     }
@@ -169,7 +181,12 @@ pub fn read_air(d: &[u8]) -> Result<Vec<Function>> {
             module,
         });
     }
-    Ok(out)
+    let target = if r.at < r.d.len() {
+        Some(r.str()?)
+    } else {
+        None
+    };
+    Ok((out, target))
 }
 
 /// `MTLDataType` of a vertex attribute's type, as Apple documents the

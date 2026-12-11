@@ -113,7 +113,15 @@ fn target(a: &Args) -> Result<msl::Target> {
             Some(os) => format!("air64-apple-{os}{v}-simulator"),
             None => format!("air64-apple-{os}{v}"),
         },
-        (None, None) => "air64-apple-ios14.0".into(),
+        // Linking .air files without a target: the one the first was
+        // compiled for, as Apple's metallib does.
+        (None, None) => a
+            .inputs
+            .iter()
+            .filter(|p| is_air(p))
+            .find_map(|p| std::fs::read(p).ok())
+            .and_then(|d| msl::metallib::air_target(&d).ok().flatten())
+            .unwrap_or_else(|| "air64-apple-ios14.0".into()),
     };
     msl::parse_target(&triple)
 }

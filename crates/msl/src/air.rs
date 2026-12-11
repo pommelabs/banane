@@ -34,6 +34,13 @@ impl Target {
         let env = if self.simulator { "-simulator" } else { "" };
         format!("air64_v{a}{b}-apple-{}{x}.{y}.{z}{env}", self.os)
     }
+    /// The `-target` triple that [`crate::parse_target`] reads back as this
+    /// target, such as `air64-apple-ios15.0-simulator`.
+    pub fn target_flag(&self) -> String {
+        let (x, y, _) = self.version;
+        let env = if self.simulator { "-simulator" } else { "" };
+        format!("air64-apple-{}{x}.{y}{env}", self.os)
+    }
 }
 
 /// An entry point after compilation: its AIR function, for the metallib's
