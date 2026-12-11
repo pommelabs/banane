@@ -290,9 +290,10 @@ fn tool_path(tc: &Toolchain) -> Vec<PathBuf> {
 /// The name swiftc runs banane's `#Preview` plugin as, and the modules it
 /// serves: the one cerise's SwiftUI names in its `#externalMacro`, and
 /// Foundation's own (`#Predicate`, `#Expression`; see
-/// tools/predicate_macros.rs), which takes the place of the toolchain's.
+/// tools/predicate_macros.rs), which takes the place of the toolchain's,
+/// and TipKitMacros for cerise TipKit's `#Rule`.
 const PREVIEW_PLUGIN: &str = "banane-preview-macros";
-const PREVIEW_MODULE: &str = "BananePreviewMacros,FoundationMacros";
+const PREVIEW_MODULE: &str = "BananePreviewMacros,FoundationMacros,TipKitMacros";
 
 fn preview_plugin_at(exe: &Path, bin: &Path) -> Result<PathBuf> {
     let p = bin.join(format!("{PREVIEW_PLUGIN}{}", std::env::consts::EXE_SUFFIX));
