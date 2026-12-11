@@ -7,11 +7,18 @@ line tool (`src/main.rs`, `src/cli`) and the tests left out. The workspace's
 
 banane's changes:
 
-- `src/macho_signing.rs`, `write_signed_binary`: an ad hoc signature
-  reserves exactly its own size, rounded up to 16 bytes, in `__LINKEDIT`, as
-  Apple's `codesign` does, instead of an estimate with room for CMS data.
-  The reservation is in the load commands that code slot 0 hashes, so with
-  this, banane's ad hoc CDHashes match Apple's for the same binary.
+- `src/macho_signing.rs`, `write_signed_binary`: the signature reserves
+  what Apple's `codesign` reserves in `__LINKEDIT`, instead of an estimate:
+  the blobs other than the CMS data, plus 18000 bytes for the CMS data when
+  signing with an identity (none ad hoc), rounded up to 16 bytes
+  (`apple_signature_reservation`). The reservation is in the load commands
+  that code slot 0 hashes, so with this banane's CDHashes match Apple's for
+  the same binary. Signing with a timestamp keeps the estimate (Apple's
+  reservation for that hasn't been measured).
+- `src/embedded_signature_builder.rs`, `create_cms_signature`: the CMS
+  signature's ContentInfo, `[0]`, SignedData and encapContentInfo are
+  written with indefinite lengths (BER), as Apple's `codesign` writes them
+  (`apple_cms_encoding`); everything inside stays DER.
 - `src/signing_settings.rs`: entitlements set as XML are embedded exactly
   as given (Apple's `codesign` embeds the `--entitlements` file verbatim,
   trailing newline and all), not re-serialized from the parsed plist.

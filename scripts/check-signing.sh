@@ -51,7 +51,8 @@ check "identity" "$(authority "$a")" "Apple Development: Banane Test (AB12CD34EF
 check "profile" "$(profile_name "$a")" "Banane Test Development"
 check "application-identifier" "$(entitlement "$a" application-identifier)" "AB12CD34EF.dev.banane.hello"
 check "get-task-allow" "$(entitlement "$a" get-task-allow)" "true"
-check "keychain-access-groups" "$(entitlement "$a" keychain-access-groups)" "AB12CD34EF.dev.banane.hello"
+# As Xcode: no keychain group unless the project asks for one.
+check "keychain-access-groups" "$(entitlement "$a" keychain-access-groups)" "None"
 
 for m in app-store-connect release-testing debugging; do
   echo "== export $m"

@@ -203,3 +203,103 @@ mod static_framework_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod apple_layout_tests {
+    use apple_codesign::{
+        apple_cms_encoding, apple_signature_reservation, SigningSettings, APPLE_CMS_ALLOWANCE,
+    };
+
+    /// A superblob with blobs of the given (slot, length) sizes.
+    fn superblob(blobs: &[(u32, usize)]) -> Vec<u8> {
+        let header = 12 + 8 * blobs.len();
+        let total = header + blobs.iter().map(|b| b.1).sum::<usize>();
+        let mut v = Vec::new();
+        v.extend_from_slice(&0xfade_0cc0u32.to_be_bytes());
+        v.extend_from_slice(&(total as u32).to_be_bytes());
+        v.extend_from_slice(&(blobs.len() as u32).to_be_bytes());
+        let mut offset = header;
+        for (slot, len) in blobs {
+            v.extend_from_slice(&slot.to_be_bytes());
+            v.extend_from_slice(&(offset as u32).to_be_bytes());
+            offset += len;
+        }
+        for (_, len) in blobs {
+            v.extend_from_slice(&0xfade_0b01u32.to_be_bytes());
+            v.extend_from_slice(&(*len as u32).to_be_bytes());
+            v.resize(v.len() + len - 8, 0);
+        }
+        v
+    }
+
+    #[test]
+    fn reserves_what_apple_codesign_does() {
+        // Blob sizes from Apple's codesign signing HelloObjC (Xcode 27.2).
+        // Ad hoc: an empty CMS blob, 1648 reserved.
+        let adhoc = superblob(&[(0, 873), (2, 12), (5, 491), (7, 201), (0x10000, 8)]);
+        assert_eq!(
+            apple_signature_reservation(&adhoc, &SigningSettings::default()),
+            Some(1648)
+        );
+        // An Apple Development identity: 19664 reserved for a 4781-byte
+        // CMS signature, the same allowance whatever the CMS size.
+        let id = crate::provisioning::tests::identity();
+        let mut settings = SigningSettings::default();
+        settings.set_signing_key(&id.key, id.cert.clone());
+        for cms in [4781, 2062, 9000] {
+            let signed = superblob(&[(0, 884), (2, 180), (5, 390), (7, 143), (0x10000, 8 + cms)]);
+            assert_eq!(
+                apple_signature_reservation(&signed, &settings),
+                Some(19664),
+                "CMS of {cms} bytes"
+            );
+        }
+        assert_eq!(APPLE_CMS_ALLOWANCE, 18000);
+    }
+
+    #[test]
+    fn encodes_cms_outer_layers_as_apple_does() {
+        // ContentInfo { signedData, [0] { SignedData { version,
+        // digestAlgorithms, encapContentInfo { data }, certificates [0],
+        // signerInfos } } }, with tiny stand-ins for the inner values.
+        let oid_signed = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+        ];
+        let oid_data = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+        ];
+        let version = [0x02, 0x01, 0x01];
+        let algs = [0x31, 0x00];
+        let certs = [0xa0, 0x02, 0x04, 0x00];
+        let signers = [0x31, 0x02, 0x30, 0x00];
+        let wrap = |tag: u8, body: &[u8]| {
+            let mut v = vec![tag, body.len() as u8];
+            v.extend_from_slice(body);
+            v
+        };
+        let encap = wrap(0x30, &oid_data);
+        let sd = wrap(
+            0x30,
+            &[&version[..], &algs, &encap, &certs, &signers].concat(),
+        );
+        let der = wrap(0x30, &[&oid_signed[..], &wrap(0xa0, &sd)].concat());
+
+        let expected = [
+            &[0x30, 0x80][..],
+            &oid_signed,
+            &[0xa0, 0x80, 0x30, 0x80],
+            &version,
+            &algs,
+            &[0x30, 0x80],
+            &oid_data,
+            &[0, 0],
+            &certs,
+            &signers,
+            &[0, 0, 0, 0, 0, 0],
+        ]
+        .concat();
+        assert_eq!(apple_cms_encoding(&der).unwrap(), expected);
+        assert!(apple_cms_encoding(&[0x04, 0x01, 0x00]).is_none());
+        assert!(apple_cms_encoding(&[]).is_none());
+    }
+}

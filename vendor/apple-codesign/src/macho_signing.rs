@@ -36,6 +36,46 @@ use {
     std::{borrow::Cow, cmp::Ordering, collections::HashMap, io::Write, path::Path},
 };
 
+/// banane: the room Apple's `codesign` leaves for the CMS signature when it
+/// signs with an identity and no timestamp: 18000 bytes, whatever the
+/// certificate chain. (Measured with Xcode 27.2's codesign: an Apple
+/// Development certificate with its two-certificate chain and a self-signed
+/// one both get blobs + 18000, rounded up to 16 bytes.)
+pub const APPLE_CMS_ALLOWANCE: usize = 18000;
+
+/// banane: the `LC_CODE_SIGNATURE` size Apple's `codesign` gives a signature
+/// whose superblob is `superblob`: its blobs other than the CMS data, plus
+/// [APPLE_CMS_ALLOWANCE] when signing with an identity, rounded up to 16
+/// bytes. `None` when signing with a timestamp, whose reservation hasn't been
+/// measured: the estimate is used then.
+pub fn apple_signature_reservation(superblob: &[u8], settings: &SigningSettings) -> Option<usize> {
+    if settings.time_stamp_url().is_some() && settings.signing_key().is_some() {
+        return None;
+    }
+    let be32 = |o: usize| -> Option<usize> {
+        superblob
+            .get(o..o + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    if be32(0)? != 0xfade_0cc0 {
+        return None;
+    }
+    let length = be32(4)?.min(superblob.len());
+    let mut cms_data = 0;
+    for i in 0..be32(8)? {
+        let entry = 12 + 8 * i;
+        if be32(entry)? == 0x10000 {
+            cms_data = be32(be32(entry + 4)? + 4)?.checked_sub(8)?;
+        }
+    }
+    let allowance = if settings.signing_key().is_some() {
+        APPLE_CMS_ALLOWANCE
+    } else {
+        0
+    };
+    Some((length.checked_sub(cms_data)? + allowance + 15) / 16 * 16)
+}
+
 /// Derive a new Mach-O binary with new signature data.
 fn create_macho_with_signature(
     macho: &MachOBinary,
@@ -361,27 +401,28 @@ impl<'data> MachOSigner<'data> {
                 let mut signature_data = self.create_superblob(&settings, &intermediate_macho)?;
                 info!("total signature size: {} bytes", signature_data.len());
 
-                // banane: an ad hoc signature has no CMS data to estimate, so
-                // reserve exactly its size rounded up to 16 bytes, as Apple's
-                // codesign does. The reservation is in the load commands that
-                // code slot 0 hashes, so this makes ad hoc CDHashes match.
-                // The superblob's size doesn't depend on the reservation (the
-                // code limit is where the signature starts).
+                // banane: reserve what Apple's codesign reserves: the blobs
+                // other than the CMS data, plus a fixed allowance for the CMS
+                // data (none when ad hoc), rounded up to 16 bytes. The
+                // reservation is in the load commands that code slot 0
+                // hashes, so this is what makes CDHashes match Apple's. The
+                // superblob doesn't depend on the reservation (the code limit
+                // is where the signature starts), so the first pass measures
+                // it; the second pass signs the final load commands.
                 let (placeholder_signature_data, signature_data) =
-                    if settings.signing_key().is_none() {
-                        let exact = (signature_data.len() + 15) / 16 * 16;
-                        if exact < placeholder_signature_data.len() {
+                    match apple_signature_reservation(&signature_data, &settings) {
+                        Some(exact)
+                            if exact >= signature_data.len()
+                                && exact != placeholder_signature_data.len() =>
+                        {
                             let placeholder = b"\0".repeat(exact);
                             let intermediate_data =
                                 create_macho_with_signature(original_macho, &placeholder)?;
                             let intermediate = MachOBinary::parse(&intermediate_data)?;
                             let data = self.create_superblob(&settings, &intermediate)?;
                             (placeholder, data)
-                        } else {
-                            (placeholder_signature_data, signature_data)
                         }
-                    } else {
-                        (placeholder_signature_data, signature_data)
+                        _ => (placeholder_signature_data, signature_data),
                     };
                 let mut signature_data = signature_data;
 
