@@ -21,9 +21,13 @@
 //! Each tag is a four-character code and a u16 payload size. Two versions
 //! of the layout are written, as Xcode writes them:
 //!
-//! - iOS (and its simulator): file format 2.5, platform 1, no OS; metadata
-//!   sizes count what follows them. This is what Xcode writes for an iOS 14
-//!   deployment target, which every later iOS loads.
+//! - iOS: file format 2.5, platform 1, no OS; metadata sizes count what
+//!   follows them. This is what Xcode writes for an iOS 14 deployment
+//!   target, which every later iOS loads.
+//! - iOS Simulator: the macOS layout below, with platform 1, file format
+//!   2.6, OS 0x87 and the deployment target's version, and each module
+//!   padded to 16 bytes. The Simulator also loads the iOS layout, but this
+//!   is what Xcode writes for it.
 //! - macOS: file format 2.7, platform 0x8001, OS 0x81 and the deployment
 //!   target's version; `MDSZ` follows `VERS`, metadata sizes count
 //!   themselves, and the extended header has a `UUID`. macOS refuses the
@@ -48,12 +52,6 @@ pub struct Function {
     /// A bitcode module (with its wrapper header) holding only this
     /// function.
     pub module: Vec<u8>,
-}
-
-fn pad4(v: &mut Vec<u8>) {
-    while !v.len().is_multiple_of(4) {
-        v.push(0);
-    }
 }
 
 fn put_str(v: &mut Vec<u8>, s: &str) {
@@ -210,6 +208,8 @@ struct Format {
     version: (u16, u16),
     os: u8,
     os_version: (u16, u16),
+    /// Each function's module is padded to a multiple of this.
+    align: usize,
 }
 
 impl Format {
@@ -220,17 +220,26 @@ impl Format {
                 version: (2, 7),
                 os: 0x81,
                 os_version: (t.version.0 as u16, t.version.1 as u16),
+                align: 4,
+            },
+            "ios" if t.simulator => Format {
+                platform: 1,
+                version: (2, 6),
+                os: 0x87,
+                os_version: (t.version.0 as u16, t.version.1 as u16),
+                align: 16,
             },
             _ => Format {
                 platform: 1,
                 version: (2, 5),
                 os: 0,
                 os_version: (0, 0),
+                align: 4,
             },
         }
     }
     fn modern(&self) -> bool {
-        self.version >= (2, 7)
+        self.version >= (2, 6)
     }
 }
 
@@ -258,7 +267,9 @@ pub fn write(functions: &[Function], target: &Target) -> Result<Vec<u8>> {
         }
         let mut module = f.module.clone();
         let hash = Sha256::digest(&module);
-        pad4(&mut module);
+        while !module.len().is_multiple_of(fmt.align) {
+            module.push(0);
+        }
 
         let mut e = Vec::new();
         let mut name = f.info.name.as_bytes().to_vec();

@@ -193,6 +193,25 @@ fn metallib_layouts() {
     assert_eq!(&mac[public..public + 8], b"\x22\x00\x00\x00VATT");
     let list_end = 88 + 4 + u64_at(&mac, 32) as usize;
     assert_eq!(&mac[list_end..list_end + 4], b"UUID");
+
+    // iOS Simulator: as Xcode writes it for an iOS 15 deployment target.
+    let sim = msl::metallib::write(
+        &fns,
+        &msl::parse_target("air64-apple-ios15.0-simulator").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        &sim[..16],
+        b"MTLB\x01\x00\x02\x00\x06\x00\x00\x87\x0f\x00\x00\x00"
+    );
+    assert_eq!(u64_at(&sim, 16), sim.len() as u64);
+    let list_end = 88 + 4 + u64_at(&sim, 32) as usize;
+    assert_eq!(&sim[list_end..list_end + 4], b"UUID");
+    // Empty private metadata counts its own size field.
+    let private = u64_at(&sim, 56) as usize;
+    assert_eq!(&sim[private..private + 8], b"\x08\x00\x00\x00ENDT");
+    // Modules are padded to 16 bytes.
+    assert_eq!(u64_at(&sim, 80) % 16, 0);
 }
 
 #[test]

@@ -118,18 +118,21 @@ vertex function with stage-in attributes has `VATT` (u16 count, then per
 attribute a NUL-terminated name and u16 index with bit 15 set) and `VATY`
 (u16 count, then one `MTLDataType` byte each).
 
-Two layouts, as Xcode writes them:
+Three layouts, as Xcode writes them:
 
-| | iOS (and simulator) | macOS |
-|---|---|---|
-| platform | 0x0001 | 0x8001 |
-| file format | 2.5 | 2.7 |
-| OS, version | 0, 0.0 | 0x81, deployment target |
-| `MDSZ` | before `OFFT` | after `VERS` |
-| metadata sizes | count what follows | count themselves |
-| extended header | `ENDT` | `UUID`, `ENDT` |
+| | iOS | iOS Simulator | macOS |
+|---|---|---|---|
+| platform | 0x0001 | 0x0001 | 0x8001 |
+| file format | 2.5 | 2.6 | 2.7 |
+| OS, version | 0, 0.0 | 0x87, deployment target | 0x81, deployment target |
+| `MDSZ` | before `OFFT` | after `VERS` | after `VERS` |
+| metadata sizes | count what follows | count themselves | count themselves |
+| extended header | `ENDT` | `UUID`, `ENDT` | `UUID`, `ENDT` |
+| module padding | 4 bytes | 16 bytes | 4 bytes |
 
-macOS refuses the iOS layout. Xcode's macOS libraries also carry
+macOS refuses the iOS layout. The iOS Simulator loads both its own layout
+and the iOS one: hello-metal (conformance) renders and computes
+identically in it with either banane's or Xcode's library. Xcode's macOS libraries also carry
 reflection data (`RLST`, `RFLT`); Metal loads libraries without it.
 
 ## Checking
