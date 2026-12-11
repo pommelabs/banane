@@ -6,8 +6,8 @@
 //! (see `docs/formats/metallib.md`):
 //!
 //! ```text
-//! header (88 bytes)  "MTLB", u16 platform 1, u16 version 2.5, u8 type 0,
-//!                    u8 os 0, u16 os version 0.0, u64 file size, then
+//! header (88 bytes)  "MTLB", u16 platform, u16 file format version, u8
+//!                    type 0, u8 os, u16 os version, u64 file size, then
 //!                    (u64 offset, u64 size) of the function list, public
 //!                    metadata, private metadata and bitcode
 //! function list      u32 count, then per function: u32 size (counting
@@ -18,9 +18,20 @@
 //! bitcode            each function's module, padded to 4 bytes
 //! ```
 //!
-//! Each tag is a four-character code and a u16 payload size.
+//! Each tag is a four-character code and a u16 payload size. Two versions
+//! of the layout are written, as Xcode writes them:
+//!
+//! - iOS (and its simulator): file format 2.5, platform 1, no OS; metadata
+//!   sizes count what follows them. This is what Xcode writes for an iOS 14
+//!   deployment target, which every later iOS loads.
+//! - macOS: file format 2.7, platform 0x8001, OS 0x81 and the deployment
+//!   target's version; `MDSZ` follows `VERS`, metadata sizes count
+//!   themselves, and the extended header has a `UUID`. macOS refuses the
+//!   iOS layout ("This library format is not supported on this platform").
+//!   Xcode also writes reflection data (`RLST`, per-function `RFLT`); Metal
+//!   loads libraries without it.
 
-use crate::air::EntryInfo;
+use crate::air::{EntryInfo, Target};
 use crate::front::Stage;
 use anyhow::{anyhow, bail, Result};
 use sha2::{Digest, Sha256};
@@ -176,9 +187,37 @@ fn tag(v: &mut Vec<u8>, name: &[u8; 4], payload: &[u8]) {
     v.extend_from_slice(payload);
 }
 
-/// Writes a metallib holding `functions`, whose modules are AIR
-/// `air.0`.`air.1` for Metal language `lang.0`.`lang.1`.
-pub fn write(functions: &[Function], air: (u16, u16), lang: (u16, u16)) -> Result<Vec<u8>> {
+struct Format {
+    platform: u16,
+    version: (u16, u16),
+    os: u8,
+    os_version: (u16, u16),
+}
+
+impl Format {
+    fn of(t: &Target) -> Format {
+        match t.os.as_str() {
+            "macosx" => Format {
+                platform: 0x8001,
+                version: (2, 7),
+                os: 0x81,
+                os_version: (t.version.0 as u16, t.version.1 as u16),
+            },
+            _ => Format { platform: 1, version: (2, 5), os: 0, os_version: (0, 0) },
+        }
+    }
+    fn modern(&self) -> bool {
+        self.version >= (2, 7)
+    }
+}
+
+/// Writes a metallib holding `functions` for `target`. The functions'
+/// modules are AIR `target.air` for Metal `target.language`.
+pub fn write(functions: &[Function], target: &Target) -> Result<Vec<u8>> {
+    let fmt = Format::of(target);
+    let air = (target.air.0 as u16, target.air.1 as u16);
+    let lang = (target.language.0 as u16, target.language.1 as u16);
+    let meta_size = |len: usize| -> u32 { if fmt.modern() { len as u32 + 4 } else { len as u32 } };
     let mut list = Vec::new();
     let mut public = Vec::new();
     let mut private = Vec::new();
@@ -198,7 +237,10 @@ pub fn write(functions: &[Function], air: (u16, u16), lang: (u16, u16)) -> Resul
         tag(&mut e, b"NAME", &name);
         tag(&mut e, b"TYPE", &[stage_code(f.info.stage)]);
         tag(&mut e, b"HASH", &hash);
-        tag(&mut e, b"MDSZ", &(module.len() as u64).to_le_bytes());
+        let mdsz = (module.len() as u64).to_le_bytes();
+        if !fmt.modern() {
+            tag(&mut e, b"MDSZ", &mdsz);
+        }
         let mut offt = Vec::new();
         offt.extend_from_slice(&(public.len() as u64).to_le_bytes());
         offt.extend_from_slice(&(private.len() as u64).to_le_bytes());
@@ -209,6 +251,9 @@ pub fn write(functions: &[Function], air: (u16, u16), lang: (u16, u16)) -> Resul
             vers.extend_from_slice(&x.to_le_bytes());
         }
         tag(&mut e, b"VERS", &vers);
+        if fmt.modern() {
+            tag(&mut e, b"MDSZ", &mdsz);
+        }
         e.extend_from_slice(b"ENDT");
         list.extend_from_slice(&(e.len() as u32 + 4).to_le_bytes());
         list.extend_from_slice(&e);
@@ -230,30 +275,44 @@ pub fn write(functions: &[Function], air: (u16, u16), lang: (u16, u16)) -> Resul
             tag(&mut p, b"VATY", &vaty);
         }
         p.extend_from_slice(b"ENDT");
-        public.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        public.extend_from_slice(&meta_size(p.len()).to_le_bytes());
         public.extend_from_slice(&p);
-        private.extend_from_slice(&4u32.to_le_bytes());
+        private.extend_from_slice(&meta_size(4).to_le_bytes());
         private.extend_from_slice(b"ENDT");
         bitcode.extend_from_slice(&module);
     }
 
+    // The extended header after the function list.
+    let mut ext = Vec::new();
+    if fmt.modern() {
+        // A UUID derived from the contents, so builds are reproducible.
+        let mut h = Sha256::new();
+        h.update(&list);
+        h.update(&bitcode);
+        let mut uuid: [u8; 16] = h.finalize()[..16].try_into().unwrap();
+        uuid[6] = (uuid[6] & 0x0f) | 0x50;
+        uuid[8] = (uuid[8] & 0x3f) | 0x80;
+        tag(&mut ext, b"UUID", &uuid);
+    }
+    ext.extend_from_slice(b"ENDT");
+
     const HEADER: u64 = 88;
     let list_off = HEADER;
     let list_size = list.len() as u64;
-    let public_off = list_off + 4 + list_size + 4;
+    let public_off = list_off + 4 + list_size + ext.len() as u64;
     let private_off = public_off + public.len() as u64;
     let bitcode_off = private_off + private.len() as u64;
     let file_size = bitcode_off + bitcode.len() as u64;
 
     let mut out = Vec::with_capacity(file_size as usize);
     out.extend_from_slice(b"MTLB");
-    out.extend_from_slice(&1u16.to_le_bytes()); // platform
-    out.extend_from_slice(&2u16.to_le_bytes()); // file format 2.5
-    out.extend_from_slice(&5u16.to_le_bytes());
+    out.extend_from_slice(&fmt.platform.to_le_bytes());
+    out.extend_from_slice(&fmt.version.0.to_le_bytes());
+    out.extend_from_slice(&fmt.version.1.to_le_bytes());
     out.push(0); // executable
-    out.push(0); // OS: unspecified
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.push(fmt.os);
+    out.extend_from_slice(&fmt.os_version.0.to_le_bytes());
+    out.extend_from_slice(&fmt.os_version.1.to_le_bytes());
     for x in [
         file_size,
         list_off,
@@ -269,7 +328,7 @@ pub fn write(functions: &[Function], air: (u16, u16), lang: (u16, u16)) -> Resul
     }
     out.extend_from_slice(&(functions.len() as u32).to_le_bytes());
     out.extend_from_slice(&list);
-    out.extend_from_slice(b"ENDT");
+    out.extend_from_slice(&ext);
     out.extend_from_slice(&public);
     out.extend_from_slice(&private);
     out.extend_from_slice(&bitcode);

@@ -65,6 +65,9 @@ pub struct Options {
     pub include_dirs: Vec<PathBuf>,
     pub defines: Vec<String>,
     pub target: Target,
+    /// Extra arguments for the first pass, which sees the source as
+    /// written: `-MMD -MF`, `-serialize-diagnostics`, `-w` and the like.
+    pub preprocess_args: Vec<String>,
     /// Keep clang's intermediate files next to this path, for debugging.
     pub keep_temps: Option<PathBuf>,
 }
@@ -97,7 +100,7 @@ fn run(cmd: &mut Command, what: &str) -> Result<Vec<u8>> {
 pub fn compile_file(source: &Path, opts: &Options) -> Result<Compiled> {
     let (inc, stubs) = install_headers(&opts.cache)?;
     let mut pp = Command::new(&opts.clang);
-    pp.args(["-E", "-P", "-x", "c++", "-std=c++17", "-nostdinc", "-D__METAL_VERSION__=230", "-D__METAL__=1"]);
+    pp.args(["-E", "-x", "c++", "-std=c++17", "-nostdinc", "-D__METAL_VERSION__=230", "-D__METAL__=1"]);
     pp.arg("-I").arg(&stubs);
     for d in &opts.include_dirs {
         pp.arg("-I").arg(d);
@@ -105,6 +108,7 @@ pub fn compile_file(source: &Path, opts: &Options) -> Result<Compiled> {
     for d in &opts.defines {
         pp.arg(format!("-D{d}"));
     }
+    pp.args(&opts.preprocess_args);
     pp.arg(source);
     let pre = String::from_utf8(run(&mut pp, "clang -E")?)?;
     let front = front::rewrite(&pre).with_context(|| format!("{}", source.display()))?;
@@ -144,4 +148,40 @@ fn tempdir(base: &Path) -> Result<PathBuf> {
     let d = base.join(format!("tmp-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&d)?;
     Ok(d)
+}
+
+/// The AIR target for a `-target` triple such as `air64-apple-ios14.0`,
+/// `air64-apple-ios17.0-simulator` or `air64-apple-macosx14.0`. banane
+/// writes AIR 2.3 (Metal 2.3), which needs iOS 14 or macOS 11; older
+/// deployment targets are raised to those.
+pub fn parse_target(triple: &str) -> anyhow::Result<Target> {
+    let mut parts = triple.split('-');
+    let arch = parts.next().unwrap_or("");
+    if !arch.starts_with("air64") {
+        bail!("unsupported Metal target {triple} (expected air64-apple-<os><version>)");
+    }
+    let _vendor = parts.next();
+    let os_ver = parts.next().unwrap_or("");
+    let simulator = parts.next() == Some("simulator");
+    let split = os_ver.find(|c: char| c.is_ascii_digit()).unwrap_or(os_ver.len());
+    let (os, ver) = os_ver.split_at(split);
+    let mut v: Vec<u32> = ver.split('.').filter_map(|x| x.parse().ok()).collect();
+    v.resize(3, 0);
+    let os = match os {
+        "ios" | "iphoneos" => "ios",
+        "macos" | "macosx" => "macosx",
+        "tvos" => "tvos",
+        "xros" | "visionos" => "xros",
+        "" => bail!("Metal target {triple} names no OS"),
+        o => bail!("unsupported Metal target OS {o}"),
+    };
+    let min = match os {
+        "macosx" => [11, 0, 0],
+        "xros" => [1, 0, 0],
+        _ => [14, 0, 0],
+    };
+    if v[..] < min[..] {
+        v = min.to_vec();
+    }
+    Ok(Target { os: os.into(), simulator, version: (v[0], v[1], v[2]), air: (2, 3), language: (2, 3) })
 }

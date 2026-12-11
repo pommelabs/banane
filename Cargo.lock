@@ -335,6 +335,7 @@ dependencies = [
  "hayro",
  "image",
  "indexmap",
+ "msl",
  "nib-archive",
  "openstep-plist",
  "pem",

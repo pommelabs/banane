@@ -18,21 +18,14 @@ fn main() -> Result<()> {
             _ => output = Some(PathBuf::from(a)),
         }
     }
-    let (os, ver) = target.split_at(target.find(|c: char| c.is_ascii_digit()).unwrap());
-    let v: Vec<u32> = ver.split('.').map(|x| x.parse().unwrap()).collect();
     let output = output.unwrap();
     let opts = msl::Options {
         clang: "clang".into(),
         cache: std::env::temp_dir().join("banane-msl"),
         include_dirs: incs,
         defines: vec![],
-        target: msl::Target {
-            os: os.into(),
-            simulator: false,
-            version: (v[0], *v.get(1).unwrap_or(&0), *v.get(2).unwrap_or(&0)),
-            air: (2, 3),
-            language: (2, 3),
-        },
+        preprocess_args: vec![],
+        target: msl::parse_target(&format!("air64-apple-{target}"))?,
         keep_temps: keep.then(|| output.clone()),
     };
     let c = msl::compile_file(input.as_ref().unwrap(), &opts)?;
@@ -41,7 +34,7 @@ fn main() -> Result<()> {
         eprintln!("{:?} {}", f.info.stage, f.info.name);
     }
     let fns = msl::metallib::read_air(&std::fs::read(&output)?)?;
-    let lib = msl::metallib::write(&fns, (2, 3), (2, 3))?;
+    let lib = msl::metallib::write(&fns, &opts.target)?;
     std::fs::write(output.with_extension("metallib"), lib)?;
     Ok(())
 }
