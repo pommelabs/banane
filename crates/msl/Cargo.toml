@@ -1,0 +1,11 @@
+[package]
+name = "msl"
+description = "Compile Metal Shading Language to AIR and build metallibs, with clang and no Apple tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+sha2.workspace = true
