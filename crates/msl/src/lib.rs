@@ -154,6 +154,12 @@ pub fn compile_file(source: &Path, opts: &Options) -> Result<Compiled> {
         "-std=c++17",
         "-O2",
         "-ffast-math",
+        // Metal has no double: an unsuffixed literal such as 8.0 is a
+        // float, so `fract(x * 8.0)` picks the float overload.
+        "-Xclang",
+        "-cl-single-precision-constant",
+        "-Wno-unknown-warning-option",
+        "-Wno-nan-infinity-disabled",
         "-fno-builtin",
         "-ffreestanding",
         "-nostdinc",

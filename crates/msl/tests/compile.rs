@@ -134,6 +134,17 @@ fn quad_matches_xcode_conventions() {
 }
 
 #[test]
+fn unsuffixed_literals_are_float() {
+    let Some(c) = compile("literals.metal", "air64-apple-ios14.0") else {
+        return;
+    };
+    if let Some(ll) = llvm_dis(&c.bitcode) {
+        assert!(ll.contains("@air.fast_fract.f32"), "{ll}");
+        assert!(!ll.contains("double"), "{ll}");
+    }
+}
+
+#[test]
 fn metallib_layouts() {
     let Some(c) = compile("probe.metal", "air64-apple-ios14.0") else {
         return;
