@@ -2985,6 +2985,7 @@ fn write_archive(path: &Path, app: &Path, s: &Settings, scheme: &str) -> Result<
     std::fs::create_dir_all(path.join("dSYMs"))?;
     let name = app.file_name().ok_or_else(|| anyhow!("bad app path"))?;
     copy_recursive(app, &apps.join(name))?;
+    copy_archive_dsyms(path, app, &s.get("DWARF_DSYM_FOLDER_PATH"))?;
     let info = plist::Value::from_file(app.join("Info.plist"))?;
     let get = |k: &str| {
         info.as_dictionary()
@@ -3035,6 +3036,36 @@ fn write_archive(path: &Path, app: &Path, s: &Settings, scheme: &str) -> Result<
     d.insert("Name".into(), s.get("PRODUCT_NAME").into());
     d.insert("SchemeName".into(), scheme.into());
     plist::Value::Dictionary(d).to_file_xml(path.join("Info.plist"))?;
+    Ok(())
+}
+
+/// Copies the dSYMs of what the archive holds into its `dSYMs/`, as Xcode
+/// does: the app's, and those of the bundles embedded in its `PlugIns/`,
+/// `Extensions/` and `Frameworks/`. A host tool's or static library's dSYM
+/// in the same folder isn't part of the product, so it stays out.
+fn copy_archive_dsyms(path: &Path, app: &Path, folder: &str) -> Result<()> {
+    let folder = if folder.is_empty() {
+        app.parent().map(Path::to_path_buf).unwrap_or_default()
+    } else {
+        PathBuf::from(folder)
+    };
+    let mut names = vec![app
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default()];
+    for sub in ["PlugIns", "Extensions", "Frameworks"] {
+        if let Ok(entries) = std::fs::read_dir(app.join(sub)) {
+            names.extend(entries.flatten().map(|e| e.file_name()));
+        }
+    }
+    for name in names {
+        let mut dsym = name.clone();
+        dsym.push(".dSYM");
+        let from = folder.join(&dsym);
+        if from.is_dir() {
+            copy_recursive(&from, &path.join("dSYMs").join(&dsym))?;
+        }
+    }
     Ok(())
 }
 
@@ -3588,5 +3619,32 @@ mod args_tests {
         assert!(parse(&["-IDEBuildingContinueBuildingAfterErrors=YES"])
             .overrides
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod archive_dsym_tests {
+    use super::copy_archive_dsyms;
+
+    #[test]
+    fn archives_the_app_and_embedded_bundle_dsyms_only() {
+        let dir = std::env::temp_dir().join(format!("banane-dsym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let products = dir.join("Products");
+        let app = products.join("App.app");
+        std::fs::create_dir_all(app.join("Extensions/Helper.appex")).unwrap();
+        for d in ["App.app.dSYM", "Helper.appex.dSYM", "HostTool.dSYM"] {
+            std::fs::create_dir_all(products.join(d).join("Contents")).unwrap();
+        }
+        let archive = dir.join("App.xcarchive");
+        std::fs::create_dir_all(archive.join("dSYMs")).unwrap();
+        copy_archive_dsyms(&archive, &app, "").unwrap();
+        let mut got: Vec<_> = std::fs::read_dir(archive.join("dSYMs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        got.sort();
+        assert_eq!(got, ["App.app.dSYM", "Helper.appex.dSYM"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
