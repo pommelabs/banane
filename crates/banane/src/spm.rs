@@ -113,8 +113,10 @@ pub fn package_graph_pif(package: &Path, scratch: &Path, tc: &Toolchain) -> Resu
 }
 
 /// The host tools that build-tool plugins run, as (tool, path) pairs: the
-/// first word of each custom task's command line that lies in SwiftPM's own
-/// host products directory (`<scratch>/out/Products/<configuration>`).
+/// words of each custom task's command line that lie in SwiftPM's own host
+/// products directory (`<scratch>/out/Products/<configuration>`). On macOS
+/// the tool isn't the first word: SwiftPM runs it through
+/// `sandbox-exec -p <profile>`.
 /// SwiftPM evaluates the plugins while it writes the PIF and expects these
 /// tools to be built there for the host; Swift Build, which builds for the
 /// app's platform, never builds them.
@@ -127,13 +129,14 @@ fn plugin_tools(pif: &[Value], scratch: &Path) -> Vec<(String, PathBuf)> {
             .into_iter()
             .flatten()
         {
-            let Some(exe) = task["commandLine"].get(0).and_then(Value::as_str) else {
+            let words = task["commandLine"].as_array().into_iter().flatten();
+            let Some(path) = words
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .find(|p| p.starts_with(&products))
+            else {
                 continue;
             };
-            let path = PathBuf::from(exe);
-            if !path.starts_with(&products) {
-                continue;
-            }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -371,7 +374,7 @@ mod tests {
                 "name": "Term",
                 "customTasks": [
                     {"commandLine": [tool, "a"]},
-                    {"commandLine": [tool, "b"]},
+                    {"commandLine": ["/usr/bin/sandbox-exec", "-p", "(version 1)", tool, "b"]},
                     {"commandLine": ["/usr/bin/env", "c"]}]}}),
             json!({"type": "target", "signature": "T2", "contents": {"name": "Gen"}}),
         ];
