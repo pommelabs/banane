@@ -106,8 +106,103 @@ pub fn package_graph_pif(package: &Path, scratch: &Path, tc: &Toolchain) -> Resu
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    serde_json::from_slice(&std::fs::read(&pif_path)?)
-        .with_context(|| format!("reading {}", pif_path.display()))
+    let pif: Vec<Value> = serde_json::from_slice(&std::fs::read(&pif_path)?)
+        .with_context(|| format!("reading {}", pif_path.display()))?;
+    build_plugin_tools(&pif, scratch, &swift_build)?;
+    Ok(pif)
+}
+
+/// The host tools that build-tool plugins run, as (tool, path) pairs: the
+/// first word of each custom task's command line that lies in SwiftPM's own
+/// host products directory (`<scratch>/out/Products/<configuration>`).
+/// SwiftPM evaluates the plugins while it writes the PIF and expects these
+/// tools to be built there for the host; Swift Build, which builds for the
+/// app's platform, never builds them.
+fn plugin_tools(pif: &[Value], scratch: &Path) -> Vec<(String, PathBuf)> {
+    let products = scratch.join("out").join("Products");
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for o in pif.iter().filter(|o| o["type"] == "target") {
+        for task in o["contents"]["customTasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(exe) = task["commandLine"].get(0).and_then(Value::as_str) else {
+                continue;
+            };
+            let path = PathBuf::from(exe);
+            if !path.starts_with(&products) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let name = name.strip_suffix(".exe").unwrap_or(name).to_string();
+            if !out.iter().any(|(_, p)| *p == path) {
+                out.push((name, path));
+            }
+        }
+    }
+    out
+}
+
+/// The directory of the package whose target is named `target`.
+fn package_of_target(pif: &[Value], target: &str) -> Option<PathBuf> {
+    let signature = pif
+        .iter()
+        .filter(|o| o["type"] == "target")
+        .find(|o| o["contents"]["name"] == target)?["signature"]
+        .as_str()?
+        .to_string();
+    pif.iter()
+        .filter(|o| o["type"] == "project")
+        .find(|o| {
+            o["contents"]["targets"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|t| t.as_str() == Some(&signature)))
+        })
+        .and_then(|o| o["contents"]["projectDirectory"].as_str())
+        .map(PathBuf::from)
+}
+
+/// Builds the host tools that build-tool plugins run ([`plugin_tools`]) with
+/// the toolchain's `swift build`, in their own package, and puts each where
+/// the plugin's command expects it.
+fn build_plugin_tools(pif: &[Value], scratch: &Path, swift_build: &Path) -> Result<()> {
+    for (tool, dest) in plugin_tools(pif, scratch) {
+        let Some(package) = package_of_target(pif, &tool) else {
+            bail!("a package plugin runs {tool}, which no package in the graph builds");
+        };
+        let host = scratch.join("host-tools");
+        let run = |extra: &[&str]| {
+            Command::new(swift_build)
+                .arg("--package-path")
+                .arg(&package)
+                .arg("--scratch-path")
+                .arg(&host)
+                .args(["--product", &tool])
+                .args(extra)
+                .output()
+                .with_context(|| format!("running {}", swift_build.display()))
+        };
+        let out = run(&[])?;
+        if !out.status.success() {
+            bail!(
+                "building the package plugin tool {tool} for the host failed:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let bin = run(&["--show-bin-path"])?;
+        let bin = PathBuf::from(String::from_utf8_lossy(&bin.stdout).trim());
+        let built = bin.join(crate::engine::exe(&tool));
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::copy(&built, &dest)
+            .with_context(|| format!("copying {} to {}", built.display(), dest.display()))?;
+    }
+    Ok(())
 }
 
 /// The GUID of the target `xcodebuild -scheme NAME` builds in a package
@@ -263,6 +358,33 @@ fn manifest(refs: &[PackageRef], products: &[(String, String)]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn finds_plugin_host_tools_and_their_packages() {
+        let scratch = Path::new("/sp");
+        let tool = "/sp/out/Products/Debug/Gen";
+        let pif = vec![
+            json!({"type": "project", "contents": {
+                "projectDirectory": "/sp/checkouts/Term",
+                "targets": ["T1", "T2"]}}),
+            json!({"type": "target", "signature": "T1", "contents": {
+                "name": "Term",
+                "customTasks": [
+                    {"commandLine": [tool, "a"]},
+                    {"commandLine": [tool, "b"]},
+                    {"commandLine": ["/usr/bin/env", "c"]}]}}),
+            json!({"type": "target", "signature": "T2", "contents": {"name": "Gen"}}),
+        ];
+        assert_eq!(
+            plugin_tools(&pif, scratch),
+            vec![("Gen".to_string(), PathBuf::from(tool))]
+        );
+        assert_eq!(
+            package_of_target(&pif, "Gen"),
+            Some(PathBuf::from("/sp/checkouts/Term"))
+        );
+        assert_eq!(package_of_target(&pif, "Nope"), None);
+    }
 
     #[test]
     fn writes_a_root_manifest() {
