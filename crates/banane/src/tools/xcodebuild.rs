@@ -2531,6 +2531,12 @@ impl<'a> Builder<'a> {
         } else {
             let ids = provisioning::identities();
             if ids.is_empty() {
+                if !provisioning::keychain_is_empty() {
+                    bail!(
+                        "No signing certificate \"{spec}\" found: the identities in {} couldn't be read (see the warnings above).",
+                        provisioning::keychain_dir().display()
+                    );
+                }
                 eprintln!(
                     "warning: no signing identities are installed (see `banane signing import`); \
                      signing ad hoc instead of with \"{spec}\""
@@ -3039,6 +3045,13 @@ fn resign_for_export(app: &Path, options: &plist::Dictionary) -> Result<Option<p
         anyhow!("exportOptionsPlist error for key \"method\": unknown method \"{method}\"")
     })?;
     let ids = provisioning::identities();
+    if ids.is_empty() && !provisioning::keychain_is_empty() {
+        bail!(
+            "No signing certificate found for exporting {}: the identities in {} couldn't be read (see the warnings above).",
+            app.display(),
+            provisioning::keychain_dir().display()
+        );
+    }
     if ids.is_empty() {
         eprintln!(
             "warning: no signing identities are installed (see `banane signing import`); exporting {} as archived",

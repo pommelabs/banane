@@ -37,6 +37,9 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                 identifier = args.get(i).cloned();
             }
             "--xml" => xml = true,
+            // banane never writes extended attributes, so there are none
+            // to strip.
+            "--strip-disallowed-xattrs" => {}
             "-f"
             | "--force"
             | "--deep"
@@ -96,7 +99,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             } else {
                 match ids.iter().find(|i| i.matches(spec)) {
                     Some(i) => Some(i),
-                    None if ids.is_empty() => {
+                    None if ids.is_empty() && provisioning::keychain_is_empty() => {
                         eprintln!(
                             "warning: no signing identities are installed (see `banane signing import`); signing {p} ad hoc instead of with \"{spec}\""
                         );

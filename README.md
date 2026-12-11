@@ -231,9 +231,8 @@ certificate name or its SHA-1), `CODE_SIGN_STYLE`, `DEVELOPMENT_TEAM`,
 profile as Xcode does (the named one, or the newest whose App ID covers the
 bundle identifier for the team and holds the certificate), embeds it as
 `embedded.mobileprovision`, merges the project's entitlements with the
-profile's (`application-identifier`, the team, `get-task-allow`, the app's
-keychain group; anything the profile doesn't grant is an error, as in
-Xcode), writes them to `<product>.xcent`, and signs nested frameworks and
+profile's (`application-identifier`, the team and `get-task-allow`;
+anything the profile doesn't grant is an error, as in Xcode), writes them to `<product>.xcent`, and signs nested frameworks and
 extensions before the app. `-exportArchive` re-signs for the export
 options' `method` (`app-store-connect`, `release-testing`, `debugging`,
 `enterprise`, or their old names), `provisioningProfiles`,

@@ -179,6 +179,27 @@ pub fn identities() -> Vec<Identity> {
     v
 }
 
+/// Whether no identity is installed at all: no `BANANE_SIGNING_P12` and no
+/// certificate or PKCS#12 file in the keychain folder. When
+/// [identities] is empty but this is false, an identity is installed but
+/// couldn't be read (a wrong password, an unsupported encryption), and
+/// signing with it must fail as Apple's tools fail for a missing identity,
+/// not fall back to ad hoc.
+pub fn keychain_is_empty() -> bool {
+    if std::env::var_os("BANANE_SIGNING_P12").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(keychain_dir()) else {
+        return true;
+    };
+    !rd.filter_map(|e| e.ok()).any(|e| {
+        matches!(
+            e.path().extension().and_then(|x| x.to_str()),
+            Some("p12" | "pfx" | "cer" | "crt")
+        )
+    })
+}
+
 fn password_file(p12: &Path) -> PathBuf {
     let mut s = p12.as_os_str().to_owned();
     s.push(".password");
@@ -663,7 +684,7 @@ const PROFILE_KEYS: &[&str] = &[
 /// The entitlements a product is signed with, as Xcode's
 /// ProcessProductEntitlements step makes them: the project's (already
 /// expanded), checked against the profile, plus the App ID, the team and
-/// `get-task-allow` from the profile, and the app's own keychain group.
+/// `get-task-allow` from the profile.
 pub fn signed_entitlements(
     project: Option<&Dictionary>,
     profile: &Profile,
@@ -714,14 +735,9 @@ pub fn signed_entitlements(
             out.insert(k.clone(), v.clone());
         }
     }
-    if !out.contains_key("keychain-access-groups")
-        && profile.entitlements.contains_key("keychain-access-groups")
-    {
-        out.insert(
-            "keychain-access-groups".into(),
-            Value::Array(vec![format!("{prefix}.{bundle_id}").into()]),
-        );
-    }
+    // Xcode adds no keychain group of its own: with no entitlements file,
+    // Xcode 27.2 signs with only the App ID, the team and get-task-allow,
+    // even when the profile grants keychain-access-groups.
     Ok(out)
 }
 
@@ -1036,10 +1052,8 @@ pub(crate) mod tests {
                 .and_then(Value::as_string),
             Some("AB12CD34EF")
         );
-        assert_eq!(
-            e.get("keychain-access-groups"),
-            Some(&Value::Array(vec!["AB12CD34EF.dev.banane.hello".into()]))
-        );
+        // No keychain group unless the project asks for one, as in Xcode.
+        assert_eq!(e.get("keychain-access-groups"), None);
         let mut bad = Dictionary::new();
         bad.insert(
             "com.apple.developer.icloud-container-identifiers".into(),

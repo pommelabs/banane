@@ -305,6 +305,8 @@ impl<'a> EmbeddedSignatureBuilder<'a> {
         };
 
         let der = builder.build_der()?;
+        // banane: encode the outer layers the way Apple's codesign does.
+        let der = apple_cms_encoding(&der).unwrap_or(der);
 
         self.blobs.insert(
             CodeSigningSlot::Signature,
@@ -361,3 +363,88 @@ impl<'a> EmbeddedSignatureBuilder<'a> {
         create_superblob(CodeSigningMagic::EmbeddedSignature, blobs.iter())
     }
 }
+
+/// banane: one DER element at the start of `data`: (tag, header length,
+/// content length).
+fn der_element(data: &[u8]) -> Option<(u8, usize, usize)> {
+    let tag = *data.first()?;
+    let first = *data.get(1)? as usize;
+    if first < 0x80 {
+        return Some((tag, 2, first));
+    }
+    let n = first & 0x7f;
+    if n == 0 || n > 4 {
+        return None;
+    }
+    let mut len = 0usize;
+    for b in data.get(2..2 + n)? {
+        len = len << 8 | *b as usize;
+    }
+    Some((tag, 2 + n, len))
+}
+
+/// banane: the elements that make up a DER constructed element's content.
+fn der_children(content: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        let (_, h, l) = der_element(rest)?;
+        let (e, r) = rest.split_at_checked(h + l)?;
+        out.push(e);
+        rest = r;
+    }
+    Some(out)
+}
+
+/// banane: the content of the DER element `e` with tag `tag`.
+fn der_content(e: &[u8], tag: u8) -> Option<&[u8]> {
+    let (t, h, l) = der_element(e)?;
+    if t != tag {
+        return None;
+    }
+    e.get(h..h + l)
+}
+
+/// banane: re-encode a DER CMS SignedData the way Apple's `codesign` writes
+/// it: the ContentInfo, its `[0]` content, the SignedData and the
+/// encapContentInfo with indefinite lengths (BER, `30 80 ... 00 00`), every
+/// other element exactly as encoded. The signature itself is unchanged: it
+/// covers the signed attributes, not this framing. `None` if `der` isn't
+/// shaped as expected.
+pub fn apple_cms_encoding(der: &[u8]) -> Option<Vec<u8>> {
+    let (_, h, l) = der_element(der)?;
+    if h + l != der.len() {
+        return None;
+    }
+    let content_info = der_children(der_content(der, 0x30)?)?;
+    let [content_type, explicit] = content_info[..] else {
+        return None;
+    };
+    let signed_data = der_content(explicit, 0xa0)?;
+    let [signed_data] = der_children(signed_data)?[..] else {
+        return None;
+    };
+    let fields = der_children(der_content(signed_data, 0x30)?)?;
+    if fields.len() < 4 {
+        return None;
+    }
+    let encap = der_children(der_content(fields[2], 0x30)?)?;
+
+    let mut out = Vec::with_capacity(der.len());
+    out.extend_from_slice(&[0x30, 0x80]);
+    out.extend_from_slice(content_type);
+    out.extend_from_slice(&[0xa0, 0x80, 0x30, 0x80]);
+    out.extend_from_slice(fields[0]);
+    out.extend_from_slice(fields[1]);
+    out.extend_from_slice(&[0x30, 0x80]);
+    for e in encap {
+        out.extend_from_slice(e);
+    }
+    out.extend_from_slice(&[0, 0]);
+    for f in &fields[3..] {
+        out.extend_from_slice(f);
+    }
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    Some(out)
+}
+
