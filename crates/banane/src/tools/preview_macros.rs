@@ -73,13 +73,7 @@ fn handle(msg: &Value) -> Value {
     if let Some(m) = msg.get("expandFreestandingMacro") {
         let (source, diagnostics) = match expand_freestanding(m) {
             Ok(s) => (Value::String(s), vec![]),
-            Err(e) => (
-                Value::Null,
-                vec![diagnostic(
-                    m,
-                    &format!("banane can't expand this #Preview: {e:#}"),
-                )],
-            ),
+            Err(e) => (Value::Null, vec![diagnostic(m, &freestanding_error(m, &e))]),
         };
         return json!({"expandMacroResult": {"expandedSource": source, "diagnostics": diagnostics}});
     }
@@ -100,6 +94,17 @@ fn handle(msg: &Value) -> Value {
         return json!({"loadPluginLibraryResult": {"loaded": false, "diagnostics": []}});
     }
     json!({"expandMacroResult": {"expandedSource": null, "diagnostics": []}})
+}
+
+/// The message for a freestanding macro banane couldn't expand.
+fn freestanding_error(m: &Value, e: &anyhow::Error) -> String {
+    let type_name = m["macro"]["typeName"].as_str().unwrap_or("");
+    if super::predicate_macros::MACROS.contains(&type_name) {
+        // Foundation's own wording, as Xcode shows it.
+        format!("{e:#}")
+    } else {
+        format!("banane can't expand this #Preview: {e:#}")
+    }
 }
 
 fn diagnostic(m: &Value, message: &str) -> Value {
@@ -123,6 +128,9 @@ fn diagnostic(m: &Value, message: &str) -> Value {
 
 fn expand_freestanding(m: &Value) -> Result<String> {
     let type_name = m["macro"]["typeName"].as_str().unwrap_or("");
+    if super::predicate_macros::MACROS.contains(&type_name) {
+        return super::predicate_macros::expand(m);
+    }
     // UIKit declares `#Preview` for closures that return a view controller
     // or a view; their body is not a SwiftUI view builder.
     let swiftui = match type_name {
