@@ -134,6 +134,30 @@ fn quad_matches_xcode_conventions() {
 }
 
 #[test]
+fn air_files_record_their_target() {
+    let Some(c) = compile("quad.metal", "air64-apple-ios15.0-simulator") else {
+        return;
+    };
+    let air = c.air_file().unwrap();
+    assert_eq!(
+        msl::metallib::air_target(&air).unwrap().as_deref(),
+        Some("air64-apple-ios15.0-simulator")
+    );
+    assert_eq!(msl::metallib::read_air(&air).unwrap().len(), 2);
+}
+
+#[test]
+fn unsuffixed_literals_are_float() {
+    let Some(c) = compile("literals.metal", "air64-apple-ios14.0") else {
+        return;
+    };
+    if let Some(ll) = llvm_dis(&c.bitcode) {
+        assert!(ll.contains("@air.fast_fract.f32"), "{ll}");
+        assert!(!ll.contains("double"), "{ll}");
+    }
+}
+
+#[test]
 fn metallib_layouts() {
     let Some(c) = compile("probe.metal", "air64-apple-ios14.0") else {
         return;
@@ -182,6 +206,25 @@ fn metallib_layouts() {
     assert_eq!(&mac[public..public + 8], b"\x22\x00\x00\x00VATT");
     let list_end = 88 + 4 + u64_at(&mac, 32) as usize;
     assert_eq!(&mac[list_end..list_end + 4], b"UUID");
+
+    // iOS Simulator: as Xcode writes it for an iOS 15 deployment target.
+    let sim = msl::metallib::write(
+        &fns,
+        &msl::parse_target("air64-apple-ios15.0-simulator").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        &sim[..16],
+        b"MTLB\x01\x00\x02\x00\x06\x00\x00\x87\x0f\x00\x00\x00"
+    );
+    assert_eq!(u64_at(&sim, 16), sim.len() as u64);
+    let list_end = 88 + 4 + u64_at(&sim, 32) as usize;
+    assert_eq!(&sim[list_end..list_end + 4], b"UUID");
+    // Empty private metadata counts its own size field.
+    let private = u64_at(&sim, 56) as usize;
+    assert_eq!(&sim[private..private + 8], b"\x08\x00\x00\x00ENDT");
+    // Modules are padded to 16 bytes.
+    assert_eq!(u64_at(&sim, 80) % 16, 0);
 }
 
 #[test]

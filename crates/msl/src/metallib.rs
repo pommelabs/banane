@@ -21,9 +21,13 @@
 //! Each tag is a four-character code and a u16 payload size. Two versions
 //! of the layout are written, as Xcode writes them:
 //!
-//! - iOS (and its simulator): file format 2.5, platform 1, no OS; metadata
-//!   sizes count what follows them. This is what Xcode writes for an iOS 14
-//!   deployment target, which every later iOS loads.
+//! - iOS: file format 2.5, platform 1, no OS; metadata sizes count what
+//!   follows them. This is what Xcode writes for an iOS 14 deployment
+//!   target, which every later iOS loads.
+//! - iOS Simulator: the macOS layout below, with platform 1, file format
+//!   2.6, OS 0x87 and the deployment target's version, and each module
+//!   padded to 16 bytes. The Simulator also loads the iOS layout, but this
+//!   is what Xcode writes for it.
 //! - macOS: file format 2.7, platform 0x8001, OS 0x81 and the deployment
 //!   target's version; `MDSZ` follows `VERS`, metadata sizes count
 //!   themselves, and the extended header has a `UUID`. macOS refuses the
@@ -50,12 +54,6 @@ pub struct Function {
     pub module: Vec<u8>,
 }
 
-fn pad4(v: &mut Vec<u8>) {
-    while !v.len().is_multiple_of(4) {
-        v.push(0);
-    }
-}
-
 fn put_str(v: &mut Vec<u8>, s: &str) {
     v.extend_from_slice(&(s.len() as u16).to_le_bytes());
     v.extend_from_slice(s.as_bytes());
@@ -79,8 +77,9 @@ fn stage_from(c: u8) -> Result<Stage> {
 }
 
 /// The `.air` file: the whole module, and a block with each function's own
-/// module.
-pub fn air_file(bitcode: &[u8], functions: &[Function]) -> Result<Vec<u8>> {
+/// module and the `-target` it was compiled for (after the functions, so
+/// files written before it was added still read).
+pub fn air_file(bitcode: &[u8], functions: &[Function], target: &Target) -> Result<Vec<u8>> {
     let mut out = TRAILER.to_vec();
     out.extend_from_slice(&[0; 4]); // length, below
     out.extend_from_slice(&(functions.len() as u32).to_le_bytes());
@@ -96,6 +95,7 @@ pub fn air_file(bitcode: &[u8], functions: &[Function]) -> Result<Vec<u8>> {
         out.extend_from_slice(&(f.module.len() as u32).to_le_bytes());
         out.extend_from_slice(&f.module);
     }
+    put_str(&mut out, &target.target_flag());
     let len = out.len() as u32;
     out[8..12].copy_from_slice(&len.to_le_bytes());
     crate::bitcode::append_block(bitcode, TRAILER_BLOCK, &out)
@@ -132,6 +132,16 @@ impl<'a> Reader<'a> {
 
 /// The functions of a `.air` file banane's `metal` wrote.
 pub fn read_air(d: &[u8]) -> Result<Vec<Function>> {
+    Ok(parse_air(d)?.0)
+}
+
+/// The `-target` a `.air` file banane's `metal` wrote was compiled for
+/// (`None` for files from before banane recorded it).
+pub fn air_target(d: &[u8]) -> Result<Option<String>> {
+    Ok(parse_air(d)?.1)
+}
+
+fn parse_air(d: &[u8]) -> Result<(Vec<Function>, Option<String>)> {
     if d.len() < 20 || d[..4] != [0xde, 0xc0, 0x17, 0x0b] {
         bail!("not an AIR file (no bitcode wrapper header)");
     }
@@ -171,7 +181,12 @@ pub fn read_air(d: &[u8]) -> Result<Vec<Function>> {
             module,
         });
     }
-    Ok(out)
+    let target = if r.at < r.d.len() {
+        Some(r.str()?)
+    } else {
+        None
+    };
+    Ok((out, target))
 }
 
 /// `MTLDataType` of a vertex attribute's type, as Apple documents the
@@ -210,6 +225,8 @@ struct Format {
     version: (u16, u16),
     os: u8,
     os_version: (u16, u16),
+    /// Each function's module is padded to a multiple of this.
+    align: usize,
 }
 
 impl Format {
@@ -220,17 +237,26 @@ impl Format {
                 version: (2, 7),
                 os: 0x81,
                 os_version: (t.version.0 as u16, t.version.1 as u16),
+                align: 4,
+            },
+            "ios" if t.simulator => Format {
+                platform: 1,
+                version: (2, 6),
+                os: 0x87,
+                os_version: (t.version.0 as u16, t.version.1 as u16),
+                align: 16,
             },
             _ => Format {
                 platform: 1,
                 version: (2, 5),
                 os: 0,
                 os_version: (0, 0),
+                align: 4,
             },
         }
     }
     fn modern(&self) -> bool {
-        self.version >= (2, 7)
+        self.version >= (2, 6)
     }
 }
 
@@ -258,7 +284,9 @@ pub fn write(functions: &[Function], target: &Target) -> Result<Vec<u8>> {
         }
         let mut module = f.module.clone();
         let hash = Sha256::digest(&module);
-        pad4(&mut module);
+        while !module.len().is_multiple_of(fmt.align) {
+            module.push(0);
+        }
 
         let mut e = Vec::new();
         let mut name = f.info.name.as_bytes().to_vec();

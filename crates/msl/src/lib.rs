@@ -99,13 +99,16 @@ pub struct Compiled {
     pub bitcode: Vec<u8>,
     /// Each entry point with a module of its own, for a metallib.
     pub functions: Vec<metallib::Function>,
+    /// The target it was compiled for, which `metallib` links for when
+    /// it isn't given one.
+    pub target: Target,
 }
 
 impl Compiled {
     /// The `.air` file banane writes: the module, then each function's own
     /// module after it (see [`metallib::air_file`]).
     pub fn air_file(&self) -> anyhow::Result<Vec<u8>> {
-        metallib::air_file(&self.bitcode, &self.functions)
+        metallib::air_file(&self.bitcode, &self.functions, &self.target)
     }
 }
 
@@ -154,6 +157,12 @@ pub fn compile_file(source: &Path, opts: &Options) -> Result<Compiled> {
         "-std=c++17",
         "-O2",
         "-ffast-math",
+        // Metal has no double: an unsuffixed literal such as 8.0 is a
+        // float, so `fract(x * 8.0)` picks the float overload.
+        "-Xclang",
+        "-cl-single-precision-constant",
+        "-Wno-unknown-warning-option",
+        "-Wno-nan-infinity-disabled",
         "-fno-builtin",
         "-ffreestanding",
         "-nostdinc",
@@ -190,6 +199,7 @@ pub fn compile_file(source: &Path, opts: &Options) -> Result<Compiled> {
     Ok(Compiled {
         bitcode: out.bitcode,
         functions,
+        target: opts.target.clone(),
     })
 }
 
