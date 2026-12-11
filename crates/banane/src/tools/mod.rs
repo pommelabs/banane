@@ -17,6 +17,7 @@ pub mod ibtool;
 pub mod intentbuilderc;
 pub mod ld;
 pub mod libtool;
+pub mod metal;
 pub mod momc;
 pub mod plistbuddy;
 pub mod plutil;
@@ -56,6 +57,8 @@ pub const TOOLS: &[(&str, ToolMain)] = &[
     ("genstrings", genstrings::main),
     ("copypng", copypng::main),
     ("momc", momc::main),
+    ("metal", metal::main),
+    ("metallib", metal::metallib_main),
     ("embeddedBinaryValidationUtility", embedded_binary::main),
     ("tapi", tapi::main),
     ("intentbuilderc", intentbuilderc::main),

@@ -18,6 +18,7 @@ hayro = { version = "0.9", default-features = false }
 resvg = { version = "0.50", default-features = false }
 indexmap.workspace = true
 nib-archive = { path = "../nib-archive" }
+msl = { path = "../msl" }
 openstep-plist = { path = "../openstep-plist" }
 pem = "3"
 plist.workspace = true

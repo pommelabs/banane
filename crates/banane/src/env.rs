@@ -350,6 +350,42 @@ pub fn swift_toolchain_dir() -> Option<PathBuf> {
         })
 }
 
+/// clang alone, found as [`toolchain`] finds it, for tools that need no
+/// linker (the Metal compiler). banane's own clang shim is skipped.
+pub fn clang() -> Result<PathBuf> {
+    let (dir, search) = toolchain_search();
+    let me = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    for d in &search {
+        for cand in [d.join("clang"), d.join("clang.exe")] {
+            if cand.is_file() && (me.is_none() || std::fs::canonicalize(&cand).ok() != me) {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(anyhow!("clang was not found{}", where_(&dir)))
+}
+
+fn toolchain_search() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let dir = std::env::var_os("BANANE_TOOLCHAIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            load_config()
+                .get("toolchain")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        });
+    let search: Vec<PathBuf> = match &dir {
+        Some(d) => vec![d.join("bin")],
+        None => std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default(),
+    };
+    (dir, search)
+}
+
 pub fn toolchain() -> Result<Toolchain> {
     let dir = std::env::var_os("BANANE_TOOLCHAIN")
         .filter(|v| !v.is_empty())
