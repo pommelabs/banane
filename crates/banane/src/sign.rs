@@ -203,3 +203,57 @@ mod static_framework_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod reserved_size_tests {
+    use apple_codesign::apple_reserved_size;
+
+    fn superblob(cms_len: Option<usize>) -> Vec<u8> {
+        let mut blobs: Vec<(u32, Vec<u8>)> = vec![(0, {
+            let mut b = 0xfade0c02u32.to_be_bytes().to_vec();
+            b.extend(100u32.to_be_bytes());
+            b.resize(100, 0);
+            b
+        })];
+        if let Some(n) = cms_len {
+            let mut b = 0xfade0b01u32.to_be_bytes().to_vec();
+            b.extend((n as u32).to_be_bytes());
+            b.resize(n, 0);
+            blobs.push((0x10000, b));
+        }
+        let header = 12 + 8 * blobs.len();
+        let total = header + blobs.iter().map(|b| b.1.len()).sum::<usize>();
+        let mut out = 0xfade0cc0u32.to_be_bytes().to_vec();
+        out.extend((total as u32).to_be_bytes());
+        out.extend((blobs.len() as u32).to_be_bytes());
+        let mut off = header;
+        for (slot, b) in &blobs {
+            out.extend(slot.to_be_bytes());
+            out.extend((off as u32).to_be_bytes());
+            off += b.len();
+        }
+        for (_, b) in &blobs {
+            out.extend(b);
+        }
+        out
+    }
+
+    #[test]
+    fn reserves_like_apple_codesign() {
+        // Ad hoc: the superblob's own size, rounded up to 16.
+        let adhoc = superblob(Some(8));
+        assert_eq!(adhoc.len(), 12 + 16 + 100 + 8);
+        assert_eq!(apple_reserved_size(&adhoc, false).unwrap(), 144);
+        // With an identity, the CMS blob counts as 18000 bytes.
+        let signed = superblob(Some(4789));
+        assert_eq!(
+            apple_reserved_size(&signed, true).unwrap(),
+            (12 + 16 + 100 + 18000_usize).div_ceil(16) * 16
+        );
+        let bare = superblob(None);
+        assert_eq!(
+            apple_reserved_size(&bare, true).unwrap(),
+            (12 + 8 + 100 + 8 + 18000_usize).div_ceil(16) * 16
+        );
+    }
+}

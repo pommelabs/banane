@@ -663,7 +663,7 @@ const PROFILE_KEYS: &[&str] = &[
 /// The entitlements a product is signed with, as Xcode's
 /// ProcessProductEntitlements step makes them: the project's (already
 /// expanded), checked against the profile, plus the App ID, the team and
-/// `get-task-allow` from the profile, and the app's own keychain group.
+/// `get-task-allow` from the profile.
 pub fn signed_entitlements(
     project: Option<&Dictionary>,
     profile: &Profile,
@@ -714,14 +714,8 @@ pub fn signed_entitlements(
             out.insert(k.clone(), v.clone());
         }
     }
-    if !out.contains_key("keychain-access-groups")
-        && profile.entitlements.contains_key("keychain-access-groups")
-    {
-        out.insert(
-            "keychain-access-groups".into(),
-            Value::Array(vec![format!("{prefix}.{bundle_id}").into()]),
-        );
-    }
+    // Xcode adds no keychain-access-groups of its own: only those the
+    // project's entitlements ask for (Keychain Sharing) are signed.
     Ok(out)
 }
 
@@ -804,9 +798,23 @@ fn rename_prefix(v: &mut Value, old: &str, new: &str) {
     }
 }
 
+/// An entitlements plist as Xcode writes `.xcent` files (and so as they
+/// are signed): XML with every dictionary's keys sorted.
 pub fn to_xml(d: &Dictionary) -> Result<String> {
+    fn sort(v: &mut Value) {
+        match v {
+            Value::Dictionary(d) => {
+                d.sort_keys();
+                d.values_mut().for_each(sort);
+            }
+            Value::Array(a) => a.iter_mut().for_each(sort),
+            _ => {}
+        }
+    }
+    let mut v = Value::Dictionary(d.clone());
+    sort(&mut v);
     let mut buf = Vec::new();
-    Value::Dictionary(d.clone()).to_writer_xml(&mut buf)?;
+    v.to_writer_xml(&mut buf)?;
     Ok(String::from_utf8(buf)?)
 }
 
@@ -1036,10 +1044,12 @@ pub(crate) mod tests {
                 .and_then(Value::as_string),
             Some("AB12CD34EF")
         );
-        assert_eq!(
-            e.get("keychain-access-groups"),
-            Some(&Value::Array(vec!["AB12CD34EF.dev.banane.hello".into()]))
-        );
+        // As Xcode: no keychain group unless the project asks for one.
+        assert_eq!(e.get("keychain-access-groups"), None);
+        let xml = to_xml(&e).unwrap();
+        let keys: Vec<_> = xml.match_indices("<key>").map(|(i, _)| &xml[i..]).collect();
+        assert!(keys[0].starts_with("<key>application-identifier"), "{xml}");
+        assert!(keys[1].starts_with("<key>aps-environment"), "{xml}");
         let mut bad = Dictionary::new();
         bad.insert(
             "com.apple.developer.icloud-container-identifiers".into(),

@@ -44,7 +44,10 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             | "--preserve-metadata"
             | "--strict"
             | "--all-architectures"
-            | "--no-strict" => {}
+            | "--no-strict"
+            // Removing Finder and resource fork xattrs, which banane's
+            // builds don't make; Xcode passes it on every CodeSign step.
+            | "--strip-disallowed-xattrs" => {}
             "-d" | "--display" => display = true,
             "--verify" => verify = true,
             "--verbose" => verbose += 1,
@@ -96,14 +99,16 @@ pub fn main(args: Vec<String>) -> Result<u8> {
             } else {
                 match ids.iter().find(|i| i.matches(spec)) {
                     Some(i) => Some(i),
-                    None if ids.is_empty() => {
-                        eprintln!(
-                            "warning: no signing identities are installed (see `banane signing import`); signing {p} ad hoc instead of with \"{spec}\""
-                        );
-                        None
-                    }
+                    // As Apple's codesign: an identity that isn't installed
+                    // (or whose .p12 can't be read; the warning says why)
+                    // is an error, never a silent ad hoc signature.
                     None => {
                         eprintln!("{spec}: no identity found");
+                        if ids.is_empty() {
+                            eprintln!(
+                                "note: no signing identities are installed (see `banane signing import`); sign with `-s -` for ad hoc"
+                            );
+                        }
                         return Ok(1);
                     }
                 }

@@ -12,8 +12,8 @@ use {
         code_requirement::{CodeRequirementExpression, CodeRequirements, RequirementType},
         cryptography::Digest,
         embedded_signature::{
-            Blob, BlobData, CodeSigningSlot, ConstraintsDerBlob, EntitlementsBlob,
-            EntitlementsDerBlob, RequirementSetBlob,
+            Blob, BlobData, CodeSigningSlot, ConstraintsDerBlob, EmbeddedSignature,
+            EntitlementsBlob, EntitlementsDerBlob, RequirementSetBlob,
         },
         embedded_signature_builder::EmbeddedSignatureBuilder,
         entitlements::plist_to_executable_segment_flags,
@@ -361,28 +361,32 @@ impl<'data> MachOSigner<'data> {
                 let mut signature_data = self.create_superblob(&settings, &intermediate_macho)?;
                 info!("total signature size: {} bytes", signature_data.len());
 
-                // banane: an ad hoc signature has no CMS data to estimate, so
-                // reserve exactly its size rounded up to 16 bytes, as Apple's
-                // codesign does. The reservation is in the load commands that
-                // code slot 0 hashes, so this makes ad hoc CDHashes match.
-                // The superblob's size doesn't depend on the reservation (the
+                // banane: reserve signature space the way Apple's codesign
+                // does (Security's signer.cpp and signerutils.cpp): the exact
+                // size of the superblob, counting the CMS blob as 18000 bytes
+                // when there is an identity, rounded up to 16 bytes. An ad hoc
+                // signature has no CMS data, so that is its exact size. The
+                // reservation is in the load commands that code slot 0
+                // hashes, so this makes CDHashes match Apple's. The
+                // superblob's size doesn't depend on the reservation (the
                 // code limit is where the signature starts).
-                let (placeholder_signature_data, signature_data) =
-                    if settings.signing_key().is_none() {
-                        let exact = (signature_data.len() + 15) / 16 * 16;
-                        if exact < placeholder_signature_data.len() {
-                            let placeholder = b"\0".repeat(exact);
-                            let intermediate_data =
-                                create_macho_with_signature(original_macho, &placeholder)?;
-                            let intermediate = MachOBinary::parse(&intermediate_data)?;
-                            let data = self.create_superblob(&settings, &intermediate)?;
+                let (placeholder_signature_data, signature_data) = {
+                    let wanted = apple_reserved_size(&signature_data, settings.signing_key().is_some())?;
+                    if wanted >= signature_data.len() && wanted != placeholder_signature_data.len() {
+                        let placeholder = b"\0".repeat(wanted);
+                        let intermediate_data =
+                            create_macho_with_signature(original_macho, &placeholder)?;
+                        let intermediate = MachOBinary::parse(&intermediate_data)?;
+                        let data = self.create_superblob(&settings, &intermediate)?;
+                        if data.len() <= placeholder.len() {
                             (placeholder, data)
                         } else {
                             (placeholder_signature_data, signature_data)
                         }
                     } else {
                         (placeholder_signature_data, signature_data)
-                    };
+                    }
+                };
                 let mut signature_data = signature_data;
 
                 // The Mach-O writer adjusts load commands based on the signature length. So pad
@@ -817,3 +821,19 @@ impl<'data> MachOSigner<'data> {
         Ok(size)
     }
 }
+
+/// banane: the signature space Apple's codesign reserves for a superblob:
+/// its size with the CMS blob counted as 18000 bytes (Security's default
+/// `cmssize`) when signing with an identity, rounded up to 16 bytes.
+pub fn apple_reserved_size(superblob: &[u8], with_cms: bool) -> Result<usize, AppleCodesignError> {
+    let mut size = superblob.len();
+    if with_cms {
+        let sig = EmbeddedSignature::from_bytes(superblob)?;
+        match sig.blobs.iter().find(|b| b.slot == CodeSigningSlot::Signature) {
+            Some(cms) => size = size - cms.data.len() + 18000,
+            None => size += 8 + 18000,
+        }
+    }
+    Ok((size + 15) / 16 * 16)
+}
+
