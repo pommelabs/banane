@@ -100,7 +100,10 @@ banane doctor
 ```
 
 banane needs `clang` and `ld64.lld` (from LLVM's lld) on `PATH`, or a
-toolchain directory set with `banane toolchain use DIR`. A pinned toolchain
+toolchain directory set with `banane toolchain use DIR`. Use LLVM 19 or
+later: LLVM 18's lld gives Objective-C stubs (`objc_msgSend$sel`) from
+prebuilt libraries such as Google Maps' SDK the wrong selectors, which
+`banane doctor` warns about. A pinned toolchain
 download is planned.
 
 Apps also link a small runtime banane builds on first use (into

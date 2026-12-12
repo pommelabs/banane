@@ -13,6 +13,10 @@
 //!   runtime of OS versions older than any cerise targets, so here they
 //!   are empty.
 //!
+//! - The 128-bit integer conversions to and from `float` and `double`
+//!   (`__floattidf` and the rest), which clang calls for `__int128` casts.
+//!   Xcode links them from `libclang_rt.ios.a` too; see [`INT128_FP`].
+//!
 //! - For deployment targets before iOS 6, the program's entry point,
 //!   `start` (`crt1.o` in Xcode's SDKs, which cerise doesn't ship): those
 //!   systems start executables through `LC_UNIXTHREAD` rather than
@@ -30,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Bumped when the sources change, so cached archives are rebuilt.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 const VERSION_CHECK: &str = r#"
 #include <stdint.h>
@@ -199,6 +203,79 @@ INTRINSIC(void *, autoreleasePoolPush, (void), ())
 INTRINSIC(void, autoreleasePoolPop, (void *p), (p))
 "#;
 
+/// clang's 128-bit integer and floating-point conversions, written for
+/// banane from their contract (correctly rounded to nearest-even; out of
+/// range values saturate, NaN gives 0, as compiler-rt's do). Only 64-bit
+/// targets have `__int128`, so the member is empty on 32-bit ARM.
+pub(crate) const INT128_FP: &str = r#"
+#ifdef __SIZEOF_INT128__
+typedef unsigned __int128 u128;
+typedef __int128 i128;
+typedef unsigned long long u64;
+
+static int bits_of(u128 a) {
+  u64 hi = (u64)(a >> 64);
+  return hi ? 128 - __builtin_clzll(hi) : 64 - __builtin_clzll((u64)a);
+}
+/* 2^e, for 0 <= e <= 64. */
+static double pow2(int e) {
+  union { u64 u; double d; } p = { (u64)(1023 + e) << 52 };
+  return p.d;
+}
+/* a >= 2^64 as 64 bits and a shift, with the bits shifted out folded into
+   the lowest bit so that one rounding of the result is still correct. */
+static u64 squash(u128 a, int *shift) {
+  int s = bits_of(a) - 64;
+  u64 v = (u64)(a >> s);
+  if (a & (((u128)1 << s) - 1)) v |= 1;
+  *shift = s;
+  return v;
+}
+double __floatuntidf(u128 a) {
+  if (!(a >> 64)) return (double)(u64)a;
+  int s;
+  u64 v = squash(a, &s);
+  return (double)v * pow2(s);
+}
+float __floatuntisf(u128 a) {
+  if (!(a >> 64)) return (float)(u64)a;
+  int s;
+  u64 v = squash(a, &s);
+  return (float)((float)v * pow2(s));
+}
+double __floattidf(i128 a) {
+  return a < 0 ? -__floatuntidf(-(u128)a) : __floatuntidf((u128)a);
+}
+float __floattisf(i128 a) {
+  return a < 0 ? -__floatuntisf(-(u128)a) : __floatuntisf((u128)a);
+}
+/* |x|'s integer part, saturating at 2^128 - 1; *neg says x < 0. */
+static u128 trunc_u(u64 bits, int mbits, int bias, int ebits, int *neg) {
+  *neg = (int)(bits >> (mbits + ebits));
+  int e = (int)((bits >> mbits) & ((1u << ebits) - 1));
+  u64 frac = bits & (((u64)1 << mbits) - 1);
+  if (e == (1 << ebits) - 1) return frac ? 0 : ~(u128)0; /* NaN, inf */
+  e -= bias;
+  if (e < 0) return 0;
+  if (e >= 128) return ~(u128)0;
+  u128 m = (u128)(frac | ((u64)1 << mbits));
+  return e < mbits ? m >> (mbits - e) : m << (e - mbits);
+}
+static u64 dbits(double x) { union { double d; u64 u; } v = { x }; return v.u; }
+static u64 fbits(float x) { union { float f; unsigned u; } v = { x }; return v.u; }
+static u128 fix_u(u128 m, int neg) { return neg ? 0 : m; }
+static i128 fix_i(u128 m, int neg) {
+  u128 lim = (u128)1 << 127;
+  if (neg) return m >= lim ? (i128)lim : -(i128)m; /* INT128_MIN saturates */
+  return m >= lim ? (i128)(lim - 1) : (i128)m;
+}
+u128 __fixunsdfti(double x) { int n; u128 m = trunc_u(dbits(x), 52, 1023, 11, &n); return fix_u(m, n); }
+u128 __fixunssfti(float x) { int n; u128 m = trunc_u(fbits(x), 23, 127, 8, &n); return fix_u(m, n); }
+i128 __fixdfti(double x) { int n; u128 m = trunc_u(dbits(x), 52, 1023, 11, &n); return fix_i(m, n); }
+i128 __fixsfti(float x) { int n; u128 m = trunc_u(fbits(x), 23, 127, 8, &n); return fix_i(m, n); }
+#endif
+"#;
+
 /// Swift's back-deployment libraries, by the name their force-load symbol
 /// carries.
 const SWIFT_COMPAT: &[&str] = &[
@@ -214,7 +291,10 @@ const SWIFT_COMPAT: &[&str] = &[
 /// The runtime archive for `target` (a clang target triple such as
 /// `arm64-apple-ios27.0-simulator`), building it if needed.
 pub fn archive(clang: &Path, target: &str, sdk: &str) -> Result<PathBuf> {
-    let mut sources = vec![("version_check.c".to_string(), VERSION_CHECK.to_string())];
+    let mut sources = vec![
+        ("version_check.c".to_string(), VERSION_CHECK.to_string()),
+        ("int128_fp.c".to_string(), INT128_FP.to_string()),
+    ];
     for lib in SWIFT_COMPAT {
         sources.push((
             format!("{lib}.c"),

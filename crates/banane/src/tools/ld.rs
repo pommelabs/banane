@@ -219,7 +219,8 @@ fn compiler_rt(args: &[String]) -> Result<Option<PathBuf>> {
     };
     let dir = crate::env::home()
         .join("compiler-rt")
-        .join(concat!("v", env!("CARGO_PKG_VERSION")))
+        // The suffix changes with the sources, so cached archives are rebuilt.
+        .join(concat!("v", env!("CARGO_PKG_VERSION"), "-2"))
         .join(format!("{arch}-{platform}"));
     let lib = dir.join("libbanane_rt.a");
     if lib.is_file() {
@@ -232,33 +233,43 @@ fn compiler_rt(args: &[String]) -> Result<Option<PathBuf>> {
         p => format!("{arch}-apple-{p}"),
     };
     let tmp = tempdir_in(&dir)?;
-    let src = tmp.join("rt.c");
-    let obj = tmp.join("os_version_check.o");
-    std::fs::write(&src, COMPILER_RT_C)?;
-    let status = Command::new(&tc.clang)
-        // Swift Build on Windows starts tools without a usable stdin.
-        .stdin(std::process::Stdio::null())
-        // Swift for Windows sets SDKROOT to its Windows SDK.
-        .env_remove("SDKROOT")
-        .args(["-target", &target, "-O2", "-fPIC", "-c"])
-        .arg(format!("-DBANANE_PLATFORM={number}"))
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .status()
-        .with_context(|| format!("running {}", tc.clang.display()))?;
-    if !status.success() {
-        bail!("building banane's compiler runtime for {target} failed");
+    // One member each, so a link pulls in only what it references.
+    let sources = [
+        ("os_version_check", COMPILER_RT_C),
+        ("int128_fp", crate::rt::INT128_FP),
+    ];
+    let mut objects = Vec::new();
+    for (name, text) in sources {
+        let src = tmp.join(format!("{name}.c"));
+        let obj = tmp.join(format!("{name}.o"));
+        std::fs::write(&src, text)?;
+        let status = Command::new(&tc.clang)
+            // Swift Build on Windows starts tools without a usable stdin.
+            .stdin(std::process::Stdio::null())
+            // Swift for Windows sets SDKROOT to its Windows SDK.
+            .env_remove("SDKROOT")
+            .args(["-target", &target, "-O2", "-fPIC", "-c"])
+            .arg(format!("-DBANANE_PLATFORM={number}"))
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .with_context(|| format!("running {}", tc.clang.display()))?;
+        if !status.success() {
+            bail!("building banane's compiler runtime for {target} failed");
+        }
+        objects.push(obj.to_string_lossy().into_owned());
     }
     let staged = tmp.join("libbanane_rt.a");
     // banane's libtool, which falls back to llvm-ar without llvm-libtool-darwin.
-    let code = crate::tools::libtool::main(vec![
+    let mut libtool = vec![
         "libtool".into(),
         "-static".into(),
         "-o".into(),
         staged.to_string_lossy().into_owned(),
-        obj.to_string_lossy().into_owned(),
-    ])?;
+    ];
+    libtool.extend(objects);
+    let code = crate::tools::libtool::main(libtool)?;
     if code != 0 {
         bail!("libtool failed on banane's compiler runtime");
     }
