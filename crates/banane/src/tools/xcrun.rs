@@ -2,7 +2,7 @@
 
 use crate::env;
 use anyhow::{bail, Result};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 const USAGE: &str = "Usage: xcrun [options] <tool name> ... arguments ...\n\n  --sdk <sdk name>        find the tool for the given SDK name\n  --find <tool>           only find and print the tool path\n  --show-sdk-path         show selected SDK install path\n  --show-sdk-version      show selected SDK version\n  --show-sdk-build-version show selected SDK build version\n  --show-sdk-platform-path show selected SDK platform path\n  --show-sdk-platform-version show selected SDK platform version\n  -v, --verbose           show verbose logging output\n";
@@ -405,7 +405,7 @@ mod tests {
 /// banane home it is installed in. Elsewhere this returns `None` and
 /// callers link the tool as usual.
 #[cfg(unix)]
-pub fn macos_launcher(exe: &Path) -> Option<String> {
+pub fn macos_launcher(exe: &std::path::Path) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -422,7 +422,7 @@ pub fn macos_launcher(exe: &Path) -> Option<String> {
 /// with a rename so `dest` is never missing while another banane reads it.
 /// A script that is already right is left alone.
 #[cfg(unix)]
-pub fn write_launcher(script: &str, dest: &Path) -> Result<()> {
+pub fn write_launcher(script: &str, dest: &std::path::Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_file())
         && std::fs::read_to_string(dest).is_ok_and(|s| s == script)
