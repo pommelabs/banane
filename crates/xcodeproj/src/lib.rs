@@ -446,6 +446,25 @@ pub struct Scheme {
     pub archive_configuration: Option<String>,
     /// The launch action's build configuration, if set.
     pub launch_configuration: Option<String>,
+    /// The build action's pre-action scripts. Xcode runs them before every
+    /// build of the scheme, archives included (Flutter's "Run Prepare
+    /// Flutter Framework Script" copies Flutter.framework there, for Swift
+    /// packages that import it).
+    pub build_pre_actions: Vec<SchemeScript>,
+    /// The archive action's pre-action scripts, run before an archive's build.
+    pub archive_pre_actions: Vec<SchemeScript>,
+}
+
+/// A scheme pre- or post-action that runs a shell script.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemeScript {
+    pub title: String,
+    pub script: String,
+    /// `shellToInvoke`; Xcode's default is /bin/sh.
+    pub shell: String,
+    /// The target whose build settings the script gets in its environment
+    /// ("Provide build settings from"), if any.
+    pub settings_from: Option<String>,
 }
 
 /// A scheme's `BuildActionEntry`: a target and the actions it is built for.
@@ -526,6 +545,8 @@ pub fn find_scheme(project: &Project, name: &str) -> Result<Scheme> {
         targets: vec![target.name],
         archive_configuration: None,
         launch_configuration: None,
+        build_pre_actions: Vec::new(),
+        archive_pre_actions: Vec::new(),
     })
 }
 
@@ -614,7 +635,86 @@ fn parse_scheme(name: &str, xml: &str) -> Scheme {
         entries,
         archive_configuration: action_config("ArchiveAction"),
         launch_configuration: action_config("LaunchAction"),
+        build_pre_actions: pre_actions(xml, "BuildAction"),
+        archive_pre_actions: pre_actions(xml, "ArchiveAction"),
     }
+}
+
+/// The shell-script pre-actions of a scheme action (`BuildAction`,
+/// `ArchiveAction`, ...).
+fn pre_actions(xml: &str, action: &str) -> Vec<SchemeScript> {
+    let section = match (find_tag(xml, action), xml.find(&format!("</{action}>"))) {
+        (Some(a), Some(b)) if a < b => &xml[a..b],
+        _ => return Vec::new(),
+    };
+    let pre = match (section.find("<PreActions>"), section.find("</PreActions>")) {
+        (Some(a), Some(b)) if a < b => &section[a..b],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for action in pre.split("<ExecutionAction").skip(1) {
+        let tag = action.split('>').next().unwrap_or("");
+        if !xml_attr(tag, "ActionType").is_some_and(|t| t.ends_with("ShellScriptAction")) {
+            continue;
+        }
+        let Some(content) = action.split("<ActionContent").nth(1) else {
+            continue;
+        };
+        let content_tag = content.split('>').next().unwrap_or("");
+        let attr = |k: &str| xml_attr(content_tag, k).map(|v| xml_unescape(&v));
+        let settings_from = content
+            .split("<EnvironmentBuildable")
+            .nth(1)
+            .and_then(|e| e.split("<BuildableReference").nth(1))
+            .and_then(|r| xml_attr(r.split('>').next().unwrap_or(""), "BlueprintName"))
+            .map(|n| xml_unescape(&n));
+        out.push(SchemeScript {
+            title: attr("title").unwrap_or_else(|| "Run Script".into()),
+            script: attr("scriptText").unwrap_or_default(),
+            shell: attr("shellToInvoke")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/bin/sh".into()),
+            settings_from,
+        });
+    }
+    out
+}
+
+/// Decodes XML's character references and the five predefined entities.
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let Some(end) = rest.find(';') else { break };
+        let entity = &rest[1..end];
+        let ch = match entity {
+            "quot" => Some('"'),
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match ch {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Finds the `.xcodeproj` in a directory when exactly one exists.
@@ -681,5 +781,50 @@ mod tests {
         assert!(s.entries[0].for_archiving && s.entries[0].for_running);
         assert_eq!(s.archive_configuration.as_deref(), Some("Release"));
         assert_eq!(s.launch_configuration.as_deref(), Some("Debug"));
+        assert!(s.build_pre_actions.is_empty());
+    }
+
+    #[test]
+    fn parses_flutter_pre_action() {
+        // Flutter's Runner scheme (Swift Package Manager support).
+        let xml = r#"<Scheme><BuildAction parallelizeBuildables = "YES">
+      <PreActions>
+         <ExecutionAction
+            ActionType = "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction">
+            <ActionContent
+               title = "Run Prepare Flutter Framework Script"
+               scriptText = "/bin/sh &quot;$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh&quot; prepare&#10;">
+               <EnvironmentBuildable>
+                  <BuildableReference BuildableIdentifier = "primary" BlueprintName = "Runner" ReferencedContainer = "container:Runner.xcodeproj">
+                  </BuildableReference>
+               </EnvironmentBuildable>
+            </ActionContent>
+         </ExecutionAction>
+      </PreActions>
+      <BuildActionEntries><BuildActionEntry buildForArchiving = "YES">
+            <BuildableReference BlueprintName = "Runner" ReferencedContainer = "container:Runner.xcodeproj"></BuildableReference>
+      </BuildActionEntry></BuildActionEntries></BuildAction>
+      <ArchiveAction buildConfiguration = "Release"></ArchiveAction></Scheme>"#;
+        let s = parse_scheme("Runner", xml);
+        assert_eq!(s.targets, ["Runner"]);
+        assert_eq!(
+            s.build_pre_actions,
+            [SchemeScript {
+                title: "Run Prepare Flutter Framework Script".into(),
+                script: "/bin/sh \"$FLUTTER_ROOT/packages/flutter_tools/bin/xcode_backend.sh\" prepare\n"
+                    .into(),
+                shell: "/bin/sh".into(),
+                settings_from: Some("Runner".into()),
+            }]
+        );
+        assert!(s.archive_pre_actions.is_empty());
+    }
+
+    #[test]
+    fn unescapes_xml() {
+        assert_eq!(
+            xml_unescape("a &amp;&lt;&gt;&apos;&quot;&#10;&#x41; &bogus; & b"),
+            "a &<>'\"\nA &bogus; & b"
+        );
     }
 }

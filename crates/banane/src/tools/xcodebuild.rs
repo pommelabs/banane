@@ -52,6 +52,96 @@ struct Opts {
     actions: Vec<String>,
 }
 
+/// Writes a script phase's (or scheme action's) script to `file` and returns
+/// the shell it names and the program to run it with.
+fn write_script(shell: &str, script: &str, file: &Path) -> Result<(String, String)> {
+    // On macOS, /bin/sh is bash, and scripts rely on it (Flutter's
+    // xcode_backend.sh uses `set -o pipefail`). Where /bin/sh is another
+    // shell, such as dash on Debian and Ubuntu, use bash instead, for the
+    // phase and for `/bin/sh` commands in it.
+    let (shell, script) = match xcodeproj::shell::bash_for_sh(shell) {
+        Some(bash) => (bash.clone(), xcodeproj::shell::sh_to_bash(script, &bash)),
+        None => (shell.to_string(), script.to_string()),
+    };
+    std::fs::write(file, format!("#!{shell}\n{script}"))?;
+    // Use the named shell if it exists here, else fall back to sh from PATH.
+    let program = if Path::new(&shell).exists() {
+        shell.clone()
+    } else {
+        Path::new(&shell)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or("sh")
+            .to_string()
+    };
+    Ok((shell, program))
+}
+
+/// Runs a scheme's pre-action script before a build, as Xcode does: with
+/// the build settings of the target it names in its environment, and
+/// without failing the build when it fails (Xcode only logs that).
+fn run_pre_action(
+    script: &xcodeproj::SchemeScript,
+    settings: Option<&Settings>,
+    tc: &Toolchain,
+) -> Result<()> {
+    let dir = settings
+        .map(|s| PathBuf::from(s.get("OBJROOT")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("banane-scheme-actions");
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(format!(
+        "PreAction-{}.sh",
+        script
+            .title
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+    ));
+    let (shell, program) = write_script(&script.shell, &script.script, &file)?;
+    println!("Run pre-action {} ({shell})\n", script.title);
+    let mut cmd = Command::new(&program);
+    cmd.arg(&file);
+    if let Some(s) = settings {
+        cmd.current_dir(s.get("SRCROOT"));
+        for k in s.keys() {
+            cmd.env(&k, s.get(&k));
+        }
+    }
+    cmd.env("PATH", crate::engine::script_path(tc)?);
+    // On a Mac, /usr/bin/git and the other command-line shims run the tool
+    // from DEVELOPER_DIR's Xcode (through its xcrun). banane's DEVELOPER_DIR
+    // setting isn't one, so they would fail ("invalid DEVELOPER_DIR path"),
+    // or, pointed at banane's developer directory, run banane's xcrun, which
+    // finds the shim again. Leave it unset so they use the selected Xcode or
+    // command-line tools; banane's own tools come from PATH.
+    if cfg!(target_os = "macos") {
+        cmd.env_remove("DEVELOPER_DIR");
+    }
+    match cmd.status() {
+        Ok(st) if st.success() => {}
+        Ok(st) => eprintln!("warning: pre-action '{}' exited with {st}", script.title),
+        Err(e) => eprintln!("warning: running pre-action '{}': {e}", script.title),
+    }
+    Ok(())
+}
+
+/// Where `archive` writes the archive. Like Xcode, `-archivePath` gets
+/// `.xcarchive` added when it has another extension or none (Flutter passes
+/// `build/ios/archive/Runner` and reads `Runner.xcarchive`).
+fn archive_path(o: &Opts, first_target: &str) -> PathBuf {
+    match &o.archive_path {
+        Some(p) if p.extension().is_some_and(|e| e == "xcarchive") => p.clone(),
+        Some(p) => {
+            let mut s = p.clone().into_os_string();
+            s.push(".xcarchive");
+            s.into()
+        }
+        None => PathBuf::from(format!(
+            "{}.xcarchive",
+            o.scheme.as_deref().unwrap_or(first_target)
+        )),
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<Opts> {
     let mut o = Opts::default();
     let mut i = 1;
@@ -112,6 +202,7 @@ fn parse_args(args: &[String]) -> Result<Opts> {
             }
             "-json" => o.json = true,
             "-resultBundlePath"
+            | "-resultBundleVersion"
             | "-xcconfig"
             | "-toolchain"
             | "-destination-timeout"
@@ -132,6 +223,7 @@ fn parse_args(args: &[String]) -> Result<Opts> {
             "-allowProvisioningUpdates"
             | "-allowProvisioningDeviceRegistration"
             | "-skipPackagePluginValidation"
+            | "-skipPackageSignatureValidation"
             | "-skipMacroValidation"
             | "-hideShellScriptEnvironment"
             | "-verbose"
@@ -345,6 +437,32 @@ pub fn main(args: Vec<String>) -> Result<u8> {
     }
 
     let tc = env::toolchain()?;
+    // The scheme's pre-actions, once, before the build.
+    if let Some(scheme) = &scheme {
+        let action = if archiving { "archive" } else { "build" };
+        let mut scripts = Vec::new();
+        if actions.iter().any(|a| a == "build" || a == "archive") {
+            scripts.extend(scheme.build_pre_actions.iter());
+        }
+        if archiving {
+            scripts.extend(scheme.archive_pre_actions.iter());
+        }
+        for script in scripts {
+            let settings = match &script.settings_from {
+                Some(name) => Some(settings_for(
+                    &project,
+                    &project.target(name)?,
+                    &configuration,
+                    &sdk,
+                    &o,
+                    action,
+                )?),
+                None => None,
+            };
+            run_pre_action(script, settings.as_ref(), &tc)?;
+        }
+    }
+
     let mut gaps: Vec<Gap> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut code = 0u8;
@@ -484,12 +602,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                     built.push((app, settings));
                 }
                 if action == "archive" {
-                    let path = o.archive_path.clone().unwrap_or_else(|| {
-                        PathBuf::from(format!(
-                            "{}.xcarchive",
-                            o.scheme.clone().unwrap_or_else(|| target_names[0].clone())
-                        ))
-                    });
+                    let path = archive_path(&o, &target_names[0]);
                     let (app, settings) = built
                         .first()
                         .ok_or_else(|| anyhow!("archive produced no application"))?;
@@ -539,12 +652,7 @@ pub fn main(args: Vec<String>) -> Result<u8> {
                     break;
                 }
                 if action == "archive" {
-                    let path = o.archive_path.clone().unwrap_or_else(|| {
-                        PathBuf::from(format!(
-                            "{}.xcarchive",
-                            o.scheme.clone().unwrap_or_else(|| target_names[0].clone())
-                        ))
-                    });
+                    let path = archive_path(&o, &target_names[0]);
                     let (app, settings) = built
                         .first()
                         .ok_or_else(|| anyhow!("archive produced no application"))?;
@@ -2376,25 +2484,7 @@ impl<'a> Builder<'a> {
             "Script-{}.sh",
             name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
         ));
-        // On macOS, /bin/sh is bash, and scripts rely on it (Flutter's
-        // xcode_backend.sh uses `set -o pipefail`). Where /bin/sh is another
-        // shell, such as dash on Debian and Ubuntu, use bash instead, for the
-        // phase and for `/bin/sh` commands in it.
-        let (shell, script) = match xcodeproj::shell::bash_for_sh(&shell) {
-            Some(bash) => (bash.clone(), xcodeproj::shell::sh_to_bash(&script, &bash)),
-            None => (shell, script),
-        };
-        std::fs::write(&file, format!("#!{shell}\n{script}"))?;
-        // Use the named shell if it exists here, else fall back to sh from PATH.
-        let program = if Path::new(&shell).exists() {
-            shell.clone()
-        } else {
-            Path::new(&shell)
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or("sh")
-                .to_string()
-        };
+        let (shell, program) = write_script(&shell, &script, &file)?;
         self.log(format!("PhaseScriptExecution {name} {}", file.display()));
         let mut cmd = Command::new(&program);
         cmd.arg(&file).current_dir(s.get("SRCROOT"));
@@ -3619,6 +3709,45 @@ mod args_tests {
         assert!(parse(&["-IDEBuildingContinueBuildingAfterErrors=YES"])
             .overrides
             .is_empty());
+    }
+
+    #[test]
+    fn flutter_archive_options_on_macos() {
+        // flutter build ipa on macOS (Flutter 3.50, Xcode 26 and later).
+        let o = parse(&[
+            "-clonedSourcePackagesDirPath",
+            "build/ios/SourcePackages",
+            "-skipPackagePluginValidation",
+            "-skipPackageSignatureValidation",
+            "-resultBundlePath",
+            "/tmp/result",
+            "-resultBundleVersion",
+            "3",
+            "-archivePath",
+            "build/ios/archive/Runner",
+            "archive",
+        ]);
+        assert_eq!(o.actions, ["archive"]);
+        assert!(o.overrides.is_empty());
+        assert_eq!(
+            super::archive_path(&o, "Runner"),
+            std::path::Path::new("build/ios/archive/Runner.xcarchive")
+        );
+    }
+
+    #[test]
+    fn archive_path_gets_xcarchive_as_xcode_adds_it() {
+        let path = |a: &[&str]| super::archive_path(&parse(a), "App");
+        assert_eq!(
+            path(&["-archivePath", "out/A.xcarchive"]),
+            std::path::Path::new("out/A.xcarchive")
+        );
+        assert_eq!(
+            path(&["-archivePath", "out/A.v2"]),
+            std::path::Path::new("out/A.v2.xcarchive")
+        );
+        assert_eq!(path(&["-scheme", "S"]), std::path::Path::new("S.xcarchive"));
+        assert_eq!(path(&[]), std::path::Path::new("App.xcarchive"));
     }
 }
 
