@@ -254,6 +254,17 @@ fn toolchain_show() -> Result<u8> {
     Ok(0)
 }
 
+/// The LLVM major version `ld64.lld --version` reports ("LLD 18.1.3 ...").
+fn lld_major(ld: &Path) -> Option<u32> {
+    let out = std::process::Command::new(ld)
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let rest = &text[text.find("LLD ")? + 4..];
+    rest.split('.').next()?.trim().parse().ok()
+}
+
 fn doctor() -> Result<u8> {
     let mut ok = true;
     println!("banane {}", env!("CARGO_PKG_VERSION"));
@@ -265,6 +276,14 @@ fn doctor() -> Result<u8> {
                 tc.clang.display(),
                 tc.ld.0.display()
             );
+            if let Some(v) = lld_major(&tc.ld.0) {
+                if v < 19 {
+                    println!(
+                        "warn  ld64.lld: LLVM {v}'s lld links Objective-C stubs (objc_msgSend$...) \
+                         from prebuilt libraries with wrong selectors; use LLVM 19 or later"
+                    );
+                }
+            }
             // Swift is optional: only apps with Swift sources need it.
             match tc.swiftc.as_deref().map(env::swift_version) {
                 Some(Ok(v)) if v == env::SWIFT_VERSION => {
