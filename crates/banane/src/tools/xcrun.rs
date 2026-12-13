@@ -404,6 +404,7 @@ mod tests {
 /// a link would, so banane still picks the tool by that name and finds the
 /// banane home it is installed in. Elsewhere this returns `None` and
 /// callers link the tool as usual.
+#[cfg(unix)]
 pub fn macos_launcher(exe: &Path) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
