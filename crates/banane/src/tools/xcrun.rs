@@ -2,7 +2,7 @@
 
 use crate::env;
 use anyhow::{bail, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const USAGE: &str = "Usage: xcrun [options] <tool name> ... arguments ...\n\n  --sdk <sdk name>        find the tool for the given SDK name\n  --find <tool>           only find and print the tool path\n  --show-sdk-path         show selected SDK install path\n  --show-sdk-version      show selected SDK version\n  --show-sdk-build-version show selected SDK build version\n  --show-sdk-platform-path show selected SDK platform path\n  --show-sdk-platform-version show selected SDK platform version\n  -v, --verbose           show verbose logging output\n";
@@ -393,5 +393,85 @@ mod tests {
             apple_clang_args(v("-c a.c"), Some("iphonesimulator"), ld),
             v("--target=arm64-apple-ios-simulator -c a.c")
         );
+    }
+}
+
+/// On macOS, `xcrun` in banane's tool directories is a small bash script
+/// that runs banane, not a link to it. Flutter runs `/usr/bin/arch -arm64e
+/// xcrun ...` on Apple silicon, and `arch` refuses an executable without an
+/// arm64e slice ("Bad CPU type in executable"); banane is built for arm64,
+/// while /bin/bash has one. The script passes its own path as argv[0], as
+/// a link would, so banane still picks the tool by that name and finds the
+/// banane home it is installed in. Elsewhere this returns `None` and
+/// callers link the tool as usual.
+pub fn macos_launcher(exe: &Path) -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    // The executable itself: on macOS current_exe() can be the link banane
+    // was run by (`xcodebuild`).
+    let exe = env::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let quoted = exe.to_string_lossy().replace('\'', "'\\''");
+    Some(format!(
+        "#!/bin/bash\n# banane (a script so that `arch -arm64e xcrun` can run it)\nexec -a \"$0\" '{quoted}' \"$@\"\n"
+    ))
+}
+
+/// Writes `script` to `dest` as an executable, replacing whatever is there
+/// with a rename so `dest` is never missing while another banane reads it.
+/// A script that is already right is left alone.
+#[cfg(unix)]
+pub fn write_launcher(script: &str, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_file())
+        && std::fs::read_to_string(dest).is_ok_and(|s| s == script)
+    {
+        return Ok(());
+    }
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("xcrun");
+    let tmp = dest.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, script)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn launcher_quotes_the_executable() {
+        // A path that doesn't exist is used as given.
+        let s = super::macos_launcher(std::path::Path::new("/a b/it's/banane")).unwrap();
+        assert!(s.starts_with("#!/bin/bash\n"));
+        assert!(s.ends_with("exec -a \"$0\" '/a b/it'\\''s/banane' \"$@\"\n"));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn launcher_runs_under_arch_arm64e() {
+        // This test binary, like banane, has no arm64e slice, so `arch
+        // -arm64e` refuses it; through the launcher it runs (`--list` makes
+        // the test harness list its tests).
+        let me = std::env::current_exe().unwrap();
+        let arch = |p: &std::path::Path| {
+            std::process::Command::new("/usr/bin/arch")
+                .arg("-arm64e")
+                .arg(p)
+                .arg("--list")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!arch(&me));
+        let dir = std::env::temp_dir().join(format!("banane-launcher-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("xcrun");
+        let script = super::macos_launcher(&me).unwrap();
+        super::write_launcher(&script, &dest).unwrap();
+        super::write_launcher(&script, &dest).unwrap();
+        assert!(arch(&dest));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

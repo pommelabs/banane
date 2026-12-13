@@ -270,6 +270,14 @@ fn which_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
+/// The `PATH` that scripts run outside Swift Build (scheme pre-actions)
+/// need to find banane's tools as build phases do: the developer
+/// directory's `usr/bin`, with its `xcrun`, first.
+pub fn script_path(tc: &Toolchain) -> Result<std::ffi::OsString> {
+    prepare_developer_dir()?;
+    Ok(std::env::join_paths(tool_path(tc))?)
+}
+
 /// Directories Swift Build finds tools in, first to last.
 fn tool_path(tc: &Toolchain) -> Vec<PathBuf> {
     let mut dirs = vec![developer_dir().join("usr/bin")];
@@ -380,7 +388,15 @@ fn prepare_developer_dir() -> Result<PathBuf> {
         "metal",
         "metallib",
     ] {
-        symlink(&exe, &bin.join(self::exe(name)))?;
+        let dest = bin.join(self::exe(name));
+        #[cfg(unix)]
+        if name == "xcrun" {
+            if let Some(script) = crate::tools::xcrun::macos_launcher(&exe) {
+                crate::tools::xcrun::write_launcher(&script, &dest)?;
+                continue;
+            }
+        }
+        symlink(&exe, &dest)?;
     }
     // banane's linker step, which runs the real ld64.lld (BANANE_REAL_LD)
     // and stands in for `ld -r`.

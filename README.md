@@ -21,6 +21,15 @@ their cells compile too, for the attributes conformance's corpus covers,
 with Swift Build or banane's built-in steps (each `.xib` in a target's
 resources becomes `<name>.nib` in the app, as Xcode's CompileXIB step does).
 
+On a Mac, `flutter build ipa` runs unchanged with banane's tools first on
+`PATH`, Swift Package Manager plugins included: banane runs the scheme's
+pre-actions (Flutter's "Run Prepare Flutter Framework Script", which puts
+Flutter.framework where the plugin packages find it), takes the options
+Flutter passes on macOS (`-resultBundleVersion`,
+`-skipPackageSignatureValidation`), adds `.xcarchive` to `-archivePath` as
+Xcode does, and installs `xcrun` as a small bash script, because Flutter runs
+it with `arch -arm64e`, which refuses banane's arm64-only executable.
+
 Objective-C apps also build for 32-bit iPhones and iPods (armv7, iOS 10 and
 earlier): `-arch armv7`, or `ARCHS = "armv7 arm64"` for a universal binary,
 with `IPHONEOS_DEPLOYMENT_TARGET` 10.x. LLVM's ld64.lld cannot link 32-bit

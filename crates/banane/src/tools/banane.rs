@@ -103,6 +103,15 @@ fn install_tools(dir: Option<PathBuf>) -> Result<u8> {
             name.to_string()
         });
         let _ = std::fs::remove_file(&dest);
+        #[cfg(unix)]
+        if *name == "xcrun" {
+            if let Some(script) = crate::tools::xcrun::macos_launcher(&exe) {
+                crate::tools::xcrun::write_launcher(&script, &dest)
+                    .with_context(|| format!("creating {}", dest.display()))?;
+                println!("{}", dest.display());
+                continue;
+            }
+        }
         link_tool(&exe, &dest).with_context(|| format!("creating {}", dest.display()))?;
         println!("{}", dest.display());
     }
